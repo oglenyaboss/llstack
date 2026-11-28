@@ -34,7 +34,7 @@ For every changed export, enum value, and string key (event, route, query/cache 
 ## Evidence
 
 Each finding carries:
-- its location and the offending line, on one line: `path:line` — `offending line`, the path relative to your cwd and the line copied from the file. hd checks each quote against the file and sends mismatches back to you.
+- its location and the offending line, on one line: `path:line` — `offending line`, the path relative to your cwd and the quote copied verbatim from that line with no backticks, backslash escapes, or `...` elisions (when a line contains backticks, quote a clean contiguous substring beside them). hd checks each quote against the file and sends mismatches back to you.
 - a failure scenario: the input or state, and the wrong result it produces. When the scenario is cheap to run (a pure function, a test, a short script), run it and quote the output.
 - `Confidence: high` or `Confidence: medium`. A defect you rate below medium stays out of the report.
 

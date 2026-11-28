@@ -81,6 +81,33 @@ case_claims_reviewer_absent() {
   assert_eq 2 "$(prompt_calls)" "agent prompt calls"
 }
 
+case_claims_scout_needs_decision() {
+  seq -f 'l%g' 1 10 > src/a.txt
+  hd_run spawn w1 scout
+  assert_eq 0 "$HD_RC" "hd spawn w1"
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+if [[ "$3" == 1 ]]; then
+  payload="$(payload_path "$1")"
+  printf '%s\n' "$payload" > "$FAKE_DIR/$1.payload"
+  printf '`src/a.txt:2` — `l9`\n' > "$payload"
+else
+  printf '`src/a.txt:9` — `l9`\n' > "$(cat "$FAKE_DIR/$1.payload")"
+fi
+turn "$2" "STATUS: needs_decision
+QUESTION: Pick prefix A or B?"
+EOF
+  hd_run ask w1 'Map src/a.txt and surface open choices.'
+  assert_eq 0 "$HD_RC" "hd ask"
+  assert_contains "$HD_OUT" "--- autofix 1/2: claims: 1 not found"
+  assert_contains "$HD_OUT" "--- claims: 1 cited, 0 not found"
+  assert_contains "$HD_OUT" "STATUS: needs_decision"
+  assert_contains "$HD_OUT" "QUESTION: Pick prefix A or B?"
+  assert_eq 2 "$(prompt_calls)" "agent prompt calls"
+}
+
 case_scope_reviewer_without_scope() {
   hd_run spawn w1 reviewer
   assert_eq 0 "$HD_RC" "hd spawn w1"
@@ -1445,6 +1472,7 @@ run_case ask_claims_c7 case_claims_c7
 run_case ask_claims_reviewer case_claims_reviewer
 run_case ask_claims_reviewer_no_findings case_claims_reviewer_no_findings
 run_case ask_claims_reviewer_absent case_claims_reviewer_absent
+run_case ask_claims_scout_needs_decision case_claims_scout_needs_decision
 run_case ask_scope_reviewer_without_scope case_scope_reviewer_without_scope
 run_case ask_autofix_scope_reviewer case_autofix_scope_reviewer
 run_case ask_scope_worker_without_scope case_scope_worker_without_scope

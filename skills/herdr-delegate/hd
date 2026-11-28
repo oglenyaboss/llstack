@@ -865,6 +865,17 @@ reply_done() {
   grep -qiE 'done|готово' <<<"$line"
 }
 
+reply_needs_decision() {
+  local text line
+  text="$(reply_text "$1")"
+  line="$(grep -E '^[[:space:]]*(STATUS|СТАТУС)[[:space:]]*:' <<<"$text" | tail -n 1 || true)"
+  if [[ -z "$line" ]]; then
+    line="$(grep -E 'STATUS|СТАТУС' <<<"$text" | tail -n 1 || true)"
+  fi
+  [[ -n "$line" ]] || return 1
+  grep -qiE 'needs_decision' <<<"$line"
+}
+
 answer_turn() {
   local name="$1" msg="$2" timeout="$3" tag="$4" note="$5" rc=0 res
   res="$(dispatch_prompt "$name" "$msg" "$timeout" "$tag")" || rc=$?
@@ -1032,7 +1043,14 @@ settle_ask() {
     if (( missing_files * 2 >= bad )); then claims_autofix=0; fi
   fi
   if (( (bad && claims_autofix) || found )); then claims_fail=1; fi
-  if reply_done "$name" && (( rounds < 2 && (check_fail || outside_fail || claims_fail || red_fail) )); then
+  local needs_decision_claims=0
+  if ! reply_done "$name" && reply_needs_decision "$name" && (( claims_fail )); then
+    needs_decision_claims=1
+    check_fail=0
+    outside_fail=0
+    red_fail=0
+  fi
+  if (( rounds < 2 )) && { { reply_done "$name" && (( check_fail || outside_fail || claims_fail || red_fail )); } || (( needs_decision_claims )); }; then
     rounds=$((rounds + 1))
     printf '%s\n' "$rounds" > "$rd/$name.autofix"
     if (( check_fail )); then reason="check exit=$check_rc"; fi
@@ -1077,7 +1095,11 @@ settle_ask() {
       red_files="${red_block#--- red: Check passes with the implementation reverted: }"
       msg+=$'\n'"Check passes with your implementation files reverted to their state at the start of this ask: $red_files. The Acceptance tests must fail without the change: make them exercise the new behavior, keep each case as the brief gives it, and say under QUESTION if a case cannot fail without the change."
     fi
-    msg+=$'\n'"Fix it within the same brief and Scope, update OUTPUT_FILE $(cat "$rd/$name.out"), then end your turn with the report envelope."
+    if (( needs_decision_claims )); then
+      msg+=$'\n'"Fix the citations in OUTPUT_FILE $(cat "$rd/$name.out"), keep your STATUS: needs_decision and QUESTION if the decision is still open, then end your turn with the report envelope."
+    else
+      msg+=$'\n'"Fix it within the same brief and Scope, update OUTPUT_FILE $(cat "$rd/$name.out"), then end your turn with the report envelope."
+    fi
     res="$(dispatch_prompt "$name" "$msg" "$timeout" autofix)" || retry_rc=$?
     if [[ "$(agent_kind "$name")" == zcode ]]; then
       if [[ -f "$(zcode_exit_file "$name")" ]]; then
@@ -1105,7 +1127,8 @@ settle_ask() {
     finish "$name" "$timeout"
     return
   fi
-  if reply_done "$name" && (( !claims_autofix && !check_fail && !outside_fail && !found && !red_fail )); then
+  if { reply_done "$name" && (( !claims_autofix && !check_fail && !outside_fail && !found && !red_fail )); } ||
+     { reply_needs_decision "$name" && (( !claims_autofix && !found )); }; then
     echo "--- autofix skipped: claims: ${missing_files}/${bad} citations have no such file (likely wrong ref, path prefix, or cwd)"
   fi
   print_result "$name"

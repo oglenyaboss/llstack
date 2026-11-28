@@ -26,6 +26,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, node 18+ |
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
+| `retro` skill | conducts session retrospectives, tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl` | jq |
 | `herdr-delegate` skill | the lead briefs and verifies, workers run in Herdr panes, `hd` runs each brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, bash 4.4+, jq, git 2.31+, `timeout` or `gtimeout`, and one configured executor: pi with a provider, or ZCode with a personal API-key provider ([setup](skills/herdr-delegate/executors/zcode.md)). On macOS: `brew install bash coreutils jq` |
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |

@@ -12,7 +12,7 @@ Only step 3 needs Herdr. The rest works in pi, Claude Code or Codex as is.
 
 A worker saying "done", a merged PR, a deploy and the owner's acceptance are four separate events. Only the last one closes an issue.
 
-Also here: [my global rules for agents](rules/AGENTS.md) (look for an existing solution before writing code, change only what the task needs, prove the result, ask before anything irreversible), [github-projects-api](skills/github-projects-api/SKILL.md) (GitHub Projects v2 through `gh` with the API limits I ran into) and [unslop](skills/unslop/SKILL.md) (removes AI writing tells and vague jargon from outward-facing prose).
+Also here: [my global rules for agents](rules/AGENTS.md) (look for an existing solution before writing code, change only what the task needs, prove the result, ask before anything irreversible), [github-projects-api](skills/github-projects-api/SKILL.md) (GitHub Projects v2 through `gh` with the API limits I ran into), [unslop](skills/unslop/SKILL.md) (removes AI writing tells and vague jargon from outward-facing prose) and [retro](skills/retro/SKILL.md) (session retrospectives with a persistent outcome log).
 
 ## Harnesses
 
