@@ -50,7 +50,7 @@ Copy [references/risk-tiers.example.yml](references/risk-tiers.example.yml) to `
 
 The script reads git and one path table. It writes no files and makes no network or model calls.
 
-- Globs: `**` crosses directories, `*` stays inside one path segment, `?` is one character. High wins over Low; unmatched paths are Medium. Empty diff is an error.
+- Globs: `**` crosses directories, `*` stays inside one path segment, `?` is one character. Paths matching both High and Low (e.g. a test or doc inside a High path) are Medium; unmatched paths are Medium. Empty diff is an error.
 - The supported YAML subset is a high/low mapping to block lists of glob strings or empty flow lists such as `low: []`. Unsupported structures, duplicate tiers and malformed quoting fail closed.
 - Only tracked changes enter the diff. A new file needs `git add -N <path>` before classification.
 - Requires git and Node 18 or newer.

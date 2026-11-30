@@ -8,6 +8,17 @@ spawn_two_scouts() {
   assert_eq 0 "$HD_RC" "hd spawn s2"
 }
 
+state_file() {
+  local path
+  path="$(find "$XDG_CACHE_HOME/herdr-delegate" -name "$1" -print -quit)"
+  [[ -n "$path" ]] || t_fail "no state file $1"
+  printf '%s\n' "$path"
+}
+
+no_state_file() {
+  [[ -z "$(find "$XDG_CACHE_HOME/herdr-delegate" -name "$1" -print -quit)" ]]
+}
+
 write_wait_hook() {
   cat > "$FAKE_DIR/on-wait"
   chmod +x "$FAKE_DIR/on-wait"
@@ -196,10 +207,53 @@ EOF
   assert_contains "$HD_OUT" "healthy s2" "healthy agent still settled"
 }
 
+case_no_wait_asks_then_batch_wait() {
+  hd_run spawn s1 sidekick
+  assert_eq 0 "$HD_RC" "spawn s1"
+  hd_run spawn s2 sidekick
+  assert_eq 0 "$HD_RC" "spawn s2"
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+write_payload "$1"
+turn "$2" "from $1
+STATUS: done"
+EOF
+  local brief=$'Q1
+Check: `true`'
+  hd_run ask s1 "$brief" --no-wait
+  assert_eq 0 "$HD_RC" "no-wait ask s1"
+  assert_contains "$HD_OUT" "asked s1" "no-wait s1 output"
+  hd_run ask s2 'Q2' --no-wait
+  assert_eq 0 "$HD_RC" "no-wait ask s2"
+  assert_contains "$HD_OUT" "asked s2" "no-wait s2 output"
+
+  local dir
+  dir="$(single_agent_dir)"
+  for name in s1- s2-; do
+    assert_not_contains "$(cat "$FAKE_DIR/agents/$name"*/last-prompt-args)" "--wait" "no --wait passed for $name"
+  done
+  assert_exists "$(state_file s1.ask-start)" "s1 ask still active"
+  no_state_file s1.ask-end || t_fail "no-wait ask s1 was closed"
+  assert_exists "$(state_file s2.ask-start)" "s2 ask still active"
+  no_state_file s2.ask-end || t_fail "no-wait ask s2 was closed"
+
+  hd_run wait s1 s2
+  assert_eq 0 "$HD_RC" "wait after no-wait asks"
+  assert_contains "$HD_OUT" "=== s1 ===" "s1 header"
+  assert_contains "$HD_OUT" "=== s2 ===" "s2 header"
+  assert_eq 2 "$(grep -c 'STATUS: done' <<<"$HD_OUT")" "both done statuses"
+  assert_contains "$HD_OUT" "--- check: true" "check from s1 settled in wait"
+  local journal="$XDG_CACHE_HOME/herdr-delegate/journal.jsonl"
+  assert_eq 2 "$(wc -l < "$journal" | tr -d ' ')" "two journal lines"
+}
+
 run_case wait_batch_two_agents_parallel_and_delimited case_wait_batch_two_agents_parallel_and_delimited
 run_case wait_batch_mixed_done_and_still_working case_wait_batch_mixed_done_and_still_working
 run_case wait_single_unchanged_no_header case_wait_single_unchanged_no_header
 run_case wait_batch_rejects_duplicate_name case_wait_batch_rejects_duplicate_name
 run_case wait_batch_sequential_finish case_wait_batch_sequential_finish
+run_case no_wait_asks_then_batch_wait case_no_wait_asks_then_batch_wait
 run_case wait_no_double_settle_after_ask_end case_wait_no_double_settle_after_ask_end
 run_case wait_batch_broken_session_preserves_error case_wait_batch_broken_session_preserves_error

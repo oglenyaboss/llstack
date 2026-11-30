@@ -113,6 +113,7 @@ agent() {
       fi
       local dir="$FAKE_DIR/agents/$target"
       printf '%s' "$text" > "$dir/last-prompt"
+      printf '%s\n' "$*" > "$dir/last-prompt-args"
       local count=0
       [[ -f "$dir/prompt-count" ]] && count="$(<"$dir/prompt-count")"
       count=$((count + 1))

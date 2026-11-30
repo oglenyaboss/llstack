@@ -17,7 +17,7 @@ source "$SKILL_DIR/zcode.sh"
 usage() {
   cat <<'EOF'
 hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR] [--model M] [--thinking T] [--session FILE]
-hd ask <name> <brief | @file> [--timeout MS] [--force]
+hd ask <name> <brief | @file> [--timeout MS] [--no-wait]
 hd wait <name...> [--timeout MS]
 hd result <name>
 hd diff <name> [git diff args]
@@ -355,7 +355,13 @@ cmd_spawn() {
     "${model_args[@]}" --tools "$tools" \
     --append-system-prompt "$role_file" \
     --append-system-prompt "$SKILL_DIR/roles/_envelope.md"
-  echo "spawned $name role=$role pane=$pane model=$model cwd=$cwd"
+  echo "spawned $name role=$role$(spawn_slot_suffix "$slot" "$role") pane=$pane model=$model cwd=$cwd"
+}
+
+spawn_slot_suffix() {
+  local slot="$1" role="$2"
+  [[ -n "$slot" && "$slot" != "$role" ]] || return 0
+  printf ' slot=%s' "$slot"
 }
 
 normalize_model() {
@@ -431,7 +437,7 @@ spawn_codex() {
   record_spawn "$rd" "$pane" "$name" "$role" codex "$model" "$cwd" "$slot" "$thinking" "$fallback"
   if [[ -n "$session" ]]; then echo "$session" > "$rd/$name.rollout"; else rm -f "$rd/$name.rollout" "$rd/$name.out"; fi
   start_agent "$name" codex "$pane" "${args[@]}"
-  echo "spawned $name role=$role agent=codex pane=$pane model=$(agent_model "$name") thinking=$thinking cwd=$cwd"
+  echo "spawned $name role=$role$(spawn_slot_suffix "$slot" "$role") agent=codex pane=$pane model=$(agent_model "$name") thinking=$thinking cwd=$cwd"
 }
 
 session_mark_read() {
@@ -547,12 +553,20 @@ print_still_working() {
 }
 
 dispatch_prompt() {
-  local name="$1" message="$2" timeout="$3" tag="$4"
+  local name="$1" message="$2" timeout="$3" tag="$4" no_wait="${5:-0}" rc=0
   if [[ "$(agent_kind "$name")" == zcode ]]; then
     zcode_new_request "$name" "$message" "$tag"
-    zcode_send_line "$name"
+    zcode_send_line "$name" || rc=$?
+    if (( no_wait )); then
+      (( rc == 0 )) || return "$rc"
+      return 0
+    fi
     zcode_wait_turn "$name" "$timeout"
     return 0
+  fi
+  if (( no_wait )); then
+    herdr agent prompt "$(agent_target "$name")" "$message" 2>&1 || rc=$?
+    return "$rc"
   fi
   herdr agent prompt "$(agent_target "$name")" "$message" --wait --timeout "$timeout" 2>&1
 }
@@ -687,14 +701,15 @@ validate_readonly_brief() {
 cmd_ask() {
   local name="${1:-}" brief="${2:-}"; shift 2 || usage
   [[ -n "$name" && -n "$brief" ]] || usage
-  local timeout=600000 force=0
+  local timeout=600000 force=0 no_wait=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --timeout) timeout="$2"; shift 2 ;;
-      --force) force=1; shift ;;
+      --no-wait) no_wait=1; shift ;;
       *) usage ;;
     esac
   done
+  [[ "${HD_FORCE_REVIEW:-0}" != 1 ]] || force=1
   local brief_from_file=0
   if [[ "$brief" == @* ]]; then
     brief="$(cat "${brief#@}")"
@@ -803,7 +818,7 @@ cmd_ask() {
 
   local rc=0 res
   trap - EXIT INT TERM HUP
-  res="$(dispatch_prompt "$name" "$msg" "$timeout" "${out##*/}")" || rc=$?
+  res="$(dispatch_prompt "$name" "$msg" "$timeout" "${out##*/}" "$no_wait")" || rc=$?
   if [[ $rc -ne 0 ]]; then
     if grep -q timeout <<<"$res"; then
       print_still_working "$name" "has not finished"
@@ -815,6 +830,10 @@ cmd_ask() {
   fi
   if [[ "$(agent_kind "$name")" == zcode && "$res" == timeout ]]; then
     print_still_working "$name" "has not finished"
+    exit 0
+  fi
+  if (( no_wait )); then
+    echo "asked $name"
     exit 0
   fi
   finish "$name" "$timeout"
@@ -1146,7 +1165,7 @@ run_check() {
   rm -f "$rd/$name.check-exit"
   check="$(cat "$rd/$name.check" 2>/dev/null || true)"
   [[ -n "$check" ]] || return 0
-  out="$(cd "$(agent_cwd "$name")" && "$CHECK_TIMEOUT" 600 bash -o pipefail -c "$check" 2>&1)" || rc=$?
+  out="$(cd "$(agent_cwd "$name")" && env -u HD_IN_FINISH "$CHECK_TIMEOUT" 600 bash -o pipefail -c "$check" 2>&1)" || rc=$?
   echo "$rc" > "$rd/$name.check-exit"
   printf '%s\n' "$out" > "$rd/$name.check-out"
   printf -- '--- check: %s\nexit=%s\n' "$check" "$rc"
@@ -1298,7 +1317,7 @@ run_red() {
       fi
     done < "$red/list"
 
-    out="$(cd "$cwd" && "$CHECK_TIMEOUT" 600 bash -o pipefail -c "$check" 2>&1)" || rc=$?
+    out="$(cd "$cwd" && env -u HD_IN_FINISH "$CHECK_TIMEOUT" 600 bash -o pipefail -c "$check" 2>&1)" || rc=$?
     printf '%s\n' "$out" > "$rd/$name.red-out"
     printf '%s\n' "$rc" > "$rd/$name.red-exit"
   )
@@ -1354,6 +1373,7 @@ run_claims() {
       [[ "$quote" =~ $lineref ]] && continue
       cited=$((cited + 1))
       raw_path="$path"
+      [[ "$path" == "~/"* ]] && path="$HOME/${path#"~/"}"
       [[ "$path" == /* ]] || path="$cwd/$path"
       if [[ ! -f "$path" ]]; then
         reason="no such file"
@@ -1470,8 +1490,9 @@ release_review_lock() {
 
 check_review_gate() {
   local name="$1" root="$2" branch="$3" head="$4" raw_model="$5" force="$6"
-  local model ledger id prev_rd prev_head prev_model prev_name prev_target active_id done_model h seen joined=""
+  local model ledger id prev_rd prev_head prev_model prev_name prev_target active_id done_model h seen joined="" reviewer=""
   local -a heads=()
+  local -A head_reviewers=()
   REVIEW_GATE_ERROR=""
   (( force == 0 )) || return 0
   model="$(normalize_model "$raw_model")"
@@ -1492,7 +1513,7 @@ check_review_gate() {
         herdr agent get "$prev_target" >/dev/null 2>&1 || continue
     fi
     if [[ "$prev_head" == "$head" && "$prev_model" == "$model" ]]; then
-      REVIEW_GATE_ERROR="cannot ask reviewer $name: model $model already reviewed $root at ${head:0:8} (by $prev_name); pass --force to override"
+      REVIEW_GATE_ERROR="cannot ask reviewer $name: model $model already reviewed $root at ${head:0:8} (by $prev_name)"
       return 1
     fi
     seen=0
@@ -1500,17 +1521,24 @@ check_review_gate() {
       [[ "$h" == "$prev_head" ]] && { seen=1; break; }
     done
     (( seen )) || heads+=("$prev_head")
+    head_reviewers["$prev_head"]+=" $prev_name "
   done < <(jq -j --arg root "$root" --arg branch "$branch" '
     select(.root == $root and .branch == $branch)
     | (.id, "\u0000", .rd, "\u0000", .head, "\u0000", .model, "\u0000", .name, "\u0000", .target, "\u0000")
   ' "$ledger")
+  if [[ "$head" != "${heads[0]:-}" && -n "${head_reviewers["$head"]:-}" ]]; then
+    reviewer="${head_reviewers["$head"]# }"
+    reviewer="${reviewer%% *}"
+    REVIEW_GATE_ERROR="cannot ask reviewer $name: re-review of $root at ${head:0:8} already reviewed by $reviewer; one reviewer per re-review round"
+    return 1
+  fi
   seen=0
   for h in "${heads[@]}"; do
     [[ "$h" == "$head" ]] && { seen=1; break; }
   done
   if (( ! seen && ${#heads[@]} >= 2 )); then
     for h in "${heads[@]}"; do joined+="${joined:+, }${h:0:8}"; done
-    REVIEW_GATE_ERROR="cannot ask reviewer $name: $root ($branch) already has ${#heads[@]} review rounds ($joined); pass --force to override"
+    REVIEW_GATE_ERROR="cannot ask reviewer $name: $root ($branch) already has ${#heads[@]} review rounds ($joined)"
     return 1
   fi
   return 0
@@ -1720,12 +1748,15 @@ cmd_peek() {
 
 cmd_ls() {
   local rd; rd="$(run_dir)"
-  local name
+  local name role slot suffix
   for f in "$rd"/*.role; do
     [[ -e "$f" ]] || continue
     name="$(basename "$f" .role)"
     if agent_json "$name" >/dev/null 2>&1; then
-      echo "$name $(cat "$f") $(agent_status "$name") $(agent_json "$name" | jq -r .result.agent.pane_id) ctx=$(agent_ctx "$name") model=$(agent_model "$name")"
+      role="$(cat "$f")"
+      slot="$(cat "${f%.role}.slot" 2>/dev/null || true)"
+      suffix="$(spawn_slot_suffix "$slot" "$role")"
+      echo "$name $role$suffix $(agent_status "$name") $(agent_json "$name" | jq -r .result.agent.pane_id) ctx=$(agent_ctx "$name") model=$(agent_model "$name")"
     fi
   done
 }

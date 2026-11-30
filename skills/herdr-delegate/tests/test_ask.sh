@@ -1638,6 +1638,47 @@ case_red_journal() {
   assert_jq 'has("red_exit") and .red_exit == null' "$(tail -n 1 "$journal")"
 }
 
+case_ask_no_wait_rejects_invalid_brief_before_dispatch() {
+  spawn_w1
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+write_payload "$1"
+turn "$2" "STATUS: done"
+EOF
+  printf 'Goal: add a widget. Context: none. Decisions: none. Requirements: R1. Acceptance: a -> b. Scope: `src/`. Check: `true`\n' > invalid-brief.md
+  hd_run ask w1 @invalid-brief.md --no-wait
+  assert_eq 1 "$HD_RC" "invalid brief rejected before dispatch"
+  assert_contains "$HD_OUT" "missing section(s) on their own line:" "brief gate message"
+  assert_eq 0 "$(prompt_calls)" "agent prompt calls"
+  no_state_file w1.ask-start || t_fail "rejected no-wait ask wrote ask-start"
+}
+
+case_ask_no_wait_prompt_failure_closes_ask() {
+  spawn_w1
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+printf 'pane vanished\n' >&2
+exit 7
+EOF
+  hd_run ask w1 'Q1' --no-wait
+  [[ "$HD_RC" -ne 0 ]] || t_fail "failed no-wait prompt exit 0"
+  assert_contains "$HD_OUT" "pane vanished" "prompt failure output"
+  assert_exists "$(state_file w1.ask-end)" "failed no-wait ask closed"
+  assert_eq 0 "$(find "$XDG_CACHE_HOME/herdr-delegate" -name journal.jsonl -print -quit | wc -l | tr -d ' ')" "no journal for failed prompt"
+}
+
+case_claims_tilde_path_under_home() {
+  export HOME="$CASE_TMP/home"
+  mkdir -p "$HOME"
+  printf 'base\ntarget line\n' > "$HOME/ext-note.txt"
+  setup_claims scout
+  CLAIMS_FIRST='`~/ext-note.txt:2` — `target line`' hd_run ask w1 'Read ~/ext-note.txt.'
+  assert_eq 0 "$HD_RC" "hd ask with a home-relative citation"
+  assert_contains "$HD_OUT" "--- claims: 1 cited, 0 not found" "tilde citation resolved"
+}
+
 run_case ask_red_added case_red_added
 run_case ask_red_autofix case_red_autofix
 run_case ask_red_modified case_red_modified
@@ -1649,3 +1690,6 @@ run_case ask_red_failed_status case_red_failed_status
 run_case ask_red_interrupted case_red_interrupted
 run_case ask_red_journal case_red_journal
 run_case ask_red_error case_red_error
+run_case ask_no_wait_rejects_invalid_brief_before_dispatch case_ask_no_wait_rejects_invalid_brief_before_dispatch
+run_case ask_no_wait_prompt_failure_closes_ask case_ask_no_wait_prompt_failure_closes_ask
+run_case claims_tilde_path_under_home case_claims_tilde_path_under_home

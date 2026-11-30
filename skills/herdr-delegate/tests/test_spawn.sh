@@ -450,6 +450,26 @@ run_case spawn_slot_model case_slot_model
 run_case spawn_slot_harness case_slot_harness
 run_case spawn_custom_slot case_custom_slot
 run_case spawn_slot_default_role case_slot_default_role
+case_spawn_slot_suffix_in_spawn_and_ls() {
+  hd_config '{"default":{"harness":"pi","model":"prov/m1"},"slots":{"skeptic":{"role":"reviewer","model":"prov/m1"}}}'
+  hd_run spawn sk skeptic
+  assert_eq 0 "$HD_RC" "spawn sk skeptic"
+  assert_contains "$HD_OUT" "role=reviewer slot=skeptic" "custom slot in spawn line"
+
+  hd_run ls
+  assert_eq 0 "$HD_RC" "hd ls"
+  assert_contains "$(grep '^sk ' <<<"$HD_OUT")" "reviewer slot=skeptic" "custom slot in ls line"
+
+  hd_run spawn w1 worker
+  assert_eq 0 "$HD_RC" "spawn w1 worker"
+  assert_contains "$HD_OUT" "role=worker" "worker spawn line"
+  assert_not_contains "$HD_OUT" "slot=" "no slot suffix when slot equals role"
+
+  hd_run ls
+  assert_eq 0 "$HD_RC" "hd ls after worker"
+  assert_not_contains "$(grep '^w1 ' <<<"$HD_OUT")" "slot=" "no slot suffix for worker in ls"
+}
+
 run_case spawn_slot_flags case_slot_flags
 run_case spawn_codex_role_refused case_codex_role_refused
 run_case spawn_fallback_codex_role_refused case_fallback_codex_role_refused
@@ -470,3 +490,4 @@ run_case spawn_missing_cwd case_missing_cwd
 run_case spawn_md5_fallback case_md5_fallback
 run_case spawn_codex_roles case_codex_roles
 run_case spawn_codex_reviewer case_codex_reviewer
+run_case spawn_slot_suffix_in_spawn_and_ls case_spawn_slot_suffix_in_spawn_and_ls

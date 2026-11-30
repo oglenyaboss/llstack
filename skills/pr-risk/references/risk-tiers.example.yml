@@ -1,5 +1,5 @@
 # Path patterns -> risk tier, read by scripts/risk.mjs.
-# A file is high if it matches high; else low if it matches low; else medium.
+# A file matching both high and low is medium; else high, low, or medium by default.
 # The tier of a branch is the highest tier among its changed files.
 # Patterns: ** any number of directories, * within one path segment, ? one character.
 #

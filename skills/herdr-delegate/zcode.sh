@@ -297,7 +297,7 @@ spawn_zcode() {
   zcode_launch_pane "$name"
   zcode_wait_ready "$pane"
   zcode_after_ready "$name" "$pane"
-  echo "spawned $name role=$role agent=zcode pane=$pane model=$model_id cwd=$cwd"
+  echo "spawned $name role=$role$(spawn_slot_suffix "$slot" "$role") agent=zcode pane=$pane model=$model_id cwd=$cwd"
 }
 
 resume_zcode() {
@@ -355,7 +355,7 @@ resume_zcode() {
   zcode_launch_pane "$name"
   zcode_wait_ready "$pane"
   zcode_after_ready "$name" "$pane"
-  echo "spawned $name role=$role agent=zcode pane=$pane model=$saved_model cwd=$cwd"
+  echo "spawned $name role=$role$(spawn_slot_suffix "$saved_slot" "$role") agent=zcode pane=$pane model=$saved_model cwd=$cwd"
 }
 
 zcode_new_request() {

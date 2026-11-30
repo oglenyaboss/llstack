@@ -118,11 +118,17 @@ test("A3: one high file raises the whole PR to high", () => {
   assert.deepEqual(r.files.high, ["apps/shared/k.ts"]);
 });
 
-test("A4: a spec inside the high zone stays high", () => {
-  assert.equal(
-    classify(["apps/webhook/src/a.spec.ts"], tiers).tier,
-    "high",
-  );
+test("A4: a spec inside the high zone is medium (high + low overlap)", () => {
+  const r = classify(["apps/webhook/src/a.spec.ts"], tiers);
+  assert.equal(r.tier, "medium");
+  assert.deepEqual(r.files.medium, ["apps/webhook/src/a.spec.ts"]);
+});
+
+test("A4b: a spec plus prod code in the high zone stays high", () => {
+  const r = classify(["apps/webhook/src/a.spec.ts", "apps/webhook/src/a.ts"], tiers);
+  assert.equal(r.tier, "high");
+  assert.deepEqual(r.files.high, ["apps/webhook/src/a.ts"]);
+  assert.deepEqual(r.files.medium, ["apps/webhook/src/a.spec.ts"]);
 });
 
 test("A5: a spec outside the high zone -> low", () => {
@@ -365,7 +371,7 @@ test("C7: malformed or ambiguous quoted patterns fail closed", () => {
 
 test("D1: changedFiles keeps unicode and inner spaces, so high holds", (t) => {
   const repo = repoWithBranchDiff(t);
-  const name = "src/auth/файл с пробелом.md";
+  const name = "src/auth/файл с пробелом.ts";
   writeWorkingFile(repo, name);
   const files = changedFiles("main", repo);
   assert.ok(files.includes(name), JSON.stringify(files));
@@ -374,7 +380,7 @@ test("D1: changedFiles keeps unicode and inner spaces, so high holds", (t) => {
 
 test("D2: changedFiles keeps a newline in a filename, so high holds", (t) => {
   const repo = repoWithBranchDiff(t);
-  const name = "src/auth/line\nbreak.md";
+  const name = "src/auth/line\nbreak.ts";
   writeWorkingFile(repo, name);
   const files = changedFiles("main", repo);
   assert.ok(files.includes(name), JSON.stringify(files));
@@ -396,7 +402,7 @@ test("D4: the CLI reports high for a unicode newline path", (t) => {
   const repo = repoWithBranchDiff(t);
   mkdirSync(join(repo, ".github"), { recursive: true });
   writeFileSync(join(repo, ".github/risk-tiers.yml"), PATH_TABLE);
-  writeWorkingFile(repo, "src/auth/строка\nпереноса.md");
+  writeWorkingFile(repo, "src/auth/строка\nпереноса.ts");
   const result = runCli(["--base", "main"], repo);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.split("\n")[0], "high");

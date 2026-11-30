@@ -36,5 +36,15 @@
     "maxRetries": 6,
     "baseDelayMs": 3000,
     "maxAgentDelayMs": 30000
+  },
+  "compaction": {
+    "modelOverrides": {
+      "openai-codex/gpt-6.2-sol": {
+        "reserveTokens": 240000
+      },
+      "openai-codex/gpt-6.1-terra": {
+        "reserveTokens": 240000
+      }
+    }
   }
 }

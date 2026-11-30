@@ -38,7 +38,7 @@ One state role at a time. `rework` is a marker, not a state: it flags an issue o
 
 ### 1. Capture
 
-Thirty seconds. Write what was seen, where, and the reporter's words, without interpretation. Apply `needs-triage` when no decision is needed. Apply `needs-info` and add a question when a decision is needed.
+Thirty seconds. Write what was seen, where, and the reporter's words, without interpretation. Apply `needs-triage` when no decision is needed. Apply `needs-info` and add a question when a decision is needed. Capture is for work that is planned, deferred, or handed off; a small fix handled inline in the current session goes straight to a PR under `pr-risk` without opening an issue.
 
 Do not write acceptance cases at capture. Do not write a decision the owner has not given.
 

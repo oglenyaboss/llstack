@@ -34,7 +34,7 @@ case_review_allows_different_models_same_head() {
   assert_contains "$HD_OUT" "STATUS: done" "rvb done"
 }
 
-case_review_blocks_duplicate_model_same_head_until_force() {
+case_review_blocks_duplicate_model_same_head_until_env_override() {
   setup_review_models
   done_hook
   hd_run spawn rva review-a
@@ -47,14 +47,19 @@ case_review_blocks_duplicate_model_same_head_until_force() {
   hd_run ask rvc 'Duplicate review of HEAD.'
   assert_eq 1 "$HD_RC" "duplicate model refused"
   assert_contains "$HD_OUT" "model prov/m1 already reviewed" "duplicate model reason"
-  assert_contains "$HD_OUT" "--force" "force hint"
+  assert_not_contains "$HD_OUT" "--force" "no force hint"
+  assert_not_contains "$HD_OUT" "HD_FORCE_REVIEW" "no env hint"
 
-  hd_run ask rvc 'Forced duplicate review.' --force
-  assert_eq 0 "$HD_RC" "forced duplicate allowed"
+  hd_run ask rvc 'Duplicate review of HEAD.' --force
+  assert_eq 2 "$HD_RC" "removed --force option rejected"
+  assert_not_contains "$HD_OUT" "--force" "usage no longer advertises --force"
+
+  HD_FORCE_REVIEW=1 hd_run ask rvc 'Env-overridden duplicate review.'
+  assert_eq 0 "$HD_RC" "env-overridden duplicate allowed"
   assert_contains "$HD_OUT" "STATUS: done" "rvc done"
 }
 
-case_review_blocks_third_round_on_same_branch_until_force() {
+case_review_blocks_third_round_on_same_branch_until_env_override() {
   setup_review_models
   done_hook
   hd_run spawn rva review-a
@@ -78,12 +83,75 @@ case_review_blocks_third_round_on_same_branch_until_force() {
   hd_run ask rva 'Round 3 review.'
   assert_eq 1 "$HD_RC" "round 3 refused"
   assert_contains "$HD_OUT" "already has 2 review rounds" "round cap reason"
-  assert_contains "$HD_OUT" "--force" "force hint"
+  assert_not_contains "$HD_OUT" "--force" "no force hint"
+  assert_not_contains "$HD_OUT" "HD_FORCE_REVIEW" "no env hint"
 
-  # Override with --force
-  hd_run ask rva 'Forced round 3 review.' --force
-  assert_eq 0 "$HD_RC" "forced round 3 allowed"
-  assert_contains "$HD_OUT" "STATUS: done" "round 3 forced done"
+  HD_FORCE_REVIEW=1 hd_run ask rva 'Env-overridden round 3 review.'
+  assert_eq 0 "$HD_RC" "env-overridden round 3 allowed"
+  assert_contains "$HD_OUT" "STATUS: done" "round 3 env-overridden done"
+}
+
+case_review_allows_one_reviewer_per_re_review_round() {
+  setup_review_models
+  done_hook
+  hd_run spawn rva review-a
+  assert_eq 0 "$HD_RC" "spawn rva"
+  hd_run spawn rvb review-b
+  assert_eq 0 "$HD_RC" "spawn rvb"
+
+  hd_run ask rva 'Round 1 by rva.'
+  assert_eq 0 "$HD_RC" "round 1 first reviewer"
+  hd_run ask rvb 'Round 1 by rvb.'
+  assert_eq 0 "$HD_RC" "round 1 second distinct reviewer"
+
+  printf 'fix1\n' >> src/a.txt
+  git add src/a.txt
+  git -c user.name=test -c user.email=test@example.com commit -qm fix1
+  hd_run ask rva 'Round 2 re-review by rva.'
+  assert_eq 0 "$HD_RC" "round 2 re-review"
+
+  hd_run ask rvb 'Round 2 second reviewer.'
+  assert_eq 1 "$HD_RC" "second reviewer on re-review refused"
+  assert_contains "$HD_OUT" "re-review" "re-review reason"
+  assert_contains "$HD_OUT" "rva" "existing reviewer named"
+  assert_not_contains "$HD_OUT" "--force" "no force hint"
+  assert_not_contains "$HD_OUT" "HD_FORCE_REVIEW" "no env hint"
+
+  HD_FORCE_REVIEW=1 hd_run ask rvb 'Env-overridden second reviewer.'
+  assert_eq 0 "$HD_RC" "env override allows second reviewer"
+  assert_contains "$HD_OUT" "STATUS: done" "rvb done"
+}
+
+case_review_re_review_follow_up_after_needs_decision() {
+  setup_review_models
+  hd_run spawn rva review-a
+  assert_eq 0 "$HD_RC" "spawn rva"
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+write_payload "$1"
+if [[ "$3" == 2 ]]; then
+  turn "$2" "Need a decision.
+STATUS: needs_decision"
+else
+  turn "$2" "No findings.
+STATUS: done"
+fi
+EOF
+  hd_run ask rva 'Round 1 review.'
+  assert_eq 0 "$HD_RC" "round 1"
+
+  printf 'fix1\n' >> src/a.txt
+  git add src/a.txt
+  git -c user.name=test -c user.email=test@example.com commit -qm fix1
+  hd_run ask rva 'Round 2 re-review.'
+  assert_eq 0 "$HD_RC" "round 2 needs_decision"
+  assert_contains "$HD_OUT" "STATUS: needs_decision" "round 2 needs_decision"
+
+  hd_run ask rva 'Round 2 follow-up answer.'
+  assert_eq 0 "$HD_RC" "follow-up on re-review round allowed"
+  assert_contains "$HD_OUT" "STATUS: done" "follow-up done"
 }
 
 case_review_retry_after_needs_decision_not_blocked() {
@@ -263,8 +331,10 @@ case_issue_ready_template_passes_worker_brief_gate() {
 }
 
 run_case review_allows_different_models_same_head case_review_allows_different_models_same_head
-run_case review_blocks_duplicate_model_same_head_until_force case_review_blocks_duplicate_model_same_head_until_force
-run_case review_blocks_third_round_on_same_branch_until_force case_review_blocks_third_round_on_same_branch_until_force
+run_case review_blocks_duplicate_model_same_head_until_env_override case_review_blocks_duplicate_model_same_head_until_env_override
+run_case review_blocks_third_round_on_same_branch_until_env_override case_review_blocks_third_round_on_same_branch_until_env_override
+run_case review_allows_one_reviewer_per_re_review_round case_review_allows_one_reviewer_per_re_review_round
+run_case review_re_review_follow_up_after_needs_decision case_review_re_review_follow_up_after_needs_decision
 run_case review_retry_after_needs_decision_not_blocked case_review_retry_after_needs_decision_not_blocked
 run_case review_fallback_credits_replacement_model case_review_fallback_credits_replacement_model
 run_case review_persists_across_lead_panes case_review_persists_across_lead_panes

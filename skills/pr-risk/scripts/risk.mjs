@@ -6,7 +6,8 @@
  *
  * The "path -> tier" table is .github/risk-tiers.yml in the project root;
  * --config names another table, resolved against the project root.
- * A file is high if it matches high; else low if it matches low; else medium.
+ * A file matching both high and low (e.g. a test or doc inside a high path)
+ * is medium; else high if it matches high; else low if it matches low; else medium.
  * The PR tier is the maximum over files. The first output line is the tier;
  * then the files that determined it. An empty diff exits 1: "nothing to
  * classify" is not "low risk".
@@ -51,11 +52,9 @@ export function classify(files, tiers) {
     throw new Error("empty diff: nothing to classify");
   const grouped = { high: [], medium: [], low: [] };
   for (const file of files) {
-    const tier = tiers.high.some((re) => re.test(file))
-      ? "high"
-      : tiers.low.some((re) => re.test(file))
-        ? "low"
-        : "medium";
+    const isHigh = tiers.high.some((re) => re.test(file));
+    const isLow = tiers.low.some((re) => re.test(file));
+    const tier = isHigh && isLow ? "medium" : isHigh ? "high" : isLow ? "low" : "medium";
     grouped[tier].push(file);
   }
   const tier = [...ORDER].reverse().find((t) => grouped[t].length > 0);

@@ -5,10 +5,10 @@ How strictly a change is reviewed and merged depends on its risk, not on who wro
 ## Tiers
 
 - **Low**: docs, markdown, styles, UI assets, e2e and unit tests outside the high paths.
-- **Medium**: whatever is neither high nor low. UI features, admin APIs, agent tooling, dependencies.
+- **Medium**: whatever is neither high nor low, plus test/doc files inside a high path (matching both `high` and `low`). UI features, admin APIs, agent tooling, dependencies.
 - **High**: the paths where a wrong change hurts most. The main data path (whatever the product takes in, processes and delivers), shared libraries, auth, OAuth and secrets, payments, the database schema, infrastructure, deploy, CI workflows, git hooks, and the tier table itself.
 
-The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.mjs` in this skill. A file is high if it matches `high`, low if it matches `low`, and medium otherwise. The tier of a change is the highest tier among its files. An empty diff is an error, not Low.
+The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.mjs` in this skill. A file matching both `high` and `low` is `medium` (one reviewer checks that a test inside a high path was not weakened, without the full High gate); else `high` if it matches `high`, `low` if it matches `low`, and `medium` otherwise. The tier of a change is the highest tier among its files. An empty diff is an error, not Low.
 
 ## Merge gates
 
@@ -26,7 +26,7 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.mjs` in t
 - The initial review round uses exactly the reviewer count the table names; do not split one round into extra thematic reviewers, and never run two reviewers of the same model on the same diff.
 - One review round. Re-review is capped at one round: High only, the fix diff only, the first reviewer only. There is no third or fourth control round; the lead checks pinpoint follow-ups and escalates unresolved blockers to the owner.
 - High e2e runs only the affected specs; a full suite needs a shared foundation change or the owner's request.
-- An epic branch runs review and e2e gates once for the assembled epic PR, not per subtask; its children are accepted by the worker's `Check` and the lead's diff review.
+- Independent epic subtasks land as their own compact PRs (into the default branch when safe, or into `epic/<name>` when the feature ships together), each passing the review gate for its tier. Use a single assembled epic PR with one review round only for small, indivisible epics (roughly up to 3–5K LOC total). Heavy e2e for an assembled epic runs once on the final integration PR, not per subtask.
 - The owner's "ok" on High covers one commit. A new commit after that needs a new "ok".
 - A change whose tier is above the risk its issue expected stops before review: the lead tells the owner, because the change probably left its scope.
 - A High change goes in its own PR. Low and Medium tickets may share one.
