@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake herdr CLI for the hd test suite; mirrors tests/fake/herdr in Python.
+"""Fake herdr CLI for the hd test suite.
 
 Every invocation is logged to $FAKE_DIR/calls.log, then the subcommand reads
 and writes the same on-disk state as the reference implementation: pane and

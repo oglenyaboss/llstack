@@ -17,7 +17,4 @@ typecheck:
 test:
     uv run pytest -n auto
 
-test-legacy:
-    bash skills/herdr-delegate/tests/run.sh
-
 check: fmt-check lint typecheck test

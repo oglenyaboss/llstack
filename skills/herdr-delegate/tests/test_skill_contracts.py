@@ -91,10 +91,9 @@ def test_hygiene_no_hardwired_model() -> None:
 def test_hygiene_driver_is_executable() -> None:
     """run_case hygiene_driver_is_executable (test_hygiene.sh).
 
-    Covers the Python driver and both fake generations: the Bash fake stays
-    untouched until the legacy suite retires, the pyfake pair is the new one.
+    Covers the Python driver and the two Python fakes in ``tests/pyfake/``.
     """
-    for name in ("hd", "tests/fake/herdr", "tests/pyfake/herdr", "tests/pyfake/pi"):
+    for name in ("hd", "tests/pyfake/herdr", "tests/pyfake/pi"):
         path = SKILL / name
         assert os.access(path, os.X_OK), f"{name} is not executable"
 

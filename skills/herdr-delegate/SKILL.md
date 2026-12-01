@@ -137,7 +137,8 @@ The harness, model and thinking come from the [config file](#configuration); `PI
 ## Tests
 
 ```
-bash skills/herdr-delegate/tests/run.sh
+just check
+uv run pytest -n auto
 ```
 
-The suite runs `hd` against a fake `herdr` in `tests/fake/`, with its own cache dir and git repository per case. It needs no Herdr, no model, and no network.
+The suite runs `hd` against a fake `herdr` in `tests/pyfake/`, with its own cache dir and git repository per case. It needs no Herdr, no model, and no network.
