@@ -26,7 +26,14 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.mypy]
 python_version = "3.9"
 strict = true
-files = ["tests", "skills/pr-risk/scripts", "skills/pr-risk/tests"]
+files = [
+    "tests",
+    "skills/pr-risk/scripts",
+    "skills/pr-risk/tests",
+    "skills/herdr-delegate/hdlib",
+    "skills/herdr-delegate/tests",
+]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "skills/pr-risk/tests"]
+testpaths = ["tests", "skills/pr-risk/tests", "skills/herdr-delegate/tests"]
+pythonpath = ["skills/herdr-delegate"]
