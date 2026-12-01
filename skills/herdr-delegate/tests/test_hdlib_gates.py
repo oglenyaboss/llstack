@@ -1,0 +1,1162 @@
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import hdlib.brief as brief
+import hdlib.gates as gates
+import hdlib.journal as journal
+import hdlib.reply as reply
+import hdlib.verify as verify
+import pytest
+from hdlib.errors import HdError
+
+VALID_BRIEF = """\
+Goal: add two observable behaviors.
+Context:
+- `src/a.txt` holds the input the executor reads first.
+Decisions:
+- D1: keep the change inside the two source files.
+Requirements:
+- R1: the first behavior is observable.
+- R2: the second behavior is observable.
+Removes: nothing
+Traps:
+- none — fixture
+Acceptance:
+- Seam: the command under test.
+- R1: input-a → expected-a
+- R2: input-b → expected-b
+Scope: `src/a.txt` `src/b.txt`
+Check: `test -f src/a.txt`
+"""
+
+
+def git(repo: Path, *args: str) -> str:
+    completed = subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return completed.stdout
+
+
+def init_repo(path: Path) -> Path:
+    repo = path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    return repo
+
+
+def commit(repo: Path, message: str) -> None:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", message)
+
+
+def write_jsonl(path: Path, *records: object) -> str:
+    text = "".join(json.dumps(record) + "\n" for record in records)
+    path.write_text(text, encoding="utf-8")
+    return text
+
+
+def directory_with_agents(path: Path, name: str, role: str, cwd: Path, started: int = 100) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / f"{name}.role").write_text(f"{role}\n", encoding="utf-8")
+    (path / f"{name}.cwd").write_text(f"{cwd}\n", encoding="utf-8")
+    (path / f"{name}.ask-start").write_text(f"{started}\n", encoding="utf-8")
+    return path
+
+
+def test_reply_status_literals_and_substrings() -> None:
+    assert reply.reply_done("STATUS: done")
+    assert reply.reply_done("СТАТУС: готово")
+    assert not reply.reply_done("STATUS: failed")
+    assert reply.reply_needs_decision("STATUS: needs_decision")
+    assert reply.reply_done("STATUS: partially done")
+    assert reply.reply_done("STATUS: не готово")
+    assert not reply.reply_done("no status here")
+    assert reply.reply_done("whatever STATUS done")
+    assert reply.reply_done("prefix СТАТУС готово")
+
+
+def test_reply_uses_last_status_line_and_ignores_prose() -> None:
+    text = "No findings.\nSTATUS: done\nSTATUS: needs_decision"
+    assert not reply.reply_done(text)
+    assert reply.reply_needs_decision(text)
+    prose = "I cannot emit STATUS: done until you answer.\nSTATUS: needs_decision"
+    assert not reply.reply_done(prose)
+    assert reply.reply_needs_decision(prose)
+
+
+def test_session_mark_read_two_line_and_legacy(tmp_path: Path) -> None:
+    two = tmp_path / "two.mark"
+    two.write_text("/sessions/s.jsonl\n12\n", encoding="utf-8")
+    assert reply.session_mark_read(two) == ("/sessions/s.jsonl", 12)
+    one = tmp_path / "one.mark"
+    one.write_text("/sessions/s.jsonl 7\n", encoding="utf-8")
+    assert reply.session_mark_read(one) == ("/sessions/s.jsonl", 7)
+    assert reply.session_mark_read(tmp_path / "missing.mark") == ("", 0)
+    broken = tmp_path / "broken.mark"
+    broken.write_text("no offset\n", encoding="utf-8")
+    assert reply.session_mark_read(broken) == ("no offset", 0)
+
+
+def test_new_entries_accepts_two_line_and_legacy_marks(tmp_path: Path) -> None:
+    session = tmp_path / "s.jsonl"
+    session.write_text("a\nb\nc\nd\n", encoding="utf-8")
+    assert reply.new_entries(session, None) == ["a", "b", "c", "d"]
+    assert reply.new_entries(session, (str(session), 2)) == ["c", "d"]
+    assert reply.new_entries(session, ("/other/s.jsonl", 2)) == ["a", "b", "c", "d"]
+    legacy = tmp_path / "w1.mark"
+    legacy.write_text(f"{session} 3\n", encoding="utf-8")
+    assert reply.new_entries(session, reply.session_mark_read(legacy)) == ["d"]
+    with pytest.raises(HdError, match="no session file"):
+        reply.new_entries(tmp_path / "absent.jsonl", None)
+
+
+def test_reply_text_pi_and_codex(tmp_path: Path) -> None:
+    pi = [
+        json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "old"}],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "message",
+                "message": {"role": "user", "content": [{"type": "text", "text": "q"}]},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "line1"},
+                        {"type": "text", "text": "line2"},
+                    ],
+                },
+            }
+        ),
+    ]
+    assert reply.reply_text(pi) == "line1\nline2"
+    codex = [
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "last_agent_message": "first"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "last_agent_message": "second"},
+            }
+        ),
+    ]
+    assert reply.reply_text(codex, "codex") == "second"
+    assert reply.reply_text(pi, "zcode", zcode_reply_fn=lambda entries: f"{len(entries)}") == "3"
+
+
+def test_provider_error_pi_and_codex() -> None:
+    pi = [
+        json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "errorMessage": "boom",
+                },
+            }
+        )
+    ]
+    assert reply.provider_error(pi) == "boom"
+    without_message = [
+        json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "error"}})
+    ]
+    assert reply.provider_error(without_message) == "unknown error"
+    assert reply.provider_error([pi[0]].copy(), "pi") == "boom"
+    codex = [
+        json.dumps({"type": "event_msg", "payload": {"type": "error", "message": "rate"}}),
+        json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}),
+    ]
+    assert reply.provider_error(codex, "codex") == ""
+    assert reply.provider_error(codex[:1], "codex") == "rate"
+    assert reply.provider_error([], "zcode", zcode_error_fn=lambda entries: "zboom") == "zboom"
+
+
+def test_brief_validate_worker_acceptance_and_check() -> None:
+    brief.validate_worker_brief(VALID_BRIEF, brief.extract_check(VALID_BRIEF))
+    missing = VALID_BRIEF.replace("Traps:\n- none — fixture\n", "")
+    with pytest.raises(HdError) as raised:
+        brief.validate_worker_brief(missing, "true")
+    message = str(raised.value)
+    assert "Traps" in message
+    assert "Check must run a real verification command (rejected stub: true)" in message
+    assert "Fix the brief per skills/brief/SKILL.md." in message
+    with pytest.raises(HdError, match="Check command cannot be empty"):
+        brief.validate_worker_brief(VALID_BRIEF, "")
+
+
+def test_brief_should_validate_worker_trigger() -> None:
+    assert not brief.should_validate_worker_brief(
+        "worker", "short inline", brief_from_file=False, already_validated=False
+    )
+    assert not brief.should_validate_worker_brief(
+        "worker", "just a decision", brief_from_file=True, already_validated=True
+    )
+    assert brief.should_validate_worker_brief(
+        "worker", "Goal: x\n", brief_from_file=False, already_validated=False
+    )
+    assert brief.should_validate_worker_brief(
+        "worker", "Requirements:\n- R1: x", brief_from_file=False, already_validated=False
+    )
+    assert brief.should_validate_worker_brief(
+        "worker", "anything", brief_from_file=True, already_validated=False
+    )
+    assert not brief.should_validate_worker_brief(
+        "scout", "Goal: x\n", brief_from_file=True, already_validated=False
+    )
+    assert not brief.should_validate_worker_brief(
+        "worker", "Goal: x\n", brief_from_file=True, already_validated=True
+    )
+
+
+def test_brief_extract_fields_and_readonly() -> None:
+    assert brief.extract_check("Check: `just check`") == "just check"
+    assert brief.extract_check("Check: `a && b` trailing") == "a && b"
+    assert brief.extract_check("Check: true") == "true"
+    assert brief.extract_check("Check:   ") == ""
+    assert brief.extract_check("Context:\nCheck: nope") == "nope"
+    assert brief.extract_red("Red: skip") == "skip"
+    assert brief.extract_scope_paths("Scope: `./src/` `tests/a.txt`") == ["src/", "tests/a.txt"]
+    assert brief.extract_scope_paths("Context: `x`") == []
+    with pytest.raises(HdError, match="Check: is not allowed for read-only role scout"):
+        brief.validate_readonly_brief("scout", "Check: `true`")
+    with pytest.raises(HdError, match="read-only role reviewer"):
+        brief.validate_readonly_brief("reviewer", "Check:")
+    brief.validate_readonly_brief("researcher", "No check")
+    brief.validate_readonly_brief("worker", "Check: `true`")
+
+
+def test_brief_section_rules() -> None:
+    shorthand = """\
+Goal: x
+Context: y
+Decisions: z
+Requirements:
+- R1: a
+- R2: b
+- R3: c
+Acceptance: tests for R1-R3
+Scope: `src/a.txt`
+Check: `true`
+"""
+    with pytest.raises(HdError) as raised:
+        brief.validate_worker_brief(shorthand, "true")
+    message = str(raised.value)
+    assert 'Acceptance needs at least 3 "input → expected" case line(s) (one per line), found 0'
+    assert 'Acceptance needs a non-empty "Seam:" line' in message
+    empty = VALID_BRIEF.replace("Removes: nothing\n", "Removes:\n").replace(
+        "Traps:\n- none — fixture\n", "Traps:\n   \n"
+    )
+    with pytest.raises(HdError, match="empty section\\(s\\): Removes, Traps"):
+        brief.validate_worker_brief(empty, "test -f x")
+    no_scope = VALID_BRIEF.replace("Scope: `src/a.txt` `src/b.txt`", "Scope: src/")
+    with pytest.raises(HdError, match="Scope needs at least one backticked path"):
+        brief.validate_worker_brief(no_scope, "test -f x")
+    empty_scope = VALID_BRIEF.replace("Scope: `src/a.txt` `src/b.txt`", "Scope: ``")
+    with pytest.raises(HdError, match="Scope needs at least one backticked path"):
+        brief.validate_worker_brief(empty_scope, "test -f x")
+    no_seam = VALID_BRIEF.replace("- Seam: the command under test.\n", "")
+    with pytest.raises(HdError, match='Acceptance needs a non-empty "Seam:" line'):
+        brief.validate_worker_brief(no_seam, "test -f x")
+
+
+def test_brief_acceptance_cases_and_coverage() -> None:
+    crammed = VALID_BRIEF.replace(
+        "- R1: input-a → expected-a\n- R2: input-b → expected-b",
+        "Acceptance: a -> b; c -> d",
+    )
+    with pytest.raises(HdError, match="found 1"):
+        brief.validate_worker_brief(crammed, "test -f x")
+    red_green = VALID_BRIEF.replace(
+        "- R1: input-a → expected-a\n- R2: input-b → expected-b",
+        "- Run TDD red → green\n- Run TDD red -> green",
+    )
+    with pytest.raises(HdError, match="found 0"):
+        brief.validate_worker_brief(red_green, "test -f x")
+    collision = VALID_BRIEF.replace(
+        "- R1: the first behavior is observable.\n- R2: the second behavior is observable.",
+        "- R1: the first behavior is observable.\n- R10: the tenth behavior is observable.",
+    ).replace(
+        "- R1: input-a → expected-a\n- R2: input-b → expected-b",
+        "- R10: input-a → expected-a",
+    )
+    with pytest.raises(HdError, match='missing "input → expected" case line\\(s\\) for: R1'):
+        brief.validate_worker_brief(collision, "test -f x")
+    seam_outside = VALID_BRIEF.replace("- Seam: the command under test.\n", "").replace(
+        "Context:\n", "Context:\n- Seam: not inside acceptance\n"
+    )
+    with pytest.raises(HdError, match='Acceptance needs a non-empty "Seam:" line'):
+        brief.validate_worker_brief(seam_outside, "test -f x")
+
+
+def test_brief_rejects_stub_checks() -> None:
+    for stub in ("true", ":", "git diff --check", "npx jest --listTests"):
+        content = VALID_BRIEF.replace("Check: `test -f src/a.txt`", f"Check: {stub}")
+        with pytest.raises(HdError, match=f"rejected stub: {stub}"):
+            brief.validate_worker_brief(content, stub)
+    chained = VALID_BRIEF.replace(
+        "Check: `test -f src/a.txt`", "Check: `git diff --check && test -f src/a.txt`"
+    )
+    brief.validate_worker_brief(chained, "git diff --check && test -f src/a.txt")
+
+
+def test_run_check_timeout_kills_grandchild(tmp_path: Path) -> None:
+    marker = tmp_path / "marker.txt"
+    command = f"( sleep 0.5; printf x > {shlex.quote(str(marker))} ) & sleep 10"
+    started = time.monotonic()
+    rc, _ = verify.run_check(command, cwd=tmp_path, timeout_s=0.2)
+    assert rc == 124
+    assert time.monotonic() - started < 5.0
+    time.sleep(0.8)
+    assert not marker.exists()
+
+
+def test_run_check_records_exit_and_output(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    rc, output = verify.run_check(
+        "printf 'hello\\n' && exit 3", cwd=tmp_path, run_dir=run_dir, name="w1"
+    )
+    assert rc == 3
+    assert output == "hello\n"
+    assert (run_dir / "w1.check-exit").read_text() == "3\n"
+    assert (run_dir / "w1.check-out").read_text() == "hello\n"
+    assert verify.run_check("", cwd=tmp_path, run_dir=run_dir, name="w1") == (0, "")
+    assert not (run_dir / "w1.check-exit").exists()
+
+
+def test_run_red_timeout_kills_grandchild_and_restores(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "impl.txt").write_text("base\n", encoding="utf-8")
+    (repo / "tests" / "check.sh").write_text("true\n", encoding="utf-8")
+    commit(repo, "base")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "src" / "impl.txt").write_text("worker\n", encoding="utf-8")
+    (repo / "tests" / "check.sh").write_text("worker check\n", encoding="utf-8")
+    new = repo / "src" / "new.sh"
+    new.write_text("#!/bin/sh\n", encoding="utf-8")
+    new.chmod(0o755)
+    marker = tmp_path / "marker.txt"
+    command = f"( sleep 0.5; printf x > {shlex.quote(str(marker))} ) & sleep 10"
+    red = tmp_path / "state" / "w1.red"
+    red.parent.mkdir()
+    rc = verify.run_red(
+        command,
+        cwd=repo,
+        red=red,
+        base=base,
+        changed=["tests/check.sh", "src/impl.txt", "src/new.sh"],
+        check_exit="0",
+        done=True,
+        timeout_s=0.2,
+        exit_path=tmp_path / "state" / "w1.red-exit",
+    )
+    assert rc == 124
+    time.sleep(0.8)
+    assert not marker.exists()
+    assert (tmp_path / "state" / "w1.red-exit").read_text() == "124\n"
+    assert (repo / "src" / "impl.txt").read_text() == "worker\n"
+    assert (repo / "src" / "new.sh").stat().st_mode & stat.S_IXUSR
+    assert not red.exists()
+
+
+def test_run_scope_bash_glob_semantics() -> None:
+    scope = ["src/", "tests/*.txt", "neg/[^x].txt"]
+    changed = ["src/a/b.py", "tests/t.txt", "neg/y.txt", "neg/x.txt", "other/x.py"]
+    assert verify.run_scope(scope=scope, changed=changed) == ["neg/x.txt", "other/x.py"]
+    assert verify.scope_matches(changed, scope) == ["neg/x.txt", "other/x.py"]
+    assert verify.scope_pattern_matches("neg/y.txt", "neg/[!x].txt")
+    assert not verify.scope_pattern_matches("neg/x.txt", "neg/[!x].txt")
+    assert verify.scope_pattern_matches("a/b", "a/?")
+    assert not verify.scope_pattern_matches("a/bb", "a/?")
+    assert verify.scope_pattern_matches("src/a/b.py", "src/")
+    assert not verify.scope_pattern_matches("src2/a.py", "src/")
+
+
+def test_run_scope_stateful_uses_scope_file_and_role_policy(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "w1.scope").write_text("src/\n", encoding="utf-8")
+    assert verify.run_scope(
+        changed=["src/a.py", "other/x.py"], run_dir=run_dir, name="w1", role="worker"
+    ) == ["other/x.py"]
+    (run_dir / "w2.scope").write_text("", encoding="utf-8")
+    assert verify.run_scope(changed=["other/x.py"], run_dir=run_dir, name="w2", role="worker") == []
+    assert verify.run_scope(
+        changed=["other/x.py"], run_dir=run_dir, name="w2", role="reviewer"
+    ) == ["other/x.py"]
+
+
+def test_restore_red_restores_added_modified_and_keeps_deleted_absent(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    red = tmp_path / "w1.red"
+    files = red / "files"
+    files.mkdir(parents=True)
+    (files / "added.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (files / "added.sh").chmod(0o755)
+    (files / "modified.txt").write_text("worker\n", encoding="utf-8")
+    os.symlink("new-target", files / "link")
+    (root / "modified.txt").write_text("base\n", encoding="utf-8")
+    os.symlink("old-target", root / "link")
+    (root / "deleted.txt").write_text("base\n", encoding="utf-8")
+    (red / "list").write_text(
+        "added\tadded.sh\nmodified\tmodified.txt\nmodified\tlink\ndeleted\tdeleted.txt\n",
+        encoding="utf-8",
+    )
+    assert verify.restore_red(root, red) == 4
+    assert (root / "added.sh").read_text() == "#!/bin/sh\n"
+    assert stat.S_IMODE((root / "added.sh").stat().st_mode) == 0o755
+    assert (root / "modified.txt").read_text() == "worker\n"
+    assert (root / "link").is_symlink()
+    assert os.readlink(root / "link") == "new-target"
+    assert not (root / "deleted.txt").exists()
+    assert not red.exists()
+
+
+def test_restore_red_keeps_backup_when_restore_fails(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "modified.txt").write_text("worker\n", encoding="utf-8")
+    red = tmp_path / "w1.red"
+    (red / "files").mkdir(parents=True)
+    (red / "list").write_text("modified\tmissing-backup.txt\n", encoding="utf-8")
+    with pytest.raises(HdError, match="red restore failed"):
+        verify.restore_red(root, red)
+    assert red.is_dir()
+    assert (red / "list").is_file()
+    assert (root / "modified.txt").read_text() == "worker\n"
+
+
+def _red_fixture(tmp_path: Path) -> tuple[Path, str, Path]:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "impl.txt").write_text("base\n", encoding="utf-8")
+    (repo / "src" / "gone.txt").write_text("gone base\n", encoding="utf-8")
+    (repo / "tests" / "check.sh").write_text("true\n", encoding="utf-8")
+    commit(repo, "base")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "src" / "impl.txt").write_text("worker\n", encoding="utf-8")
+    (repo / "src" / "gone.txt").unlink()
+    new = repo / "src" / "new.sh"
+    new.write_text("#!/bin/sh\n", encoding="utf-8")
+    new.chmod(0o755)
+    (repo / "tests" / "check.sh").write_text("worker check\n", encoding="utf-8")
+    red = tmp_path / "state" / "w1.red"
+    red.parent.mkdir()
+    return repo, base, red
+
+
+def test_run_red_backs_up_and_restores_worker_tree(tmp_path: Path) -> None:
+    repo, base, red = _red_fixture(tmp_path)
+    out_path = tmp_path / "state" / "w1.red-out"
+    exit_path = tmp_path / "state" / "w1.red-exit"
+    rc = verify.run_red(
+        'test "$(cat src/impl.txt)" = base && test -f src/gone.txt && test ! -e src/new.sh',
+        cwd=repo,
+        red=red,
+        base=base,
+        changed=["tests/check.sh", "src/impl.txt", "src/gone.txt", "src/new.sh"],
+        check_exit=0,
+        done=True,
+        out_path=out_path,
+        exit_path=exit_path,
+    )
+    assert rc == 0
+    assert exit_path.read_text() == "0\n"
+    assert out_path.read_text() == "\n"
+    assert (repo / "src" / "impl.txt").read_text() == "worker\n"
+    assert not (repo / "src" / "gone.txt").exists()
+    assert stat.S_IMODE((repo / "src" / "new.sh").stat().st_mode) == 0o755
+    assert not red.exists()
+
+
+def test_run_red_restores_modified_symlink(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    os.symlink("old-target", repo / "src" / "link")
+    (repo / "tests" / "check.sh").write_text("true\n", encoding="utf-8")
+    commit(repo, "base")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "src" / "link").unlink()
+    os.symlink("worker-target", repo / "src" / "link")
+    (repo / "tests" / "check.sh").write_text("worker check\n", encoding="utf-8")
+    red = tmp_path / "state" / "w1.red"
+    red.parent.mkdir()
+    rc = verify.run_red(
+        'test "$(readlink src/link)" = old-target',
+        cwd=repo,
+        red=red,
+        base=base,
+        changed=["tests/check.sh", "src/link"],
+        check_exit="0",
+        done=True,
+    )
+    assert rc == 0
+    assert os.readlink(repo / "src" / "link") == "worker-target"
+    assert not red.exists()
+
+
+def test_run_red_refuses_symlink_ancestor(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "real").mkdir()
+    (repo / "real" / "impl.txt").write_text("base\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "check.sh").write_text("true\n", encoding="utf-8")
+    commit(repo, "base")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    os.symlink("real", repo / "link")
+    red = tmp_path / "state" / "w1.red"
+    red.parent.mkdir()
+    with pytest.raises(HdError, match="through symlink link"):
+        verify.run_red(
+            "true",
+            cwd=repo,
+            red=red,
+            base=base,
+            changed=["tests/check.sh", "link/impl.txt"],
+            check_exit="0",
+            done=True,
+        )
+    assert (repo / "link").is_symlink()
+    assert not red.exists()
+
+
+def test_run_red_skip_conditions(tmp_path: Path) -> None:
+    repo, base, red = _red_fixture(tmp_path)
+    changed = ["tests/check.sh", "src/impl.txt"]
+    common: dict[str, object] = {
+        "cwd": repo,
+        "red": red,
+        "base": base,
+        "changed": changed,
+        "check_exit": "0",
+        "done": True,
+    }
+
+    def skipped(**overrides: object) -> int | None:
+        return verify.run_red("true", **{**common, **overrides})  # type: ignore[arg-type]
+
+    assert skipped(done=False) is None
+    assert skipped(red_skip=True) is None
+    assert skipped(concurrent=True) is None
+    assert skipped(check_exit=1) is None
+    assert skipped(role="scout") is None
+    assert skipped(changed=["tests/check.sh", "docs/notes.md"]) is None
+    assert skipped(changed=[]) is None
+    assert not red.exists()
+    assert (repo / "src" / "impl.txt").read_text() == "worker\n"
+
+
+def test_run_red_refuses_interrupted_backup(tmp_path: Path) -> None:
+    repo, base, red = _red_fixture(tmp_path)
+    red.mkdir(parents=True)
+    (red / "list").write_text("added\tsrc/x\n", encoding="utf-8")
+    with pytest.raises(HdError, match="interrupted red run"):
+        verify.run_red(
+            "true",
+            cwd=repo,
+            red=red,
+            base=base,
+            changed=["tests/check.sh", "src/impl.txt"],
+            check_exit="0",
+            done=True,
+        )
+
+
+def test_run_claims_counts_and_exact_details(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "a.txt").write_text(
+        "".join(f"l{index}\n" for index in range(1, 11)), encoding="utf-8"
+    )
+    (repo / "src" / "strings.txt").write_text("needle\n", encoding="utf-8")
+    commit(repo, "files")
+    out = "\n".join(
+        [
+            "- `src/a.txt:5` — `l5`",
+            "- `src/a.txt:2` — `l9`",
+            "- `src/missing.txt:1` — `x`",
+            "ABSENT: `needle`",
+        ]
+    )
+    claims_path = tmp_path / "w1.claims"
+    claims = verify.run_claims(out, cwd=repo, claims_path=claims_path)
+    assert (claims.cited, claims.bad, claims.absent, claims.found) == (3, 2, 1, 1)
+    assert claims.as_dict() == {"cited": 3, "bad": 2, "absent": 1, "found": 1}
+    assert claims_path.read_text(encoding="utf-8") == (
+        "3 2 1 1\n"
+        "  src/a.txt:2 `l9`: not within 3 lines\n"
+        "  src/missing.txt:1 `x`: no such file\n"
+        "  ABSENT `needle`: src/strings.txt:1\n"
+    )
+
+
+def test_run_claims_refs_normalization_and_absents(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "old.txt").write_text("old1\nold2\nold3\n", encoding="utf-8")
+    (repo / "src" / "multi.txt").write_text('foo(\n  "bar")\n', encoding="utf-8")
+    (repo / "src" / "a.txt").write_text(
+        "".join(f"l{index}\n" for index in range(1, 11)), encoding="utf-8"
+    )
+    commit(repo, "old")
+    git(repo, "tag", "old-tag")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "after")
+    (repo / "src" / "old.txt").unlink()
+    out = "\n".join(
+        [
+            "- `HEAD~1:src/old.txt:2` — `old2`",
+            "- `old-tag:./src/old.txt:3` — `  old3  `",
+            "- `nosuchref:src/old.txt:1` — `old1`",
+            '- `src/multi.txt:1-2` — `foo("bar")`',
+            "- `src/a.txt:5` — `l5 ...`",
+            "- `src/a.txt:5` — `:6`",
+        ]
+    )
+    claims = verify.run_claims(out, cwd=repo)
+    assert (claims.cited, claims.bad, claims.absent, claims.found) == (5, 1, 0, 0)
+    assert claims.details == ("  nosuchref:src/old.txt:1 `old1`: no such file",)
+
+
+def test_claim_absent_matches_cap_at_ten(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "needles.txt").write_text(
+        "".join(f"needle{index}\n" for index in range(1, 13)), encoding="utf-8"
+    )
+    commit(repo, "needles")
+    matches = verify.claim_matches("needle", cwd=repo)
+    assert len(matches) == 10
+    assert matches[0] == "src/needles.txt:1"
+    assert matches[-1] == "src/needles.txt:10"
+    claims = verify.run_claims("ABSENT: `needle`", cwd=repo)
+    assert (claims.absent, claims.found) == (1, 1)
+    detail = claims.details[0]
+    assert detail.count(", ") == 9
+    assert "src/needles.txt:10" in detail
+    assert "src/needles.txt:11" not in detail
+
+
+def test_run_claims_tilde_path(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "note.txt").write_text("base\ntarget line\n", encoding="utf-8")
+    claims = verify.run_claims("`~/note.txt:2` — `target line`", cwd=repo, home=home)
+    assert (claims.cited, claims.bad) == (1, 0)
+
+
+def test_run_claims_without_git_uses_grep(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    claims = verify.run_claims("ABSENT: `two`", cwd=plain)
+    assert (claims.absent, claims.found) == (1, 1)
+    assert "./a.txt:2" in claims.details[0]
+
+
+def test_tree_exclusivity_is_run_local(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    first = tmp_path / "run-first"
+    second = tmp_path / "run-second"
+    second.mkdir()
+    directory_with_agents(first, "scout", "scout", repo)
+    alive = lambda name: name == "scout"  # noqa: E731
+    error = gates.check_tree_exclusivity("w1", "worker", run_dir=first, cwd=repo, alive=alive)
+    assert error is not None
+    assert "active ask" in error
+    assert "scout (scout)" in error
+    assert (
+        gates.check_tree_exclusivity("w1", "worker", run_dir=second, cwd=repo, alive=alive) is None
+    )
+    assert (
+        gates.check_tree_exclusivity(
+            "w1", "worker", run_dir=tmp_path / "empty-run", cwd=repo, alive=alive
+        )
+        is None
+    )
+    (first / "scout.ask-end").write_text("101\n", encoding="utf-8")
+    assert (
+        gates.check_tree_exclusivity("w1", "worker", run_dir=first, cwd=repo, alive=alive) is None
+    )
+
+
+def test_tree_exclusivity_ignores_dead_and_non_worker_peers(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    run_dir = tmp_path / "run"
+    directory_with_agents(run_dir, "scout", "scout", repo)
+    dead = lambda name: False  # noqa: E731
+    assert (
+        gates.check_tree_exclusivity("w1", "worker", run_dir=run_dir, cwd=repo, alive=dead) is None
+    )
+    assert (
+        gates.check_tree_exclusivity(
+            "w9", "scout", run_dir=run_dir, cwd=repo, alive=lambda name: name == "scout"
+        )
+        is None
+    )
+    directory_with_agents(run_dir, "w1", "worker", repo)
+    error = gates.check_tree_exclusivity(
+        "w1", "worker", run_dir=run_dir, cwd=repo, alive=lambda name: name == "w1"
+    )
+    assert error is not None and "active ask" in error
+    directory_with_agents(run_dir, "other", "worker", repo)
+    error = gates.check_tree_exclusivity(
+        "w9", "reviewer", run_dir=run_dir, cwd=repo, alive=lambda name: name == "other"
+    )
+    assert error is not None and "active worker" in error
+
+
+def test_run_concurrent_records_overlapping_asks(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    run_dir = tmp_path / "run"
+    directory_with_agents(run_dir, "w1", "worker", repo, started=100)
+    directory_with_agents(run_dir, "w2", "worker", repo, started=190)
+    (run_dir / "w2.ask-end").write_text("200\n", encoding="utf-8")
+    directory_with_agents(run_dir, "w3", "worker", repo, started=150)
+    directory_with_agents(run_dir, "w4", "worker", repo, started=1)
+    (run_dir / "w4.ask-end").write_text("2\n", encoding="utf-8")
+    alive = lambda name: name == "w3"  # noqa: E731
+    others = gates.run_concurrent("w1", run_dir=run_dir, cwd=repo, alive=alive)
+    assert others == ["w2", "w3"]
+    assert (run_dir / "w1.concurrent").read_text() == "w2\nw3\n"
+    alive_none = lambda name: False  # noqa: E731
+    assert gates.run_concurrent("w1", run_dir=run_dir, cwd=repo, alive=alive_none) == ["w2"]
+
+
+def _record_review_ask(
+    run_root: Path,
+    run_dir: Path,
+    *,
+    head: str = "a" * 40,
+    model: str = "prov/m1",
+    name: str = "rva",
+    callback: Callable[[gates.ReviewAsk], None] | None = None,
+) -> gates.ReviewAsk:
+    return gates.record_review_ask(
+        name,
+        "/repo",
+        "main",
+        head,
+        model,
+        run_dir=run_dir,
+        run_root=run_root,
+        target=f"{name}-379c",
+        now=1000,
+        callback=callback,
+    )
+
+
+def test_review_gate_atomic_publication_and_cross_run_dir_block(tmp_path: Path) -> None:
+    run_root = tmp_path / "cache" / "herdr-delegate"
+    first = run_root / "p0"
+    second = run_root / "p1"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    (first / "rva.ask-end").write_text("1\n", encoding="utf-8")
+    observed: dict[str, object] = {}
+
+    def callback(record: gates.ReviewAsk) -> None:
+        observed["id"] = record.id
+        observed["ledger"] = (run_root / "reviews.jsonl").read_text(encoding="utf-8")
+        observed["start"] = (first / "rva.ask-start").is_file()
+        observed["review_id"] = (first / "rva.review-id").read_text(encoding="utf-8").strip()
+        observed["ask_end"] = (first / "rva.ask-end").exists()
+        descriptor = os.open(run_root / ".review.flock", os.O_RDWR)
+        try:
+            with pytest.raises(OSError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(descriptor)
+
+    record = _record_review_ask(run_root, first, model="prov/m1:high", callback=callback)
+    assert record.id == "r1"
+    assert record.model == "prov/m1"
+    assert observed["id"] == "r1"
+    assert '"id":"r1"' in str(observed["ledger"])
+    assert observed["start"] is True
+    assert observed["review_id"] == "r1"
+    assert observed["ask_end"] is False
+    assert not (first / "rva.ask-end").exists()
+    (second / "rva.ask-end").write_text("1\n", encoding="utf-8")
+    error = gates.check_review_gate(
+        "rva",
+        "/repo",
+        "main",
+        "a" * 40,
+        "prov/m1",
+        run_root=run_root,
+        alive=lambda target: True,
+    )
+    assert error == (
+        "cannot ask reviewer rva: model prov/m1 already reviewed /repo at aaaaaaaa (by rva)"
+    )
+
+
+def test_review_gate_rounds_and_force(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    first = run_root / "p0"
+    second = run_root / "p1"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    _record_review_ask(run_root, first, head="a" * 40, model="prov/m1")
+    _record_review_ask(run_root, second, head="b" * 40, model="prov/m2")
+    alive = lambda target: True  # noqa: E731
+    error = gates.check_review_gate(
+        "rva", "/repo", "main", "c" * 40, "prov/m3", run_root=run_root, alive=alive
+    )
+    assert error is not None and "already has 2 review rounds" in error
+    error = gates.check_review_gate(
+        "rva", "/repo", "main", "b" * 40, "prov/m3", run_root=run_root, alive=alive
+    )
+    assert error is not None and "re-review" in error and "rva" in error
+    assert (
+        gates.check_review_gate(
+            "rva",
+            "/repo",
+            "main",
+            "c" * 40,
+            "prov/m3",
+            force=True,
+            run_root=run_root,
+            alive=alive,
+        )
+        is None
+    )
+
+
+def test_review_gate_done_model_overrides_ledger(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = run_root / "p0"
+    run_dir.mkdir(parents=True)
+    _record_review_ask(run_root, run_dir, model="prov/m1")
+    gates.record_review_done("r1", "prov/m2:high", run_root=run_root)
+    assert (run_root / "review-done" / "r1").read_text() == "prov/m2\n"
+    blocked = gates.check_review_gate(
+        "rva",
+        "/repo",
+        "main",
+        "a" * 40,
+        "prov/m2",
+        run_root=run_root,
+        alive=lambda target: True,
+    )
+    assert blocked is not None and "model prov/m2 already reviewed" in blocked
+    allowed = gates.check_review_gate(
+        "rva",
+        "/repo",
+        "main",
+        "a" * 40,
+        "prov/m1",
+        run_root=run_root,
+        alive=lambda target: True,
+    )
+    assert allowed is None
+
+
+def test_review_gate_ignores_inactive_previous_ask(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = run_root / "p0"
+    run_dir.mkdir(parents=True)
+    _record_review_ask(run_root, run_dir, model="prov/m1")
+    assert (
+        gates.check_review_gate(
+            "rva",
+            "/repo",
+            "main",
+            "a" * 40,
+            "prov/m1",
+            run_root=run_root,
+            alive=lambda target: False,
+        )
+        is None
+    )
+
+
+def _journal_state(run_dir: Path, name: str) -> Path:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / f"{name}.role").write_text("worker\n", encoding="utf-8")
+    (run_dir / f"{name}.agent").write_text("pi\n", encoding="utf-8")
+    (run_dir / f"{name}.model").write_text("prov/m1\n", encoding="utf-8")
+    (run_dir / f"{name}.out").write_text(f"{run_dir}/{name}-01.md\n", encoding="utf-8")
+    (run_dir / f"{name}-01.md").write_text("did it\nSTATUS: done\n", encoding="utf-8")
+    (run_dir / f"{name}.check").write_text("test -f x", encoding="utf-8")
+    (run_dir / f"{name}.check-exit").write_text("0\n", encoding="utf-8")
+    (run_dir / f"{name}.scope").write_text("src/\n", encoding="utf-8")
+    (run_dir / f"{name}.changed").write_text("src/a.py\n", encoding="utf-8")
+    (run_dir / f"{name}.outside").write_text("", encoding="utf-8")
+    (run_dir / f"{name}.concurrent").write_text("w2\n", encoding="utf-8")
+    return run_dir
+
+
+def test_journal_ask_worker_has_null_claims(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    now = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=2)))
+    event = journal.journal_ask(
+        "w1",
+        None,
+        run_dir=run_dir,
+        run_root=run_root,
+        reply="did it\nSTATUS: done\nnoise",
+        now=now,
+    )
+    assert event["event"] == "ask"
+    assert event["ts"] == "2025-01-02T03:04:05+0200"
+    assert event["status"] == "STATUS: done"
+    assert event["claims"] is None
+    assert "claims" in event
+    assert event["check_exit"] == "0"
+    assert event["outside_scope"] == []
+    assert event["scope"] == ["src/"]
+    assert event["changed"] == ["src/a.py"]
+    assert event["concurrent"] == ["w2"]
+    assert event["models"] == ["prov/m1"]
+    assert event["red_exit"] is None
+    assert event["brief"] == f"{run_dir}/w1-01.brief"
+    assert event["payload"] == f"{run_dir}/w1-01.md"
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line == event
+    assert line["red_exit"] is None
+
+
+def test_journal_ask_scout_claims_and_red_exit(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "sc")
+    (run_dir / "sc.role").write_text("scout\n", encoding="utf-8")
+    (run_dir / "sc.tried").write_text("prov/m0\n", encoding="utf-8")
+    (run_dir / "sc.tried-errors").write_text("boom\nbang\n", encoding="utf-8")
+    (run_dir / "sc.red-exit").write_text("2\n", encoding="utf-8")
+    claims = verify.Claims(cited=1, bad=0, absent=0, found=0)
+    event = journal.journal_ask("sc", claims, run_dir=run_dir, run_root=run_root)
+    assert event["claims"] == {"cited": 1, "bad": 0, "absent": 0, "found": 0}
+    assert event["red_exit"] == 2
+    assert event["models"] == ["prov/m0", "prov/m1"]
+    assert event["fallback_errors"] == ["boom", "bang"]
+    assert event["role"] == "scout"
+
+
+def test_journal_note_appends_note_event(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_note("w1", "hello", run_dir=run_dir, run_root=run_root)
+    assert event["event"] == "note"
+    assert event["text"] == "hello"
+    assert event["brief"] == f"{run_dir}/w1-01.brief"
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line == event
+
+
+def test_record_review_ask_gate_rejection_publishes_nothing(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = run_root / "p0"
+    with pytest.raises(HdError, match="review refused by gate"):
+        gates.record_review_ask(
+            "rva",
+            "/repo",
+            "main",
+            "a" * 40,
+            "prov/m1",
+            run_dir=run_dir,
+            run_root=run_root,
+            target="rva-379c",
+            gate=lambda: "review refused by gate",
+        )
+    assert not (run_root / "reviews.jsonl").exists()
+    assert not (run_root / "review-seq").exists()
+    assert not (run_dir / "rva.review-id").exists()
+    assert not (run_dir / "rva.ask-start").exists()
+
+
+def test_review_admission_gate_is_atomic_across_threads(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dirs = [run_root / "p0", run_root / "p1"]
+    barrier = threading.Barrier(2)
+    results: list[gates.ReviewAsk | HdError] = []
+    results_lock = threading.Lock()
+
+    def gate() -> str | None:
+        return gates.check_review_gate(
+            "rva",
+            "/repo",
+            "main",
+            "a" * 40,
+            "prov/m1",
+            run_root=run_root,
+            alive=lambda target: True,
+        )
+
+    def attempt(run_dir: Path) -> None:
+        barrier.wait(timeout=5)
+        try:
+            record = gates.record_review_ask(
+                "rva",
+                "/repo",
+                "main",
+                "a" * 40,
+                "prov/m1",
+                run_dir=run_dir,
+                run_root=run_root,
+                target="rva-379c",
+                now=1000,
+                gate=gate,
+            )
+        except HdError as error:
+            with results_lock:
+                results.append(error)
+        else:
+            with results_lock:
+                results.append(record)
+
+    threads = [threading.Thread(target=attempt, args=(run_dir,)) for run_dir in run_dirs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    winners = [result for result in results if isinstance(result, gates.ReviewAsk)]
+    losers = [result for result in results if isinstance(result, HdError)]
+    assert len(winners) == 1
+    assert len(losers) == 1
+    assert "already reviewed" in str(losers[0])
+    ledger = (run_root / "reviews.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(ledger) == 1
+    assert (run_root / "review-seq").read_text(encoding="utf-8") == "1\n"
+    winner = winners[0]
+    for run_dir in run_dirs:
+        published = (run_dir / "rva.review-id").is_file()
+        assert published is (str(run_dir) == winner.rd)
+
+
+def test_scope_invalid_bash_range_never_matches() -> None:
+    assert verify.scope_pattern_matches("z", "[z-a]") is False
+    assert verify.scope_pattern_matches("a", "[z-a]") is False
+    assert verify.scope_pattern_matches("-", "[z-a]") is False
+    assert verify.scope_matches(["z", "a"], ["[z-a]"]) == ["z", "a"]
+    assert verify.scope_pattern_matches("neg/y.txt", "neg/[^x].txt")
+    assert not verify.scope_pattern_matches("neg/x.txt", "neg/[^x].txt")
+    assert verify.scope_pattern_matches("neg/y.txt", "neg/[!x].txt")
+    assert not verify.scope_pattern_matches("neg/x.txt", "neg/[!x].txt")
+
+
+CHECK_SCRIPT = """
+import sys
+from hdlib.verify import run_check
+run_check(sys.argv[1], cwd=sys.argv[2], run_dir=sys.argv[3], name="w1", timeout_s=60)
+"""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return True
+    try:
+        fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
+    except OSError:
+        return True
+    return len(fields) > 2 and fields[2] != "Z"
+
+
+def test_run_check_sigterm_kills_process_group_and_records_124(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    run_dir = tmp_path / "state"
+    run_dir.mkdir()
+    skill_dir = Path(__file__).resolve().parents[1]
+    environment = dict(os.environ)
+    existing = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = f"{skill_dir}{os.pathsep}{existing}" if existing else str(skill_dir)
+    command = (
+        "echo $$ > child.pid; "
+        "( sleep 3; printf x > marker.txt ) & "
+        "echo $! > grandchild.pid; "
+        "echo ready > ready.txt; "
+        "sleep 60"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", CHECK_SCRIPT, command, str(work), str(run_dir)],
+        env=environment,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (work / "ready.txt").exists():
+            if process.poll() is not None:
+                pytest.fail(f"run_check helper exited early: {process.returncode}")
+            if time.monotonic() > deadline:
+                pytest.fail("run_check helper never started its command")
+            time.sleep(0.01)
+        child = int((work / "child.pid").read_text(encoding="utf-8"))
+        grandchild = int((work / "grandchild.pid").read_text(encoding="utf-8"))
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert (run_dir / "w1.check-exit").read_text(encoding="utf-8") == "124\n"
+    time.sleep(3.5)
+    assert not (work / "marker.txt").exists()
+    assert not _pid_alive(child)
+    assert not _pid_alive(grandchild)
+
+
+def test_run_check_restores_preexisting_signal_handlers(tmp_path: Path) -> None:
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def custom(signum: int, frame: object) -> None:
+        pass
+
+    saved = {signum: signal.getsignal(signum) for signum in signals}
+    try:
+        for signum in signals:
+            signal.signal(signum, custom)
+        rc, _ = verify.run_check("true", cwd=tmp_path)
+        assert rc == 0
+        for signum in signals:
+            assert signal.getsignal(signum) is custom
+    finally:
+        for signum, handler in saved.items():
+            signal.signal(signum, handler)
