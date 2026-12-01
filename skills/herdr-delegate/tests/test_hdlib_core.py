@@ -164,6 +164,53 @@ def isolate_tempdir(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Path:
     return directory
 
 
+def wait_for_second_start(timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.time() % 1.0 > 0.15:
+        if time.monotonic() >= deadline:
+            pytest.fail("wall clock did not reach the start of a second")
+        time.sleep(0.01)
+
+
+def wait_past_second(second: int, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.time() < second + 1.05:
+        if time.monotonic() >= deadline:
+            pytest.fail("wall clock did not advance past the snapshot timestamp")
+        time.sleep(0.01)
+
+
+def snapshot_race_repo(path: Path, attempts: int = 8) -> Path:
+    for attempt in range(attempts):
+        repo = path / f"race-{attempt}"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        wait_for_second_start()
+        tracked = repo / "tracked.txt"
+        tracked.write_text("original\n", encoding="utf-8")
+        git(repo, "add", "tracked.txt")
+        git(repo, "commit", "-qm", "init")
+        tracked.write_text("modified\n", encoding="utf-8")
+        index = repo / ".git" / "index"
+        debug = git(repo, "ls-files", "--debug", "tracked.txt")
+        cached: dict[str, str] = {}
+        for line in debug.splitlines():
+            key, separator, value = line.strip().partition(": ")
+            if separator and key in {"mtime", "ctime", "size"}:
+                cached[key] = value.split()[0]
+        if set(cached) != {"mtime", "ctime", "size"}:
+            pytest.fail(f"unexpected git ls-files --debug output: {debug}")
+        stat = tracked.stat()
+        if (
+            int(cached["mtime"].split(":")[0]) == int(stat.st_mtime)
+            and int(cached["ctime"].split(":")[0]) == int(stat.st_ctime)
+            and int(cached["size"]) == stat.st_size
+            and int(index.stat().st_mtime) == int(stat.st_mtime)
+        ):
+            return repo
+    pytest.fail(f"could not create a same-second snapshot race in {attempts} attempts")
+
+
 def test_env_lead_tag_matches_bash_digest() -> None:
     assert hd_env.lead_tag("test:p0") == "379c"
     assert hd_env.lead_tag("") == "d41d"
@@ -766,6 +813,31 @@ def test_herdr_snapshot_tree_includes_tracked_file_now_ignored(
     assert "tracked.txt" in git(repo, "ls-tree", "-r", "--name-only", tree).splitlines()
     assert git(repo, "show", f"{tree}:tracked.txt") == "modified\n"
     assert (repo / ".git" / "index").read_bytes() == index_before
+    assert list(scratch.iterdir()) == []
+
+
+def test_herdr_snapshot_tree_keeps_same_size_same_second_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = snapshot_race_repo(tmp_path)
+    scratch = isolate_tempdir(monkeypatch, tmp_path / "scratch")
+    (repo / ".gitignore").write_text("tracked.txt\n", encoding="utf-8")
+    (repo / "added.txt").write_text("added\n", encoding="utf-8")
+    index = repo / ".git" / "index"
+    wait_past_second(int(index.stat().st_mtime))
+    index_before = index.read_bytes()
+    index_mtime_before = index.stat().st_mtime_ns
+    tree = herdr.snapshot_tree(repo)
+    assert re.fullmatch(r"[0-9a-f]{40}", tree)
+    assert git(repo, "ls-tree", "-r", "--name-only", tree).splitlines() == [
+        ".gitignore",
+        "added.txt",
+        "tracked.txt",
+    ]
+    assert git(repo, "show", f"{tree}:tracked.txt") == "modified\n"
+    assert git(repo, "show", f"{tree}:added.txt") == "added\n"
+    assert index.read_bytes() == index_before
+    assert index.stat().st_mtime_ns == index_mtime_before
     assert list(scratch.iterdir()) == []
 
 

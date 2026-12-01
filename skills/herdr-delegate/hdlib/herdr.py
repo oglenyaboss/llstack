@@ -64,7 +64,7 @@ def snapshot_tree(directory: str | Path) -> str:
         index_file = Path(temporary) / "index"
         real_index = _index_path(directory)
         if real_index is not None and real_index.is_file():
-            shutil.copyfile(real_index, index_file)
+            shutil.copy2(real_index, index_file)
         added = _git(index_file, directory, "add", "-A")
         if added.returncode != 0:
             raise HdError(f"git add -A failed in {directory}: {added.stderr.strip()}")
