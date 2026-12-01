@@ -143,12 +143,12 @@ case_spawn_tui() {
   assert_jq '(.hooks.events | keys | sort) == ["PermissionRequest","PostToolUse","PostToolUseFailure","PreToolUse","SessionStart","Stop","UserPromptSubmit"]' "$config" "only named hook events"
   assert_jq_vars "$config" '[
     .hooks.events[][].hooks[]
-    | select(.type == "process" and .command == "bash" and .args[0] == $hook and .args[1] == $state)
-  ] | length == 7' "all hooks point at the private state" --arg hook "$ROOT/zcode-hook" --arg state "$state"
+    | select(.type == "process" and .command == "python3" and .args[0] == $hook and .args[1] == $state)
+  ] | length == 7' "all hooks point at the private state" --arg hook "$ROOT/hdlib/zcode_hook.py" --arg state "$state"
   [[ ! -e zcode.json ]] || t_fail "hd wrote zcode.json into the project"
 
   run="$(<"$FAKE_DIR/panes/$pane/run")"
-  assert_contains "$run" "$ROOT/zcode-launch" "launcher"
+  assert_contains "$run" "$ROOT/hdlib/zcode_launch.py" "launcher"
   assert_contains "$run" "$state" "launcher state dir"
   assert_not_contains "$run" '--prompt' "launcher"
   assert_not_contains "$run" ' -p ' "launcher"
@@ -782,6 +782,50 @@ SCRIPT
   assert_contains "$(cat "$FAKE_DIR/calls.log")" $'pane\trelease-agent' "launcher releases on exit"
 }
 
+case_resume_pre_upgrade_profile() {
+  zcode_setup
+  hd_run spawn w1 worker
+  assert_eq 0 "$HD_RC" "zcode spawn"
+  local state config hook_out hook_rc
+  state="$(zstate w1)"
+  config="$state/home/.zcode/cli/config.json"
+  hd_run stop w1
+  assert_eq 0 "$HD_RC" "stop before the upgrade"
+  jq --arg hook "$ROOT/zcode-hook" --arg state "$state" '
+    .hooks.events |= with_entries(
+      .value = [{hooks: [{type: "process", command: "bash", args: [$hook, $state], timeoutMs: 5000}]}]
+    )
+  ' "$config" > "$CASE_TMP/bash-era-config.json"
+  ( umask 077; cp "$CASE_TMP/bash-era-config.json" "$config" )
+  assert_jq_vars "$(cat "$config")" \
+    '[.hooks.events[][].hooks[] | select(.command == "bash")] | length == 7' \
+    "seeded bash-era hook config"
+
+  hd_run resume w1
+  assert_eq 0 "$HD_RC" "resume a stopped pre-upgrade profile"
+  assert_contains "$HD_OUT" 'spawned w1 role=worker agent=zcode' "resume spawn line"
+  assert_jq_vars "$(cat "$config")" '[
+    .hooks.events[][].hooks[]
+    | select(.command == "python3" and .args[0] == $hook and .args[1] == $state)
+  ] | length == 7' "resume upgrades every hook to python3" \
+    --arg hook "$ROOT/hdlib/zcode_hook.py" --arg state "$state"
+
+  local command hook_path
+  command="$(jq -r '.hooks.events.SessionStart[0].hooks[0].command' "$config")"
+  hook_path="$(jq -r '.hooks.events.SessionStart[0].hooks[0].args[0]' "$config")"
+  assert_eq python3 "$command" "upgraded hook command"
+  assert_eq "$ROOT/hdlib/zcode_hook.py" "$hook_path" "upgraded hook path"
+  set +e
+  hook_out="$(cd "$CASE_TMP" && printf '%s\n' '{"hookEventName":"SessionStart","sessionId":"sess-upgrade"}' \
+    | "$command" "$hook_path" "$state" 2>&1)"
+  hook_rc=$?
+  set -e
+  assert_eq 0 "$hook_rc" "python hook exit from an unrelated cwd"
+  assert_contains "$hook_out" '"additionalContext"' "python hook output from an unrelated cwd"
+  assert_file_contains "$state/events.jsonl" 'sess-upgrade' "python hook recorded the session"
+  assert_file_contains "$state/context.md" '# Role: worker' "resumed private context"
+}
+
 case_resume_after_tui_exit() {
   zcode_setup
   hd_run spawn w1 worker
@@ -1293,6 +1337,7 @@ run_case zcode_fallback_to_pi case_fallback_to_pi
 run_case zcode_fallback_zcode_log case_fallback_zcode_log
 run_case zcode_cancelled case_cancelled
 run_case zcode_stop_resume case_stop_resume
+run_case zcode_resume_pre_upgrade_profile case_resume_pre_upgrade_profile
 run_case zcode_resume_after_tui_exit case_resume_after_tui_exit
 run_case zcode_resume_manual_session case_resume_manual_session
 run_case zcode_resume_empty case_resume_empty

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -354,8 +355,8 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
 
 
 def _fallback_ready(name: str) -> bool:
-    out = state.read_out(name)
-    if not out or not Path(out).is_file() or Path(out).stat().st_size == 0:
+    out = state.path(name, "out")
+    if not out.is_file() or out.stat().st_size == 0:
         return False
     try:
         entries = json.loads(state.read_fallback(name) or "[]")
@@ -449,7 +450,13 @@ def _fallback_switch(
 def _fallback_message(name: str) -> str:
     out = state.read_out(name)
     brief_path = Path(out[:-3] + ".brief") if out.endswith(".md") else Path(f"{out}.brief")
-    brief = brief_path.read_text(encoding="utf-8").rstrip("\n")
+    try:
+        brief = brief_path.read_text(encoding="utf-8").rstrip("\n")
+    except OSError as error:
+        raise HdError(
+            f"cannot read the fallback brief {brief_path}: {error.strerror or error};"
+            f" the fallback for {name} was not started and the ask is still open"
+        ) from None
     return (
         "A previous attempt at this brief ended on a provider error on another model. The"
         " working tree may hold its unfinished changes: check git status and git diff before"
@@ -619,10 +626,11 @@ def settle_ask(
             if _fallback_ready(name):
                 skip = _fallback_refusal(name)
                 if not skip:
+                    message = _fallback_message(name)
                     line = _fallback_switch(name, error, client=client, zcode=zcode)
                     result = _answer_turn(
                         name,
-                        _fallback_message(name),
+                        message,
                         timeout,
                         "fallback",
                         "moved to a fallback model",
@@ -824,6 +832,8 @@ def settle_ask(
                     False,
                 )
             if code != 0:
+                sys.stdout.write(output + "\n")
+                sys.stdout.flush()
                 _dispatch_error(name, dispatch_output, code)
         elif code != 0:
             if "timeout" in dispatch_output:
@@ -841,6 +851,8 @@ def settle_ask(
                     ),
                     False,
                 )
+            sys.stdout.write(output + "\n")
+            sys.stdout.flush()
             _dispatch_error(name, dispatch_output, code)
         settled = settle_ask(name, timeout, client=client, zcode=zcode)
         return Settlement("\n".join([output, settled.output]), settled.settled)

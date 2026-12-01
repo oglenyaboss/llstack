@@ -347,16 +347,7 @@ Scope: `new.txt`'
 
 case_check_gtimeout_fallback() {
   spawn_w1
-  [[ -n "$TIMEOUT" ]] || t_fail "this case needs timeout or gtimeout"
-  local fake_gt="$CASE_TMP/fake-gtimeout"
-  mkdir -p "$fake_gt"
-  cat > "$fake_gt/gtimeout" <<EOF
-#!/usr/bin/env bash
-printf 'gtimeout\\n' >> "\$FAKE_DIR/gtimeout.log"
-exec "$TIMEOUT" "\$@"
-EOF
-  chmod +x "$fake_gt/gtimeout"
-  export PATH="$fake_gt:$(path_without timeout)"
+  export PATH="$(path_without timeout gtimeout)"
   write_hook <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -370,23 +361,32 @@ EOF
 
 Check: `test -f src/b.txt`'
   hd_run ask w1 "$brief"
-  assert_eq 0 "$HD_RC" "hd ask through gtimeout"
+  assert_eq 0 "$HD_RC" "hd ask without timeout or gtimeout"
   assert_contains "$HD_OUT" "--- check: test -f src/b.txt"
   assert_contains "$HD_OUT" "exit=0"
-  assert_exists "$FAKE_DIR/gtimeout.log" "gtimeout log"
+  assert_not_contains "$HD_OUT" "Check needs timeout or gtimeout" "native timeout refusal"
+  assert_eq 0 "$(cat "$(state_file w1.check-exit)")" "check exit recorded natively"
 }
 
 case_check_without_timeout() {
   spawn_w1
   export PATH="$(path_without timeout gtimeout)"
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+turn "$2" "did it
+STATUS: done"
+EOF
   local brief='Do the work.
 
 Check: `true`'
   hd_run ask w1 "$brief"
-  assert_eq 1 "$HD_RC" "hd ask without a timeout binary"
-  assert_contains "$HD_OUT" "Check needs timeout or gtimeout"
-  assert_eq 0 "$(prompt_calls)" "agent prompt calls"
-  assert_eq "" "$(find "$XDG_CACHE_HOME/herdr-delegate" -name '*.brief' -o -name '*.check')" "state left by the refused ask"
+  assert_eq 0 "$HD_RC" "hd ask without a timeout binary"
+  assert_not_contains "$HD_OUT" "Check needs timeout or gtimeout" "native timeout refusal"
+  assert_contains "$HD_OUT" $'--- check: true\nexit=0'
+  assert_eq 1 "$(prompt_calls)" "agent prompt calls"
+  assert_eq 0 "$(cat "$(state_file w1.check-exit)")" "check exit recorded natively"
 }
 
 case_ask_without_timeout_no_check() {
@@ -810,6 +810,31 @@ EOF
   no_state_file .admit.lock || t_fail "admission lock left behind"
 }
 
+case_result_ignores_non_object_session_lines() {
+  spawn_w1
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+turn "$2" "did it
+STATUS: done"
+printf 'null\n[]\n"note"\n42\ntrue\n\n' >> "$2"
+EOF
+  hd_run ask w1 'Do the work.'
+  assert_eq 0 "$HD_RC" "hd ask with non-object session lines"
+  hd_run result w1
+  assert_eq 0 "$HD_RC" "hd result with non-object session lines"
+  assert_contains "$HD_OUT" "did it" "reply survives non-object lines"
+  assert_contains "$HD_OUT" "STATUS: done" "status survives non-object lines"
+  local dir
+  dir="$(single_agent_dir)"
+  printf '{broken json\n' >> "$dir/session.jsonl"
+  hd_run result w1
+  [[ "$HD_RC" -ne 0 ]] || t_fail "hd result accepted malformed session JSON"
+  assert_contains "$HD_OUT" "invalid session entry" "malformed session diagnostic"
+  assert_not_contains "$HD_OUT" "Traceback" "no traceback on malformed session JSON"
+}
+
 case_fallback_switch_keeps_ask_state() {
   printf 'prov m1\nprov m2\nprov m3\n' > "$FAKE_DIR/pi-models"
   hd_config '{"default":{"harness":"pi","model":"prov/m1"},"slots":{"worker":{"fallback":[{"model":"prov/m2"}]}}}'
@@ -842,6 +867,56 @@ EOF
   assert_exists "$(state_file w1.ask-end)" "ask ended after the fallback turn"
 }
 
+case_fallback_missing_brief_keeps_ask() {
+  printf 'prov m1\nprov m2\n' > "$FAKE_DIR/pi-models"
+  hd_config '{"default":{"harness":"pi","model":"prov/m1"},"slots":{"worker":{"fallback":[{"model":"prov/m2"}]}}}'
+  hd_run spawn w1 worker
+  assert_eq 0 "$HD_RC" "hd spawn w1"
+  local pane fallback_before
+  pane="$(sed -n 's/.* pane=\([^ ]*\).*/\1/p' <<<"$HD_OUT")"
+  fallback_before="$(cat "$(state_file w1.fallback)")"
+  export HD_TEST_CASE_TMP="$CASE_TMP"
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+if (( $3 == 2 )); then
+  brief="$(find "$XDG_CACHE_HOME/herdr-delegate" -name 'w1-01.brief' -print -quit)"
+  cp "$(dirname "$brief")/w1.mark" "$FAKE_DIR/mark-before"
+  mv "$brief" "$HD_TEST_CASE_TMP/brief-kept"
+fi
+if (( $3 < 3 )); then
+  turn "$2" "partial" error overloaded
+else
+  turn "$2" "fixed
+STATUS: done"
+fi
+EOF
+  hd_run ask w1 'Do the work.'
+  [[ "$HD_RC" -ne 0 ]] || t_fail "missing fallback brief did not fail the ask"
+  assert_contains "$HD_OUT" "cannot read the fallback brief" "actionable fallback brief error"
+  assert_not_contains "$HD_OUT" "Traceback" "no traceback on a missing brief"
+  assert_eq 0 "$(grep -c $'^pane\tclose' "$FAKE_DIR/calls.log" || true)" "pane close calls after the refusal"
+  [[ ! -e "$FAKE_DIR/panes/$pane/closed" ]] || t_fail "pane was closed before the fallback was possible"
+  assert_eq "$fallback_before" "$(cat "$(state_file w1.fallback)")" ".fallback after the refusal"
+  assert_eq "$(cat "$FAKE_DIR/mark-before")" "$(cat "$(state_file w1.mark)")" ".mark after the refusal"
+  no_state_file w1.tried || t_fail "tried list written before the fallback was possible"
+  assert_exists "$(state_file w1.ask-start)" "ask-start survives the refusal"
+  no_state_file w1.ask-end || t_fail "ask was closed by the missing brief"
+  assert_eq 2 "$(prompt_calls)" "prompts before the missing brief"
+
+  local rd
+  rd="$(find "$XDG_CACHE_HOME/herdr-delegate" -type d -name test_p0 -print -quit)"
+  mv "$CASE_TMP/brief-kept" "$rd/w1-01.brief"
+  hd_run wait w1 --timeout 30000
+  assert_eq 0 "$HD_RC" "wait after restoring the brief"
+  assert_contains "$HD_OUT" '--- fallback: prov/m1 → prov/m2' "fallback after recovery"
+  assert_contains "$HD_OUT" "STATUS: done" "recovered fallback turn"
+  assert_eq 1 "$(grep -c $'^pane\tclose' "$FAKE_DIR/calls.log" || true)" "one pane close for the fallback"
+  assert_eq 3 "$(prompt_calls)" "prompts including the fallback turn"
+  assert_exists "$(state_file w1.ask-end)" "ask ends after the recovered fallback"
+}
+
 case_concurrent_admission_refuses_second() {
   spawn_w1
   hd_run spawn w2 worker
@@ -851,24 +926,17 @@ case_concurrent_admission_refuses_second() {
 set -euo pipefail
 source "$HD_TEST_LIB"
 case "$1" in
-  w1-*|w2-*) turn "$2" "STATUS: done" ;;
+  w1-*)
+    : > "$FAKE_DIR/w1-prompt-open"
+    for ((i = 0; i < 600; i++)); do
+      [[ -f "$FAKE_DIR/w1-prompt-release" ]] && break
+      sleep 0.05
+    done
+    turn "$2" "STATUS: done" ;;
+  w2-*) turn "$2" "STATUS: done" ;;
 esac
 EOF
-  printf 'delay\n' > "$FAKE_DIR/slow-admission"
-  cat > "$FAKE_DIR/on-agent-get" <<'EOF'
-#!/usr/bin/env bash
-case "$1" in
-  w1-*|w2-*)
-    if [[ -f "$FAKE_DIR/slow-admission" ]]; then
-      : > "$FAKE_DIR/admit-arrived.${1%%-*}"
-      for ((i = 0; i < 200; i++)); do
-        [[ -f "$FAKE_DIR/admit-go" ]] && break
-        sleep 0.05
-      done
-    fi ;;
-esac
-EOF
-  chmod +x "$FAKE_DIR/on-agent-get"
+  trap ': > "$FAKE_DIR/w1-prompt-release"' EXIT
 
   (
     set +e
@@ -876,35 +944,105 @@ EOF
     printf '%s\n' "$?" > "$FAKE_DIR/w1.rc"
   ) &
   local p1=$!
+  local i
+  for ((i = 0; i < 200; i++)); do
+    [[ -f "$FAKE_DIR/w1-prompt-open" ]] && break
+    sleep 0.05
+  done
+  assert_exists "$FAKE_DIR/w1-prompt-open" "first ask reached its prompt"
+  assert_exists "$(state_file w1.ask-start)" "first ask is open"
+  no_state_file w1.ask-end || t_fail "first ask ended before the competing ask"
+
+  hd_run ask w2 'Do the work.'
+  assert_eq 1 "$HD_RC" "competing ask while the first is active"
+  assert_contains "$HD_OUT" 'cannot ask worker' "w2 refusal"
+  assert_contains "$HD_OUT" 'active ask in' "w2 refusal reason"
+
+  : > "$FAKE_DIR/w1-prompt-release"
+  wait "$p1"
+  assert_eq 0 "$(cat "$FAKE_DIR/w1.rc")" "first ask exit"
+  assert_contains "$(cat "$FAKE_DIR/w1.out")" 'STATUS: done' "first reply"
+  assert_eq 1 "$(prompt_calls)" "one admitted prompt"
+  assert_exists "$(state_file w1.ask-end)" "first ask finished"
+  no_state_file .admit.lock || t_fail "admission lock left behind"
+}
+
+case_concurrent_admission_accepts_finished_ask() {
+  spawn_w1
+  hd_run spawn w2 worker
+  assert_eq 0 "$HD_RC" "hd spawn w2"
+  write_hook <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HD_TEST_LIB"
+case "$1" in
+  w1-*)
+    : > "$FAKE_DIR/w1-prompt-open"
+    for ((i = 0; i < 600; i++)); do
+      [[ -f "$FAKE_DIR/w1-prompt-release" ]] && break
+      sleep 0.05
+    done
+    turn "$2" "STATUS: done" ;;
+  *) turn "$2" "STATUS: done" ;;
+esac
+EOF
+  cat > "$FAKE_DIR/on-agent-get" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  w2-*)
+    if [[ -f "$FAKE_DIR/hold-w2-status" ]]; then
+      : > "$FAKE_DIR/w2-at-status"
+      for ((i = 0; i < 600; i++)); do
+        [[ -f "$FAKE_DIR/w2-go" ]] && break
+        sleep 0.05
+      done
+    fi ;;
+esac
+EOF
+  chmod +x "$FAKE_DIR/on-agent-get"
+  : > "$FAKE_DIR/hold-w2-status"
+  trap ': > "$FAKE_DIR/w1-prompt-release"; : > "$FAKE_DIR/w2-go"' EXIT
+
   (
     set +e
-    "$HD" ask w2 'Do the work.' > "$FAKE_DIR/w2.out" 2>&1
+    "$HD" ask w1 'First work.' > "$FAKE_DIR/w1.out" 2>&1
+    printf '%s\n' "$?" > "$FAKE_DIR/w1.rc"
+  ) &
+  local p1=$!
+  local i
+  for ((i = 0; i < 200; i++)); do
+    [[ -f "$FAKE_DIR/w1-prompt-open" ]] && break
+    sleep 0.05
+  done
+  assert_exists "$FAKE_DIR/w1-prompt-open" "first ask reached its prompt"
+  assert_exists "$(state_file w1.ask-start)" "first ask is open"
+  no_state_file w1.ask-end || t_fail "first ask ended before the second started"
+
+  (
+    set +e
+    "$HD" ask w2 'Second work.' > "$FAKE_DIR/w2.out" 2>&1
     printf '%s\n' "$?" > "$FAKE_DIR/w2.rc"
   ) &
   local p2=$!
-  local i arrivals=0
   for ((i = 0; i < 200; i++)); do
-    arrivals="$(find "$FAKE_DIR" -maxdepth 1 -name 'admit-arrived.*' | wc -l | tr -d ' ')"
-    (( arrivals >= 2 )) && break
+    [[ -f "$FAKE_DIR/w2-at-status" ]] && break
     sleep 0.05
   done
-  assert_eq 2 "$arrivals" "both asks reached admission"
-  : > "$FAKE_DIR/admit-go"
-  wait "$p1"
-  wait "$p2"
+  assert_exists "$FAKE_DIR/w2-at-status" "second ask reached its status check"
+  no_state_file w2.ask-start || t_fail "second ask was admitted before the first finished"
 
-  local rc1 rc2
-  rc1="$(cat "$FAKE_DIR/w1.rc")"
-  rc2="$(cat "$FAKE_DIR/w2.rc")"
-  if [[ "$rc1" == 0 && "$rc2" == 0 ]] || [[ "$rc1" != 0 && "$rc2" != 0 ]]; then
-    t_fail "expected exactly one admitted ask, got w1=$rc1 w2=$rc2"
-  fi
-  if [[ "$rc1" != 0 ]]; then
-    assert_contains "$(cat "$FAKE_DIR/w1.out")" 'cannot ask worker' "w1 refusal"
-  else
-    assert_contains "$(cat "$FAKE_DIR/w2.out")" 'cannot ask worker' "w2 refusal"
-  fi
-  no_state_file .admit.lock || t_fail "admission lock left behind"
+  : > "$FAKE_DIR/w1-prompt-release"
+  wait "$p1"
+  assert_eq 0 "$(cat "$FAKE_DIR/w1.rc")" "first ask exit"
+  assert_exists "$(state_file w1.ask-end)" "first ask finished before the second admission"
+
+  : > "$FAKE_DIR/w2-go"
+  wait "$p2"
+  assert_eq 0 "$(cat "$FAKE_DIR/w2.rc")" "second ask after the first finished"
+  assert_not_contains "$(cat "$FAKE_DIR/w2.out")" 'cannot ask worker' "second ask admitted"
+  assert_contains "$(cat "$FAKE_DIR/w2.out")" 'STATUS: done' "second reply"
+  assert_eq 2 "$(prompt_calls)" "one prompt per finished ask"
+  assert_exists "$(state_file w2.ask-end)" "second ask finished"
 }
 
 case_dead_agent_stale_ask() {
@@ -1299,6 +1437,7 @@ run_case ask_reply_check_scope case_reply_check_scope
 run_case ask_scope_outside_file case_scope_outside_file
 run_case ask_scope_directory_and_glob case_scope_directory_and_glob
 run_case ask_journal_line case_journal_ask_line
+run_case ask_result_ignores_non_object_session_lines case_result_ignores_non_object_session_lines
 run_case ask_diff_ignores_pre_dirty_file case_diff_ignores_pre_dirty_file
 run_case ask_prompt_output_file case_prompt_output_file
 run_case ask_spawns_sidekick case_ask_spawns_sidekick
@@ -1319,7 +1458,9 @@ run_case ask_autofix_timeout_keeps_ask_open case_autofix_timeout_keeps_ask_open
 run_case ask_autofix_second_round_timeout_releases_lock case_autofix_second_round_timeout_releases_lock
 run_case ask_second_ask_same_worker_refused case_second_ask_same_worker_refused
 run_case ask_fallback_switch_keeps_ask_state case_fallback_switch_keeps_ask_state
+run_case ask_fallback_missing_brief_keeps_ask case_fallback_missing_brief_keeps_ask
 run_case ask_concurrent_admission_refuses_second case_concurrent_admission_refuses_second
+run_case ask_concurrent_admission_accepts_finished_ask case_concurrent_admission_accepts_finished_ask
 run_case ask_dead_agent_stale_marker case_dead_agent_stale_ask
 run_case ask_skill_worktree_docs case_skill_worktree_parallelism_docs
 case_claims_multiline_quote() {

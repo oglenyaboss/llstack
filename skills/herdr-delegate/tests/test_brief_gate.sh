@@ -214,14 +214,18 @@ case_brief_gate_readonly_check_rejected() {
   done
   export PATH="$(path_without timeout gtimeout)"
   hd_run ask sc @scout-with-check.md
-  [[ "$HD_RC" -ne 0 ]] || t_fail "hd ask accepted Check: without a timeout binary"
+  [[ "$HD_RC" -ne 0 ]] || t_fail "hd ask accepted Check: for read-only scout without a timeout binary"
   assert_contains "$HD_OUT" "Check: is not allowed for read-only role scout; remove Check: from the brief"
   assert_not_contains "$HD_OUT" "Check needs timeout or gtimeout"
   assert_eq 0 "$(prompt_calls)" "agent prompt calls after rejection without a timeout binary"
+  done_hook
   hd_run ask sk $'Do sidekick work.\n\nCheck: `test -f src/a.txt`'
-  [[ "$HD_RC" -ne 0 ]] || t_fail "hd ask sk accepted Check: without a timeout binary"
-  assert_contains "$HD_OUT" "Check needs timeout or gtimeout"
-  no_state_file sk.role || t_fail "hd ask sk spawned sidekick before refusing missing timeout"
+  assert_eq 0 "$HD_RC" "hd ask sk with Check: without a timeout binary"
+  assert_contains "$HD_OUT" "--- check: test -f src/a.txt"
+  assert_contains "$HD_OUT" "exit=0"
+  assert_exists "$(state_file sk.role)" "sidekick spawned without a timeout binary"
+  assert_eq 0 "$(cat "$(state_file sk.check-exit)")" "native check exit recorded without a timeout binary"
+  assert_eq 1 "$(prompt_calls)" "agent prompt calls after the sidekick ask"
 }
 
 case_brief_gate_readonly_check_followup() {

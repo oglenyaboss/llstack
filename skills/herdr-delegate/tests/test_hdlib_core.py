@@ -9,6 +9,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import hdlib.config as config
 import hdlib.env as hd_env
@@ -906,11 +907,26 @@ def _pid_alive(pid: int) -> bool:
         return True
     try:
         fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     except OSError:
         return True
-    return len(fields) > 2 and fields[2] != "Z"
+    return len(fields) > 2 and fields[2] not in ("Z", "X", "x")
+
+
+def test_pid_alive_treats_a_vanished_stat_entry_as_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pid = os.getpid()
+    original = Path.read_text
+
+    def vanished(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == Path(f"/proc/{pid}/stat"):
+            raise ProcessLookupError(3, "No such process")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", vanished)
+    assert _pid_alive(pid) is False
 
 
 def test_herdr_agent_wait_handle_kills_a_sigterm_ignoring_child(

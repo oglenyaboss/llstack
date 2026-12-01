@@ -7,7 +7,7 @@ You are installing llstack for the user you are talking to. Each step ends with 
 Collect, read-only:
 
 - OS: `uname -s`.
-- Tools: `bash -c 'echo $BASH_VERSION'` (the `bash` on PATH), `git --version`, `jq --version`, `node --version`, `gh auth status` (no other `gh` calls), and on macOS whether `timeout` or `gtimeout` is on PATH.
+- Tools: `bash -c 'echo $BASH_VERSION'` (the `bash` on PATH), `python3 --version`, `git --version`, `jq --version`, `node --version`, and `gh auth status` (no other `gh` calls).
 - Harnesses: which of `pi`, `claude`, `codex` are on PATH. Config directories: pi `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`, Claude Code `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` plus every other `$HOME/.claude*` directory with a `settings.json` (each is a profile), Codex `~/.codex`. For each, note which of `skills/`, `extensions/`, `settings.json`, `CLAUDE.md` or `AGENTS.md` are symlinks and where they point.
 - Skill directories: `~/.agents/skills` (pi and Codex both read it), each Claude Code `<config dir>/skills`, and the older `<pi dir>/skills` and `~/.codex/skills`. List the skills in each and where each one points.
 - ZCode executor: `command -v zcode`, `zcode --version`, and whether this file exists with a `defaultModelSelection`: `${ZCODE_PERSONAL_PROVIDER_CONFIG_FILE:-${ZCODE_DATA_BASE_DIR:-$HOME}/.zcode/v2/provider_config.json}`. Show only its provider and model IDs, never its keys.
@@ -27,7 +27,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
 | `retro` skill | conducts session retrospectives, tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl` | jq |
-| `herdr-delegate` skill | the lead briefs and verifies, workers run in Herdr panes, `hd` runs each brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, bash 4.4+, jq, git 2.31+, `timeout` or `gtimeout`, and one configured executor: pi with a provider, or ZCode with a personal API-key provider ([setup](skills/herdr-delegate/executors/zcode.md)). On macOS: `brew install bash coreutils jq` |
+| `herdr-delegate` skill | the lead briefs and verifies, workers run in Herdr panes, `hd` runs each brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash`, `git` 2.31+, and one configured executor: pi with a provider, or ZCode with a personal API-key provider ([setup](skills/herdr-delegate/executors/zcode.md)). |
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |
 | rules | the working rules in `rules/AGENTS.md`, for the user's global agent instructions | nothing |
@@ -123,5 +123,5 @@ Then tell the user what went where, the backup paths, any pi packages newly inst
 
 ## Update and remove
 
-- Update: `git -C <dir> pull` (and `pi update` for pi packages). The links pick up the changes. If an older install linked `<dir>/pi/extensions/astra-guidance.ts`, repoint that symlink to `<dir>/harnesses/pi/extensions/astra-guidance.ts`.
+- Update: let every `hd` command on the lead side finish first, including an `hd ask`, `hd wait` or Check that is already waiting. `hd stop <name>` closes an agent's pane but does not stop a command waiting on it. Then `hd stop <name>` each running agent and ZCode pane, `git -C <dir> pull`, and `hd resume <name>` to bring them back. The links pick up the changes (`pi update` for pi packages). If an older install linked `<dir>/pi/extensions/astra-guidance.ts`, repoint that symlink to `<dir>/harnesses/pi/extensions/astra-guidance.ts`.
 - Remove: run `pi remove <source>` for each pi package installed during setup, delete the links and the clone, move items back from `llstack-backup/`, restore `*.bak-llstack` config files (and delete newly created config files that had no backup), and remove the rules sections you appended.

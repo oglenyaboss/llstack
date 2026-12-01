@@ -52,25 +52,22 @@ def new_entries(session: str | Path, mark: tuple[str, int] | None) -> list[str]:
     return lines[offset:]
 
 
-def _entry(value: Entry) -> dict[str, Any] | None:
+def _entry(value: Entry) -> dict[str, Any]:
     if isinstance(value, Mapping):
         return {str(key): item for key, item in value.items()}
+    if not value.strip():
+        return {}
     try:
         parsed: Any = json.loads(value)
-    except json.JSONDecodeError:
-        return None
+    except json.JSONDecodeError as error:
+        raise HdError(f"invalid session entry: {error.msg}") from None
     if not isinstance(parsed, dict):
-        return None
+        return {}
     return {str(key): item for key, item in parsed.items()}
 
 
 def _entries(values: Sequence[Entry]) -> list[dict[str, Any]]:
-    parsed: list[dict[str, Any]] = []
-    for value in values:
-        record = _entry(value)
-        if record is not None:
-            parsed.append(record)
-    return parsed
+    return [_entry(value) for value in values]
 
 
 def reply_text(

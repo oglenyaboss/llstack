@@ -353,19 +353,10 @@ case_missing_cwd() {
 }
 
 case_md5_fallback() {
-  local fake_md5="$CASE_TMP/fake-md5"
-  mkdir -p "$fake_md5"
-  cat > "$fake_md5/md5" <<'EOF'
-#!/usr/bin/env bash
-[[ "${1:-}" == "-q" ]] || exit 2
-cat >/dev/null
-printf 'abcd1234ffffffffffffffffffffffff\n'
-EOF
-  chmod +x "$fake_md5/md5"
-  export PATH="$fake_md5:$(path_without md5sum)"
+  export PATH="$(path_without md5sum md5)"
   hd_run spawn w1 worker
-  assert_eq 0 "$HD_RC" "hd spawn without md5sum"
-  assert_exists "$FAKE_DIR/agents/w1-abcd" "agent named with the md5 fallback tag"
+  assert_eq 0 "$HD_RC" "hd spawn without md5sum or md5"
+  assert_exists "$FAKE_DIR/agents/w1-379c" "agent named with the real md5 tag"
 }
 
 case_codex_roles() {

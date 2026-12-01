@@ -4,6 +4,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import NoReturn
 
+from . import env as hd_env
 from . import inspect as inspector
 from . import spawn
 from .errors import HdError
@@ -163,6 +164,14 @@ def main(
     try:
         active_client = SubprocessHerdr() if client is None else client
         active_zcode = ZCodeExecutor(client=active_client) if zcode is None else zcode
+        if client is None:
+            hd_env.require_herdr_env()
+            pane = hd_env.pane_id()
+            if not hd_env.in_own_pane(pane, active_client):
+                raise HdError(
+                    f"HERDR_PANE_ID={pane} is not this process's pane:"
+                    " run hd from the pane that owns its agents"
+                )
         output = dispatch(
             arguments,
             client=active_client,
