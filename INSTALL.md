@@ -23,7 +23,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | --- | --- | --- |
 | `issue-workflow` skill | capture -> fact-checked readiness -> execution -> acceptance on GitHub Issues | git, gh |
 | `brief` skill | a standalone brief for any executor (subagent, another agent) and how to verify its result | nothing |
-| `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, node 18+ |
+| `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, python 3.9+ |
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
 | `retro` skill | conducts session retrospectives, tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl` | jq |
@@ -116,7 +116,7 @@ Done when `.github/risk-tiers.yml` exists, every role has a label, and the Workf
 - Every chosen external skill: `ls <skill>/SKILL.md` succeeds, and if it is a symlink, `readlink <skill>` resolves to its upstream clone without looping back to another agent's skills directory.
 - Every pi extension link (when pi was chosen): `readlink <link>` resolves inside `<dir>/harnesses/pi/extensions/`.
 - `herdr-delegate`: inside Herdr, `<dir>/skills/herdr-delegate/hd` with no arguments prints its usage.
-- `pr-risk`: in a git repository, run it through the link, the path agents will use: `node <link>/scripts/risk.mjs --base origin/HEAD`, adding `--config <link>/references/risk-tiers.example.yml` when the repository has no `.github/risk-tiers.yml`. It prints a tier, or `empty diff: nothing to classify` on a clean branch. Silence means it did not run.
+- `pr-risk`: in a git repository, run it through the link, the path agents will use: `python3 <link>/scripts/risk.py --base origin/HEAD`, adding `--config <link>/references/risk-tiers.example.yml` when the repository has no `.github/risk-tiers.yml`. It prints a tier, or `empty diff: nothing to classify` on a clean branch. Silence means it did not run.
 - Every settings/config file you touched passes `jq empty`.
 
 Then tell the user what went where, the backup paths, any pi packages newly installed (for later `pi remove` if needed), what was skipped, and that the skills appear in the next new session.

@@ -8,7 +8,7 @@ How strictly a change is reviewed and merged depends on its risk, not on who wro
 - **Medium**: whatever is neither high nor low, plus test/doc files inside a high path (matching both `high` and `low`). UI features, admin APIs, agent tooling, dependencies.
 - **High**: the paths where a wrong change hurts most. The main data path (whatever the product takes in, processes and delivers), shared libraries, auth, OAuth and secrets, payments, the database schema, infrastructure, deploy, CI workflows, git hooks, and the tier table itself.
 
-The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.mjs` in this skill. A file matching both `high` and `low` is `medium` (one reviewer checks that a test inside a high path was not weakened, without the full High gate); else `high` if it matches `high`, `low` if it matches `low`, and `medium` otherwise. The tier of a change is the highest tier among its files. An empty diff is an error, not Low.
+The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in this skill. A file matching both `high` and `low` is `medium` (one reviewer checks that a test inside a high path was not weakened, without the full High gate); else `high` if it matches `high`, `low` if it matches `low`, and `medium` otherwise. The tier of a change is the highest tier among its files. An empty diff is an error, not Low.
 
 ## Merge gates
 

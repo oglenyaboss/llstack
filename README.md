@@ -49,7 +49,7 @@ By hand: clone the repo, link `skills/<name>` into `~/.agents/skills/` (or your 
 
 ```sh
 bash skills/herdr-delegate/tests/run.sh
-node --test skills/pr-risk/tests/risk.test.mjs
+uv run pytest skills/pr-risk/tests/test_risk.py
 ```
 
 `hd` runs against a fake `herdr`, so neither suite needs Herdr, a model or the network. CI runs both on Linux and macOS.

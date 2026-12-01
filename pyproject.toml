@@ -26,7 +26,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.mypy]
 python_version = "3.9"
 strict = true
-files = ["tests"]
+files = ["tests", "skills/pr-risk/scripts", "skills/pr-risk/tests"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "skills/pr-risk/tests"]

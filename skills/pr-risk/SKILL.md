@@ -18,14 +18,14 @@ Without that section, the base is `origin/HEAD` and the owner is the user you ar
 From the project:
 
 ```sh
-node <this skill's directory>/scripts/risk.mjs --base <base branch>
+python3 <this skill's directory>/scripts/risk.py --base <base branch>
 ```
 
 The first line is `low`, `medium` or `high`. High and Medium file groups follow when present; Low currently has only the tier line. Exit 0 means classified, 1 means it could not classify, 2 is a usage error. A nonzero exit is never Low.
 
 ```sh
-node .../scripts/risk.mjs --base origin/main                      # default table: .github/risk-tiers.yml
-node .../scripts/risk.mjs --base origin/main --config ci/tiers.yml # another table, rooted at the project
+python3 .../scripts/risk.py --base origin/main                      # default table: .github/risk-tiers.yml
+python3 .../scripts/risk.py --base origin/main --config ci/tiers.yml # another table, rooted at the project
 ```
 
 A relative `--config` is read from the project root. Unknown arguments fail rather than silently selecting the default base.
@@ -53,12 +53,12 @@ The script reads git and one path table. It writes no files and makes no network
 - Globs: `**` crosses directories, `*` stays inside one path segment, `?` is one character. Paths matching both High and Low (e.g. a test or doc inside a High path) are Medium; unmatched paths are Medium. Empty diff is an error.
 - The supported YAML subset is a high/low mapping to block lists of glob strings or empty flow lists such as `low: []`. Unsupported structures, duplicate tiers and malformed quoting fail closed.
 - Only tracked changes enter the diff. A new file needs `git add -N <path>` before classification.
-- Requires git and Node 18 or newer.
+- Requires git and Python 3.9 or newer.
 
 This classifier and written policy do not enforce branch protection. A hand-typed tier overrides nothing. The policy's Enforcement section describes a possible future push gate, not an installed one.
 
 ## Tests
 
 ```sh
-node --test skills/pr-risk/tests/risk.test.mjs
+uv run pytest skills/pr-risk/tests/test_risk.py
 ```
