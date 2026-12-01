@@ -17,7 +17,12 @@ from .zcode_iface import ZCodeAdapter
 
 CANCEL_GRACE_S = 0.2
 POLL_INTERVAL_S = 0.05
-ZCODE_SLICE_MS = 50
+# ponytail: 50 ms slices starve any real `herdr agent get` slower than the slice, so a 50-400 ms
+# probe never reports `blocked` and `hd wait` burns the whole deadline; 400 ms lets a typical
+# slow probe report blocked while a signal still cleans up under 1 s. Remaining ceiling: a
+# probe slower than 400 ms still starves. Upgrade path: make the probe a cancellable process
+# handle instead of slicing.
+ZCODE_SLICE_MS = 400
 SIGNAL_CODES: dict[int, int] = {
     signal.SIGTERM: 143,
     signal.SIGINT: 130,

@@ -8,7 +8,8 @@ from . import inspect as inspector
 from . import spawn
 from .errors import HdError
 from .herdr import HerdrClient, SubprocessHerdr
-from .zcode_iface import NullZCodeAdapter, ZCodeAdapter
+from .zcode import ZCodeExecutor
+from .zcode_iface import ZCodeAdapter
 
 USAGE = (
     "\n".join(
@@ -160,10 +161,12 @@ def main(
         if wait is None:
             wait = wait_module.cmd_wait
     try:
+        active_client = SubprocessHerdr() if client is None else client
+        active_zcode = ZCodeExecutor(client=active_client) if zcode is None else zcode
         output = dispatch(
             arguments,
-            client=SubprocessHerdr() if client is None else client,
-            zcode=NullZCodeAdapter() if zcode is None else zcode,
+            client=active_client,
+            zcode=active_zcode,
             ask=ask,
             wait=wait,
         )

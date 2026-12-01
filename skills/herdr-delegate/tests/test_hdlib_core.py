@@ -687,6 +687,25 @@ def test_state_agent_ctx_zcode(hd_paths: HdPaths) -> None:
     assert state.agent_ctx("w1", herdr.SubprocessHerdr()) == "12k"
 
 
+def test_state_agent_ctx_zcode_survives_hash_and_query_in_the_cache_path(
+    hd_paths: HdPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = hd_paths.tmp / "cache#frag?query=1"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    state.write_kind("w1", "zcode")
+    database = hd_env.run_dir() / "w1.zcode" / "db" / "db.sqlite"
+    database.parent.mkdir(parents=True)
+    connection = sqlite3.connect(database)
+    connection.execute("CREATE TABLE model_usage (input_tokens INTEGER, started_at INTEGER)")
+    connection.execute("INSERT INTO model_usage VALUES (408000, 100)")
+    connection.commit()
+    connection.close()
+    assert state.agent_ctx("w1", herdr.SubprocessHerdr()) == "408k"
+    database.unlink()
+    assert state.agent_ctx("w1", herdr.SubprocessHerdr()) == ""
+    assert not database.exists()
+
+
 def test_state_agent_workspace_uses_matching_worktree(
     hd_paths: HdPaths, fake_herdr: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

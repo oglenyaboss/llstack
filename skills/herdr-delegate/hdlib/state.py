@@ -412,8 +412,8 @@ def _zcode_ctx(name: str) -> str:
     if not database.is_file():
         return ""
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-    except sqlite3.Error:
+        connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    except (OSError, sqlite3.Error):
         return ""
     try:
         row = connection.execute(
