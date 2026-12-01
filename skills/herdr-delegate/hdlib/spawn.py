@@ -1,0 +1,460 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from . import config, state
+from . import env as environment
+from .errors import HdError
+from .herdr import HerdrClient, json_field
+from .zcode_iface import ZCodeAdapter
+
+PI_FLAGS = ("--no-extensions", "-e", "builtin:mcp", "-e", "builtin:tool-search")
+PI_MODEL_FLAGS = ("--no-context-files", "--no-skills", "--no-prompt-templates")
+
+
+def fallback_text(fallback: Sequence[config.FallbackEntry]) -> str:
+    payload = [
+        {"harness": entry.harness, "model": entry.model, "thinking": entry.thinking}
+        for entry in fallback
+    ]
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def zcode_model_valid(model: str) -> bool:
+    if not model:
+        return True
+    if "/" not in model or model.startswith("/") or model.endswith("/"):
+        return False
+    return not model.split("/", 1)[1].startswith("/")
+
+
+def _directory(value: str | None) -> str:
+    target = os.getcwd() if value is None else value
+    if not os.path.isdir(target):
+        raise HdError(f"no such directory: {target}")
+    return os.path.abspath(target)
+
+
+def _viewport_rows(pane: object) -> int:
+    if not isinstance(pane, dict):
+        return 0
+    scroll = pane.get("scroll")
+    if not isinstance(scroll, dict):
+        return 0
+    rows = scroll.get("viewport_rows")
+    return rows if isinstance(rows, int) and not isinstance(rows, bool) else 0
+
+
+def place_pane(cwd: str, *, client: HerdrClient) -> str:
+    workspace = state.agent_workspace(cwd, client)
+    tab_file = environment.run_dir() / f"tab-{workspace}"
+    try:
+        tab = tab_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        tab = ""
+    anchor = ""
+    direction = ""
+    if tab:
+        panes = json_field(client.pane_list(workspace), "result", "panes")
+        if isinstance(panes, list):
+            listed = [pane for pane in panes if isinstance(pane, dict)]
+            matching = [pane for pane in listed if pane.get("tab_id") == tab]
+            if len(matching) == 1:
+                anchor = str(matching[0].get("pane_id") or "")
+                direction = "right"
+            elif len(matching) in (2, 3):
+                anchor = str(max(matching, key=_viewport_rows).get("pane_id") or "")
+                direction = "down"
+    if anchor and direction:
+        completed = client.pane_split(anchor, direction=direction, cwd=cwd, no_focus=True)
+        pane = json_field(completed, "result", "pane", "pane_id")
+        if not isinstance(pane, str) or not pane:
+            raise HdError(f"pane split failed in {cwd}: {completed.stderr.strip()}")
+        return pane
+    completed = client.tab_create(
+        workspace, cwd=cwd, label=f"agents {Path.cwd().name}", no_focus=True
+    )
+    tab_id = json_field(completed, "result", "tab", "tab_id")
+    pane = json_field(completed, "result", "root_pane", "pane_id")
+    if not isinstance(tab_id, str) or not isinstance(pane, str) or not pane:
+        raise HdError(f"tab create failed in {cwd}: {completed.stderr.strip()}")
+    tab_file.write_text(f"{tab_id}\n", encoding="utf-8")
+    return pane
+
+
+def require_exact_pi_model(model: str, catalog: str, where: str) -> None:
+    normalized = state.normalize_model(model)
+    provider, _, identifier = normalized.partition("/")
+    if not identifier:
+        provider = identifier = normalized
+    for line in catalog.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        if (fields[0] == provider and fields[1] == identifier) or fields[1] == normalized:
+            return
+    tail = normalized.rsplit("/", 1)[-1]
+    suggestions = [
+        f"  {fields[0]}/{fields[1]}"
+        for fields in (line.split() for line in catalog.splitlines()[1:])
+        if len(fields) >= 2 and tail in fields[1]
+    ]
+    raise HdError(
+        f"{where}: pi has no exact model {normalized}"
+        " (pi --model falls back to a fuzzy match);"
+        f" exact IDs containing {tail}:\n" + "\n".join(suggestions)
+    )
+
+
+def record_spawn(
+    pane: str,
+    *,
+    name: str,
+    role: str,
+    harness: str,
+    model: str,
+    cwd: str,
+    slot: str,
+    thinking: str,
+    fallback: str,
+    keep_ask_state: bool,
+) -> None:
+    if not keep_ask_state:
+        state.close_ask(name)
+        state.remove(name, "brief-validated")
+    state.write_role(name, role)
+    state.write_slot(name, slot)
+    state.write_kind(name, harness)
+    state.write_model(name, model)
+    state.write_thinking(name, thinking)
+    state.write_raw(name, "fallback", fallback + "\n")
+    state.write_cwd(name, cwd)
+
+
+def start_agent(
+    name: str, harness: str, pane: str, command: Sequence[str], *, client: HerdrClient
+) -> None:
+    completed = client.agent_start(
+        environment.target(name), kind=harness, pane=pane, command=command
+    )
+    if completed.returncode != 0:
+        screen = client.pane_read(pane, source="visible")
+        raise HdError(f"spawn: agent not ready; screen:\n{screen.stdout}")
+
+
+def project_context_args(cwd: str) -> list[str]:
+    arguments: list[str] = []
+    for file in state.project_context_files(cwd):
+        arguments += ["--append-system-prompt", str(file)]
+    return arguments
+
+
+def pi_extension_args(resolved: config.ResolvedSlot) -> list[str]:
+    source = environment.environment()
+    agent_dir = Path(source.get("PI_CODING_AGENT_DIR") or str(environment.home() / ".pi" / "agent"))
+    arguments = list(PI_FLAGS)
+    state_file = agent_dir / "extensions" / "herdr-agent-state.ts"
+    if state_file.is_file():
+        arguments += ["-e", str(state_file)]
+    for extension in resolved.extensions:
+        arguments += ["-e", extension]
+    return arguments
+
+
+def pi_catalog(extensions: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["pi", *extensions, "--list-models"], capture_output=True, text=True)
+
+
+def _chain(resolved: config.ResolvedSlot, slot: str) -> list[tuple[str, str, str]]:
+    entries: list[tuple[str, str, str]] = []
+    for line in config.chain_entries(resolved, slot):
+        label, _, rest = line.partition("|")
+        harness, _, model = rest.partition("|")
+        entries.append((label, harness, model))
+    return entries
+
+
+def session_meta_id(session: str) -> str:
+    try:
+        text = Path(session).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict) or record.get("type") != "session_meta":
+            continue
+        payload = record.get("payload")
+        identifier = payload.get("id") if isinstance(payload, dict) else None
+        return identifier if isinstance(identifier, str) else ""
+    return ""
+
+
+def role_context(role: str) -> str:
+    roles = environment.skill_dir() / "roles"
+    return (roles / f"{role}.md").read_text(encoding="utf-8") + (roles / "_envelope.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def spawn_codex(
+    name: str,
+    role: str,
+    cwd: str,
+    model: str,
+    thinking: str,
+    session: str,
+    slot: str,
+    fallback: str,
+    *,
+    keep_ask_state: bool,
+    client: HerdrClient,
+) -> str:
+    sandbox = ["-s", "danger-full-access"]
+    if role != "worker":
+        sandbox = ["-s", "workspace-write", "--add-dir", str(environment.run_dir())]
+    effort_value = "xhigh" if thinking == "max" else thinking
+    effort = ["-c", f'model_reasoning_effort="{effort_value}"'] if effort_value else []
+    arguments: list[str] = ["resume", session_meta_id(session)] if session else []
+    instructions = json.dumps(role_context(role), ensure_ascii=False)
+    arguments += [
+        "-C",
+        cwd,
+        *sandbox,
+        "-a",
+        "never",
+        *effort,
+        "-c",
+        'project_doc_fallback_filenames=["CLAUDE.md"]',
+        "-c",
+        f"developer_instructions={instructions}",
+    ]
+    if model:
+        arguments += ["-m", model]
+    pane = place_pane(cwd, client=client)
+    record_spawn(
+        pane,
+        name=name,
+        role=role,
+        harness="codex",
+        model=model,
+        cwd=cwd,
+        slot=slot,
+        thinking=thinking,
+        fallback=fallback,
+        keep_ask_state=keep_ask_state,
+    )
+    if session:
+        state.write_rollout(name, session)
+    else:
+        state.remove(name, "rollout")
+        state.remove(name, "out")
+    start_agent(name, "codex", pane, arguments, client=client)
+    return (
+        f"spawned {name} role={role}{state.spawn_slot_suffix(slot, role)} agent=codex"
+        f" pane={pane} model={state.read_model(name)} thinking={thinking} cwd={cwd}"
+    )
+
+
+def cmd_spawn(
+    name: str,
+    slot: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+    agent: str | None = None,
+    cwd: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    session: str | None = None,
+    keep_ask_state: bool = False,
+) -> str:
+    directory = _directory(cwd)
+    path = config.config_path()
+    cfg = config.load_config(path)
+    if not config.slot_known(cfg, slot):
+        raise HdError(f"unknown slot {slot} in {path}")
+    resolved = config.resolve_slot(cfg, slot, harness=agent, model=model, thinking=thinking)
+    entries = _chain(resolved, slot)
+    for label, entry_harness, entry_model in entries:
+        config.check_harness(path, label, entry_harness)
+        config.check_codex_role(path, label, resolved.role, entry_harness)
+        if not entry_model:
+            raise HdError(f"slot {label} has no model in {path}")
+    role_file = environment.skill_dir() / "roles" / f"{resolved.role}.md"
+    if not role_file.is_file():
+        raise HdError(f"no role file: {role_file}")
+    tools = config.role_tools(resolved.role)
+    extensions = pi_extension_args(resolved)
+    pi_entries = [
+        (label, entry_model) for label, harness, entry_model in entries if harness == "pi"
+    ]
+    if pi_entries:
+        catalog = pi_catalog(extensions)
+        if catalog.returncode != 0:
+            raise HdError(f"slot {slot}: pi --list-models failed in {path}")
+        for label, entry_model in pi_entries:
+            require_exact_pi_model(entry_model, catalog.stdout, f"slot {label} ({path})")
+    for label, entry_harness, entry_model in entries:
+        if entry_harness == "zcode" and not zcode_model_valid(entry_model):
+            raise HdError(f"slot {label}: zcode model must be providerId/modelId ({path})")
+    pi_count = sum(1 for _, harness, _ in entries if harness == "pi")
+    if resolved.role == "researcher" and pi_count and not resolved.pi_extensions:
+        raise HdError(f"slot {slot} runs researcher on pi without pi_extensions in {path}")
+    fallback = fallback_text(resolved.fallback)
+    if resolved.harness == "zcode":
+
+        def place(target: str) -> str:
+            return place_pane(target, client=client)
+
+        return zcode.spawn(
+            name=name,
+            role=resolved.role,
+            cwd=directory,
+            model=resolved.model,
+            thinking=resolved.thinking,
+            session=session or "",
+            slot=slot,
+            fallback=fallback,
+            keep_ask_state=keep_ask_state,
+            place=place,
+            record=record_spawn,
+        )
+    if resolved.harness == "codex":
+        return spawn_codex(
+            name,
+            resolved.role,
+            directory,
+            resolved.model,
+            resolved.thinking,
+            session or "",
+            slot,
+            fallback,
+            keep_ask_state=keep_ask_state,
+            client=client,
+        )
+    session_args = ["--session", session] if session else []
+    model_args = ["--model", resolved.model]
+    if resolved.thinking:
+        model_args += ["--thinking", resolved.thinking]
+    context_args = project_context_args(directory)
+    pane = place_pane(directory, client=client)
+    record_spawn(
+        pane,
+        name=name,
+        role=resolved.role,
+        harness="pi",
+        model=resolved.model,
+        cwd=directory,
+        slot=slot,
+        thinking=resolved.thinking,
+        fallback=fallback,
+        keep_ask_state=keep_ask_state,
+    )
+    start_agent(
+        name,
+        "pi",
+        pane,
+        [
+            *extensions,
+            *session_args,
+            *PI_MODEL_FLAGS,
+            *context_args,
+            *model_args,
+            "--tools",
+            tools,
+            "--append-system-prompt",
+            str(role_file),
+            "--append-system-prompt",
+            str(environment.skill_dir() / "roles" / "_envelope.md"),
+        ],
+        client=client,
+    )
+    return (
+        f"spawned {name} role={resolved.role}{state.spawn_slot_suffix(slot, resolved.role)}"
+        f" pane={pane} model={resolved.model} cwd={directory}"
+    )
+
+
+def agent_pane(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    if state.read_kind(name) == "zcode":
+        return zcode.pane(name)
+    pane = json_field(client.agent_get(environment.target(name)), "result", "agent", "pane_id")
+    return pane if isinstance(pane, str) else ""
+
+
+def cmd_stop(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    pane = agent_pane(name, client=client, zcode=zcode)
+    if state.read_kind(name) == "zcode":
+        if not pane:
+            raise HdError(f"no pane for {name}")
+        zcode.save_session(name)
+    if not pane:
+        raise HdError(f"no pane for {name}")
+    state.write_session(name, state.agent_session(name, client))
+    completed = client.pane_close(pane)
+    if completed.returncode != 0:
+        raise HdError(f"could not close pane {pane} for {name}: {completed.stderr.strip()}")
+    state.remove(name, "mark")
+    state.close_ask(name)
+    return f"stopped {name} ({pane}); bring back with: hd resume {name}"
+
+
+def cmd_resume(
+    name: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+    cwd: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+) -> str:
+    if state.read_kind(name) == "zcode":
+
+        def place(target: str) -> str:
+            return place_pane(target, client=client)
+
+        return zcode.resume(
+            name, cwd=cwd, model=model, thinking=thinking, place=place, record=record_spawn
+        )
+    session = state.read_session(name)
+    if not session or not Path(session).is_file() or not state.exists(name, "role"):
+        raise HdError(f"no stopped session for {name}")
+    role = state.read_role(name)
+    slot = state.read(name, "slot", role)
+    cfg = config.load_config(config.config_path())
+    if not config.slot_known(cfg, slot):
+        slot = role
+    saved_fallback = state.read(name, "fallback") if state.exists(name, "fallback") else ""
+    saved = {
+        suffix: state.read(name, suffix)
+        for suffix in ("cwd", "model", "thinking", "agent")
+        if state.exists(name, suffix)
+    }
+    if cwd is not None:
+        saved["cwd"] = cwd
+    if model is not None:
+        saved["model"] = model
+    if thinking is not None:
+        saved["thinking"] = thinking
+    output = cmd_spawn(
+        name,
+        slot,
+        client=client,
+        zcode=zcode,
+        agent=saved.get("agent"),
+        cwd=saved.get("cwd"),
+        model=saved.get("model"),
+        thinking=saved.get("thinking"),
+        session=session,
+        keep_ask_state=True,
+    )
+    if saved_fallback:
+        state.write_raw(name, "fallback", saved_fallback + "\n")
+    return output

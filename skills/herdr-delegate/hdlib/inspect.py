@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from . import env as environment
+from . import herdr, journal, reply, state
+from .errors import HdError
+from .herdr import HerdrClient, json_field
+from .zcode_iface import ZCodeAdapter
+
+
+def _text(value: object) -> str:
+    return "null" if value is None else str(value)
+
+
+def screen_tail(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    if state.read_kind(name) == "zcode":
+        pane = zcode.pane(name)
+        if pane and client.pane_get(pane).returncode == 0:
+            return client.pane_read(pane, source="visible").stdout
+        return "SCREEN TAIL"
+    return client.agent_read(state.agent_target(name), source="recent-unwrapped", lines=40).stdout
+
+
+def print_result(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    kind = state.read_kind(name)
+    if kind == "zcode":
+        text = zcode.reply_text(name)
+    else:
+        session = state.agent_session(name, client)
+        if not session or not Path(session).is_file():
+            raise HdError(f"no session file for {name}")
+        mark = reply.read_mark_file(state.path(name, "mark"))
+        text = reply.reply_text(reply.new_entries(session, mark), kind)
+    if not text:
+        tail = screen_tail(name, client=client, zcode=zcode)
+        return f"STATUS: no_reply\n--- screen tail:\n{tail}"
+    ctx = zcode.ctx(name) if kind == "zcode" else state.agent_ctx(name, client)
+    return f"{text}\nctx={ctx}"
+
+
+def cmd_diff(name: str, *arguments: str) -> str:
+    base = state.read_base(name)
+    if not base:
+        raise HdError(f"no snapshot for {name} (cwd is not a git tree)")
+    cwd = state.read_cwd(name)
+    completed = subprocess.run(
+        ["git", "-C", cwd, "diff", *arguments, base, herdr.snapshot_tree(cwd)],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise HdError(f"git diff failed in {cwd}: {completed.stderr.strip()}")
+    return completed.stdout
+
+
+def cmd_peek(name: str, lines: int, *, client: HerdrClient) -> str:
+    completed = client.agent_read(state.agent_target(name), source="recent-unwrapped", lines=lines)
+    if completed.returncode != 0:
+        raise HdError(completed.stderr.strip() or f"no agent {name}")
+    return completed.stdout
+
+
+def cmd_ls(*, client: HerdrClient) -> str:
+    lines: list[str] = []
+    for file in sorted(environment.run_dir().glob("*.role")):
+        name = file.name[: -len(".role")]
+        response = client.agent_get(state.agent_target(name))
+        if response.returncode != 0:
+            continue
+        role = state.read_role(name)
+        suffix = state.spawn_slot_suffix(state.read(name, "slot"), role)
+        status = _text(json_field(response, "result", "agent", "agent_status"))
+        pane = _text(json_field(response, "result", "agent", "pane_id"))
+        ctx = state.agent_ctx(name, client)
+        lines.append(
+            f"{name} {role}{suffix} {status} {pane} ctx={ctx} model={state.read_model(name)}"
+        )
+    return "\n".join(lines)
+
+
+def cmd_note(name: str, text: str) -> str:
+    journal.journal_note(name, text, run_dir=environment.run_dir())
+    return f"noted in {environment.run_root() / 'journal.jsonl'}"
