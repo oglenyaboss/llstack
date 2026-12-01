@@ -21,6 +21,10 @@ EXPECTED_SKILLS = (
 )
 NAME_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 TIERS = ("high", "low")
+STRICT_SKILLS = ("herdr-delegate", "pr-risk", "brief")
+DESCRIPTION_MIN = 20
+DESCRIPTION_MAX = 180
+STRICT_LINE = re.compile(r"[a-z-]+: (.*)\Z")
 SKILL_FILES = sorted(SKILLS_DIR.glob("*/SKILL.md"))
 
 
@@ -76,6 +80,54 @@ def check_skill(path: Path) -> None:
     required_field(lines, "description", path)
 
 
+def raw_field(lines: list[str], key: str, path: Path) -> str:
+    prefix = f"{key}:"
+    for line in lines:
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    raise AssertionError(f"{path}: missing {key}")
+
+
+def strict_check_skill(path: Path) -> None:
+    """The quoted-scalar frontmatter contract the Bash suite enforced."""
+    lines = frontmatter(path)
+    name = required_field(lines, "name", path)
+    if name != path.parent.name:
+        raise AssertionError(f"{path}: name [{name}] does not match directory")
+    if not NAME_PATTERN.fullmatch(name):
+        raise AssertionError(f"{path}: name [{name}] is not lowercase-hyphenated")
+    if len(name) > 64:
+        raise AssertionError(f"{path}: name is longer than 64 characters")
+
+    described = raw_field(lines, "description", path)
+    if len(described) < 2 or described[0] != '"' or described[-1] != '"':
+        raise AssertionError(f"{path}: description must be a quoted scalar: {described}")
+    description = described[1:-1]
+    if '"' in description:
+        raise AssertionError(f"{path}: description has an inner quote")
+    if len(description) < DESCRIPTION_MIN:
+        raise AssertionError(f"{path}: description shorter than {DESCRIPTION_MIN} characters")
+    if len(description) > DESCRIPTION_MAX:
+        raise AssertionError(
+            f"{path}: description is {len(description)} characters, limit {DESCRIPTION_MAX}"
+        )
+
+    bad: list[str] = []
+    for line in lines:
+        match = STRICT_LINE.fullmatch(line)
+        if match is None:
+            continue
+        value = match.group(1)
+        if value.startswith(('"', "'")):
+            continue
+        if ": " in value or " #" in value:
+            bad.append(f"{path.name}: {line}")
+    if bad:
+        raise AssertionError(
+            f"unquoted ': ' or ' #' in frontmatter breaks strict YAML parsers: {bad}"
+        )
+
+
 def parse_risk_tiers(path: Path) -> dict[str, list[str]]:
     tiers: dict[str, list[str]] = {}
     current: str | None = None
@@ -115,6 +167,51 @@ def test_all_skills_present() -> None:
 @pytest.mark.parametrize("skill_file", SKILL_FILES, ids=[p.parent.name for p in SKILL_FILES])
 def test_skill_frontmatter(skill_file: Path) -> None:
     check_skill(skill_file)
+
+
+@pytest.mark.parametrize("skill", STRICT_SKILLS)
+def test_strict_frontmatter_contract(skill: str) -> None:
+    """run_case frontmatter_contract (test_frontmatter.sh) for the stable skills."""
+    strict_check_skill(SKILLS_DIR / skill / "SKILL.md")
+
+
+def sample_skill(tmp_path: Path, described: str) -> Path:
+    skill_dir = tmp_path / "sample"
+    skill_dir.mkdir(exist_ok=True)
+    path = skill_dir / "SKILL.md"
+    path.write_text(f"---\nname: sample\ndescription: {described}\n---\n", encoding="utf-8")
+    return path
+
+
+def test_strict_frontmatter_rejects_an_unquoted_description(tmp_path: Path) -> None:
+    path = sample_skill(tmp_path, "An unquoted description long enough.")
+    with pytest.raises(AssertionError, match="quoted scalar"):
+        strict_check_skill(path)
+
+
+def test_strict_frontmatter_rejects_an_inner_quote(tmp_path: Path) -> None:
+    path = sample_skill(tmp_path, '"A description with a "quote" inside."')
+    with pytest.raises(AssertionError, match="inner quote"):
+        strict_check_skill(path)
+
+
+def test_strict_frontmatter_rejects_an_overlong_description(tmp_path: Path) -> None:
+    path = sample_skill(tmp_path, '"' + "x" * (DESCRIPTION_MAX + 1) + '"')
+    with pytest.raises(AssertionError, match="limit 180"):
+        strict_check_skill(path)
+
+
+def test_strict_frontmatter_rejects_unquoted_colon_space(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "sample"
+    skill_dir.mkdir()
+    path = skill_dir / "SKILL.md"
+    path.write_text(
+        '---\nname: sample\ndescription: "A long enough description for the check."\n'
+        "license: Apache: 2.0\n---\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="strict YAML"):
+        strict_check_skill(path)
 
 
 def test_risk_tiers_config() -> None:
