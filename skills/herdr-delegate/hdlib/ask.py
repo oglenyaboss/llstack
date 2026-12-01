@@ -1,0 +1,916 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+from . import brief as briefs
+from . import config, gates, herdr, inspect, journal, locks, reply, spawn, state, verify
+from . import env as environment
+from .errors import HdError
+from .herdr import HerdrClient, json_field
+from .locks import settle_lock
+from .zcode_iface import ZCodeAdapter
+
+DEFAULT_TIMEOUT_MS = 600000
+AUTOFIX_LIMIT = 2
+CODEX_DIALOG = re.compile(r"hooks? needs? review|trust this folder\?", re.IGNORECASE)
+READONLY_ROLES = ("reviewer", "scout")
+
+
+@dataclass(frozen=True)
+class Settlement:
+    output: str
+    settled: bool
+
+
+def _usage() -> NoReturn:
+    from .cli import usage
+
+    usage()
+
+
+def _kind(name: str) -> str:
+    return state.read_kind(name)
+
+
+def _agent_status(name: str, client: HerdrClient) -> str:
+    completed = client.agent_get(state.agent_target(name))
+    value = json_field(completed, "result", "agent", "agent_status")
+    return value if isinstance(value, str) else ""
+
+
+def _alive_name(client: HerdrClient) -> Callable[[str], bool]:
+    def alive(name: str) -> bool:
+        return client.agent_get(state.agent_target(name)).returncode == 0
+
+    return alive
+
+
+def _alive_target(client: HerdrClient) -> Callable[[str], bool]:
+    def alive(target: str) -> bool:
+        return client.agent_get(target).returncode == 0
+
+    return alive
+
+
+def _session_entries(name: str, client: HerdrClient) -> list[str]:
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        raise HdError(f"no session file for {name}")
+    mark = reply.read_mark_file(state.path(name, "mark"))
+    return reply.new_entries(session, mark)
+
+
+def _reply_text(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    if _kind(name) == "zcode":
+        return zcode.reply_text(name)
+    return reply.reply_text(_session_entries(name, client), _kind(name))
+
+
+def _provider_error(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    if _kind(name) == "zcode":
+        return zcode.provider_error(name)
+    return reply.provider_error(_session_entries(name, client), _kind(name))
+
+
+def _ctx(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    if _kind(name) == "zcode":
+        return zcode.ctx(name)
+    return state.agent_ctx(name, client)
+
+
+def _screen_tail(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    return inspect.screen_tail(name, client=client, zcode=zcode)
+
+
+def _elapsed(name: str) -> str:
+    start = state.read_ask_start(name)
+    if start is None:
+        return ""
+    seconds = max(0, int(time.time()) - start)
+    if seconds < 60:
+        return f"{seconds}s"
+    return f"{seconds // 60}m{seconds % 60}s"
+
+
+def still_working(
+    name: str,
+    note: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> str:
+    lines = [
+        "STATUS: still_working",
+        f"ctx={_ctx(name, client, zcode)} elapsed={_elapsed(name)}",
+    ]
+    if note:
+        lines.append(f"{name} {note}; continue with: hd wait {name}")
+    return "\n".join(lines)
+
+
+def _ask_message(brief: str, out: str) -> str:
+    return (
+        f"{brief}\n\n---\nOUTPUT_FILE: {out}\n"
+        "Write the payload your role defines to OUTPUT_FILE. End your turn with the report"
+        " envelope from your role instructions.\n"
+    )
+
+
+def _git(cwd: str | Path, *args: str) -> str:
+    completed = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if completed.returncode != 0:
+        return ""
+    return completed.stdout.strip()
+
+
+def _dispatch_prompt(
+    name: str,
+    message: str,
+    timeout: int,
+    tag: str,
+    no_wait: bool,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> tuple[int, str]:
+    if _kind(name) == "zcode":
+        try:
+            return 0, zcode.dispatch_prompt(
+                name, message, timeout_ms=timeout, tag=tag, no_wait=no_wait
+            )
+        except HdError:
+            state.close_ask(name)
+            raise
+    response = client.agent_prompt(
+        state.agent_target(name),
+        message,
+        wait=not no_wait,
+        timeout_ms=None if no_wait else timeout,
+    )
+    return response.returncode, response.stdout + response.stderr
+
+
+def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
+    state.close_ask(name)
+    raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
+
+
+def _restore_interrupted_red(name: str, cwd: str) -> list[str]:
+    directory = environment.run_dir()
+    red = directory / f"{name}.red"
+    if not (red / "list").is_file():
+        return []
+    with settle_lock(directory, name):
+        if not (red / "list").is_file():
+            return []
+        restored = verify.restore_red(herdr.tree_root(cwd), red)
+    return [f"hd: restored {restored} files from an interrupted red run"]
+
+
+def _read_brief_file(value: str) -> str:
+    target = value[1:]
+    try:
+        return Path(target).read_text(encoding="utf-8").rstrip("\n")
+    except OSError as error:
+        raise HdError(f"cannot read brief {target}: {error.strerror or error}") from None
+
+
+def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]:
+    if len(arguments) < 2 or not arguments[0] or not arguments[1]:
+        _usage()
+    name = arguments[0]
+    brief = arguments[1]
+    timeout = DEFAULT_TIMEOUT_MS
+    no_wait = False
+    index = 2
+    while index < len(arguments):
+        flag = arguments[index]
+        if flag == "--timeout":
+            if index + 1 >= len(arguments):
+                _usage()
+            value = arguments[index + 1]
+            if not value.isdigit():
+                _usage()
+            timeout = int(value)
+            index += 2
+        elif flag == "--no-wait":
+            no_wait = True
+            index += 1
+        else:
+            _usage()
+    return name, brief, timeout, no_wait
+
+
+def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    name, brief, timeout, no_wait = _parse_ask_arguments(arguments)
+    directory = environment.run_dir()
+    prefix: list[str] = []
+    brief_from_file = brief.startswith("@")
+    if brief_from_file:
+        brief = _read_brief_file(brief)
+    check = briefs.extract_check(brief)
+    red_field = briefs.extract_red(brief)
+    role = state.read_role(name) or "unknown"
+    briefs.validate_readonly_brief(role, brief)
+
+    if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
+        prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
+        role = state.read_role(name) or "unknown"
+
+    status = _agent_status(name, client)
+    if status not in ("idle", "done"):
+        raise HdError(f"{name} is {status}, not ready for input")
+
+    if _kind(name) == "codex":
+        pane = json_field(client.agent_get(state.agent_target(name)), "result", "agent", "pane_id")
+        if isinstance(pane, str) and pane:
+            screen = client.pane_read(pane, source="visible")
+            if screen.returncode == 0 and CODEX_DIALOG.search(screen.stdout):
+                kept = [line for line in screen.stdout.splitlines() if line.strip()]
+                blocked = [
+                    "STATUS: blocked_ui",
+                    f"codex shows a startup dialog in pane {pane}; answer it there once the"
+                    " user agrees, then hd ask again",
+                    *kept[-15:],
+                ]
+                return "\n".join([*prefix, *blocked])
+
+    if _kind(name) == "zcode" and zcode.in_flight(name):
+        raise HdError(f"{name} has an ask in flight; continue with: hd wait {name}")
+
+    cwd = state.read_cwd(name)
+    prefix.extend(_restore_interrupted_red(name, cwd))
+    seq = len(list(directory.glob(f"{name}-*.md"))) + 1
+    if briefs.should_validate_worker_brief(
+        role,
+        brief,
+        brief_from_file=brief_from_file,
+        already_validated=state.brief_validated(name),
+    ):
+        briefs.validate_worker_brief(brief, check)
+    head = _git(cwd, "rev-parse", "HEAD")
+    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD") if head else ""
+    if not branch:
+        branch = "HEAD"
+    force = os.environ.get("HD_FORCE_REVIEW") == "1"
+    run_root = environment.run_root()
+
+    with locks.admit_lock(directory):
+        refusal = gates.check_tree_exclusivity(
+            name,
+            role,
+            run_dir=directory,
+            cwd=cwd,
+            alive=_alive_name(client),
+        )
+        if refusal:
+            raise HdError(refusal)
+        if role == "reviewer" and head:
+            root = str(herdr.tree_root(cwd))
+            model = state.read_model(name)
+
+            def gate() -> str | None:
+                return gates.check_review_gate(
+                    name,
+                    root,
+                    branch,
+                    head,
+                    model,
+                    force,
+                    run_root=run_root,
+                    alive=_alive_target(client),
+                )
+
+            gates.record_review_ask(
+                name,
+                root,
+                branch,
+                head,
+                model,
+                run_dir=directory,
+                run_root=run_root,
+                gate=gate,
+            )
+        else:
+            state.remove(name, "review-id")
+        state.write_ask_start(name, int(time.time()))
+        state.remove(name, "ask-end")
+        state.touch_brief_validated(name)
+
+    out = directory / f"{name}-{seq:02d}.md"
+    session = state.agent_session(name, client)
+    state.remove(name, "retried")
+    state.remove(name, "tried")
+    state.remove(name, "tried-errors")
+    state.remove(name, "autofix")
+    state.write_head(name, head or None)
+    state.write_out(name, str(out))
+    brief_path = Path(str(out)[:-3] + ".brief") if str(out).endswith(".md") else out
+    brief_path.write_text(brief + "\n", encoding="utf-8")
+    state.write_check(name, check)
+    state.set_red_skip(name, red_field == "skip")
+    state.write_scope(name, briefs.extract_scope_paths(brief))
+    try:
+        tree = herdr.snapshot_tree(cwd)
+    except HdError:
+        tree = ""
+    state.write_base(name, tree)
+    offset = 0
+    if session and Path(session).is_file():
+        offset = Path(session).read_text(encoding="utf-8", errors="replace").count("\n")
+    state.write_mark(name, session, offset)
+
+    message = _ask_message(brief, str(out))
+    code, result = _dispatch_prompt(
+        name,
+        message,
+        timeout,
+        out.name,
+        no_wait,
+        client=client,
+        zcode=zcode,
+    )
+    if code != 0:
+        if "timeout" in result:
+            return "\n".join(
+                [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
+            )
+        _dispatch_error(name, result, code)
+    if _kind(name) == "zcode" and result == "timeout":
+        return "\n".join(
+            [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
+        )
+    if no_wait:
+        return "\n".join([*prefix, f"asked {name}"])
+    return "\n".join([*prefix, finish(name, timeout, client=client, zcode=zcode)])
+
+
+def _fallback_ready(name: str) -> bool:
+    out = state.read_out(name)
+    if not out or not Path(out).is_file() or Path(out).stat().st_size == 0:
+        return False
+    try:
+        entries = json.loads(state.read_fallback(name) or "[]")
+    except json.JSONDecodeError:
+        return False
+    return isinstance(entries, list) and len(entries) > 0
+
+
+def _fallback_refusal(name: str) -> str:
+    slot = state.read(name, "slot") or state.read_role(name)
+    role = state.read_role(name)
+    path = config.config_path()
+    try:
+        cfg = config.load_config(path)
+    except HdError:
+        cfg = None
+    if (
+        cfg is not None
+        and config.slot_known(cfg, slot)
+        and config.resolve_slot(cfg, slot).role == role
+    ):
+        return ""
+    return f"fallback skipped: slot {slot} no longer resolves to role {role} in {path}"
+
+
+def _agent_pane(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+    if _kind(name) == "zcode":
+        return zcode.pane(name)
+    value = json_field(client.agent_get(state.agent_target(name)), "result", "agent", "pane_id")
+    return value if isinstance(value, str) else ""
+
+
+def _fallback_switch(
+    name: str,
+    error: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> str:
+    directory = environment.run_dir()
+    try:
+        entries = json.loads(state.read_fallback(name))
+    except json.JSONDecodeError:
+        raise HdError(f"invalid fallback list for {name}") from None
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+        raise HdError(f"invalid fallback list for {name}")
+    entry: dict[str, Any] = entries[0]
+    rest = entries[1:]
+    harness = str(entry.get("harness") or "")
+    model = str(entry.get("model") or "")
+    thinking = str(entry.get("thinking") or "")
+    old = state.read_model(name)
+    out = state.read_out(name)
+    pane = _agent_pane(name, client, zcode)
+    if pane:
+        closed = client.pane_close(pane)
+        if closed.returncode != 0:
+            raise HdError(closed.stderr.strip() or f"could not close pane {pane} for {name}")
+    state.append_tried(name, old)
+    count = len(state.read_tried(name))
+    if _kind(name) == "zcode":
+        log_dir = Path(zcode.log_dir(name))
+        if log_dir.is_dir():
+            moved = directory / f"{name}.zcode-log-{count}"
+            log_dir.rename(moved)
+            error = error.replace(str(log_dir), str(moved))
+    line = f"--- fallback: {old} → {model}: {error}"
+    state.write_tried_errors(name, [*state.read_tried_errors(name), error.replace("\n", " ")])
+    spawn.cmd_spawn(
+        name,
+        state.read(name, "slot") or state.read_role(name),
+        client=client,
+        zcode=zcode,
+        cwd=state.read_cwd(name),
+        agent=harness or None,
+        model=model or None,
+        thinking=thinking or None,
+        keep_ask_state=True,
+    )
+    state.write_raw(
+        name,
+        "fallback",
+        json.dumps(rest, separators=(",", ":")) + "\n",
+    )
+    state.write_out(name, out)
+    state.remove(name, "mark")
+    state.remove(name, "retried")
+    return line
+
+
+def _fallback_message(name: str) -> str:
+    out = state.read_out(name)
+    brief_path = Path(out[:-3] + ".brief") if out.endswith(".md") else Path(f"{out}.brief")
+    brief = brief_path.read_text(encoding="utf-8").rstrip("\n")
+    return (
+        "A previous attempt at this brief ended on a provider error on another model. The"
+        " working tree may hold its unfinished changes: check git status and git diff before"
+        f" you start.\n\n{_ask_message(brief, out)}"
+    )
+
+
+def _answer_turn(
+    name: str,
+    message: str,
+    timeout: int,
+    tag: str,
+    note: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> Settlement:
+    code, result = _dispatch_prompt(name, message, timeout, tag, False, client=client, zcode=zcode)
+    if _kind(name) == "zcode":
+        marker = zcode.exit_marker(name)
+        if marker and Path(marker).is_file():
+            return Settlement(zcode.print_exit(name), True)
+        if code != 0 or result == "timeout":
+            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
+    elif code != 0:
+        if "timeout" in result:
+            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
+        _dispatch_error(name, result, code)
+    return settle_ask(name, timeout, client=client, zcode=zcode)
+
+
+def _claims_block(claims: verify.Claims) -> str:
+    lines = [
+        f"--- claims: {claims.cited} cited, {claims.bad} not found;"
+        f" {claims.absent} absent, {claims.found} found in repo"
+    ]
+    if not claims.bad and not claims.found:
+        return "\n".join(lines)
+    lines.extend(claims.details[: min(claims.bad, 10)])
+    for detail in claims.details[claims.bad : claims.bad + claims.found]:
+        lines.append(_preview_detail(detail))
+    return "\n".join(lines)
+
+
+def _preview_detail(detail: str) -> str:
+    prefix, separator, references = detail.partition(": ")
+    if not separator:
+        return detail
+    parts = [part.strip() for part in references.split(",")]
+    return f"{prefix}: {', '.join(parts[:5])}"
+
+
+def _tail(path: str | Path, lines: int) -> str:
+    try:
+        content = Path(path).read_text(encoding="utf-8", errors="replace").rstrip("\n")
+    except OSError:
+        return ""
+    return "\n".join(content.splitlines()[-lines:])
+
+
+def _autofix_message(
+    name: str,
+    *,
+    check_fail: bool,
+    check_rc: str,
+    outside_fail: bool,
+    outside: str,
+    claims: verify.Claims | None,
+    claims_autofix: bool,
+    claims_fail: bool,
+    bad: int,
+    found: int,
+    red_fail: bool,
+    red_block: str,
+    needs_decision_claims: bool,
+) -> str:
+    directory = environment.run_dir()
+    out = state.read_out(name)
+    message = "hd checked your turn and a gate failed."
+    if check_fail:
+        message += (
+            f"\nCheck `{state.read_check(name)}` exited {check_rc}."
+            " Last 40 lines of its output:"
+            f"\n{_tail(directory / f'{name}.check-out', 40)}"
+        )
+    if outside_fail:
+        scope = " ".join(state.read_scope(name))
+        message += (
+            f"\nFiles changed outside Scope: {outside.replace(chr(10), ' ')}. Scope: {scope}."
+            " Revert those files; if the brief requires them, say so under QUESTION."
+        )
+    if claims is not None and bad and claims_autofix:
+        capped = bad if bad < 20 else 20
+        message += (
+            "\nThese citations in OUTPUT_FILE do not match the file:"
+            f"\n{chr(10).join(claims.details[:capped])}"
+        )
+        if bad > 20:
+            message += f"\n  ...and {bad - 20} more not shown"
+    if claims is not None and found:
+        capped = found if found < 20 else 20
+        message += (
+            "\nThese ABSENT strings occur in the repository:"
+            f"\n{chr(10).join(claims.details[bad : bad + capped])}"
+        )
+        if found > 20:
+            message += f"\n  ...and {found - 20} more not shown"
+    if claims_fail:
+        message += (
+            "\nCorrect each line number or quote, or drop the claim. For an ABSENT string that"
+            " occurs, replace the ABSENT line with the occurrences and why each does not count."
+        )
+    if red_fail:
+        marker = "--- red: Check passes with the implementation reverted: "
+        red_files = red_block[len(marker) :] if red_block.startswith(marker) else red_block
+        message += (
+            "\nCheck passes with your implementation files reverted to their state at the start"
+            f" of this ask: {red_files}. The Acceptance tests must fail without the change: make"
+            " them exercise the new behavior, keep each case as the brief gives it, and say under"
+            " QUESTION if a case cannot fail without the change."
+        )
+    if needs_decision_claims:
+        message += (
+            f"\nFix the citations in OUTPUT_FILE {out}, keep your STATUS: needs_decision and"
+            " QUESTION if the decision is still open, then end your turn with the report envelope."
+        )
+    else:
+        message += (
+            f"\nFix it within the same brief and Scope, update OUTPUT_FILE {out}, then end your"
+            " turn with the report envelope."
+        )
+    return message
+
+
+def settle_ask(
+    name: str,
+    timeout: int,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> Settlement:
+    verify.raise_if_cancelled()
+    directory = environment.run_dir()
+    kind = _kind(name)
+    state_value = ""
+    if kind == "zcode":
+        state_value = zcode.settled_state(name)
+        if state_value == "cancelled":
+            return Settlement(
+                "STATUS: cancelled\n--- screen tail:\n" + _screen_tail(name, client, zcode),
+                True,
+            )
+        marker = zcode.exit_marker(name)
+        if state_value != "completed" and marker and Path(marker).is_file():
+            return Settlement(zcode.print_exit(name), True)
+    status = "" if kind == "zcode" and state_value == "completed" else _agent_status(name, client)
+    if status == "blocked":
+        return Settlement(
+            "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, client, zcode),
+            True,
+        )
+    text = _reply_text(name, client, zcode)
+    error = _provider_error(name, client, zcode)
+    if error:
+        if state.retried(name):
+            skip = ""
+            if _fallback_ready(name):
+                skip = _fallback_refusal(name)
+                if not skip:
+                    line = _fallback_switch(name, error, client=client, zcode=zcode)
+                    result = _answer_turn(
+                        name,
+                        _fallback_message(name),
+                        timeout,
+                        "fallback",
+                        "moved to a fallback model",
+                        client=client,
+                        zcode=zcode,
+                    )
+                    return Settlement("\n".join([line, result.output]), result.settled)
+            lines = [
+                "STATUS: provider_error",
+                f"{error} (already retried once; check the working tree, then re-ask or re-brief)",
+                f"agent={kind} model={state.read_model(name)}",
+                f"models tried: {state.tried_text(name)}",
+            ]
+            if skip:
+                lines.append(skip)
+            return Settlement("\n".join(lines), True)
+        state.touch_retried(name)
+        return _answer_turn(
+            name,
+            "Previous turn died on a provider error"
+            f" ({error}). Continue the same task from where you stopped, then end with the"
+            " report envelope.",
+            timeout,
+            "retry",
+            "was retried after a provider error",
+            client=client,
+            zcode=zcode,
+        )
+
+    cwd = state.read_cwd(name)
+    role = state.read_role(name)
+    check = state.read_check(name)
+    check_block = ""
+    if check:
+        check_rc_value, check_out = verify.run_check(check, cwd=cwd, run_dir=directory, name=name)
+        block_lines = [f"--- check: {check}", f"exit={check_rc_value}"]
+        tail = "\n".join(check_out.rstrip("\n").splitlines()[-20:])
+        if tail:
+            block_lines.append(tail)
+        check_block = "\n".join(block_lines)
+    else:
+        state.remove(name, "check-exit")
+
+    changed = state.read_lines(name, "changed")
+    outside: list[str] = []
+    scope_block = ""
+    base = state.read_base(name)
+    if base:
+        outside = verify.run_scope(run_dir=directory, name=name, role=role)
+        changed = state.read_lines(name, "changed")
+        scope = state.read_scope(name)
+        if scope or role in READONLY_ROLES:
+            scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
+            if outside:
+                scope_block += "\n" + "\n".join(outside)
+    else:
+        state.remove(name, "changed")
+        state.remove(name, "outside")
+
+    others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(client))
+    concurrent_block = ""
+    if others:
+        concurrent_block = (
+            f"--- concurrent: {' '.join(others)} asked in this tree during this ask;"
+            " changed files may be theirs"
+        )
+
+    claims: verify.Claims | None = None
+    claims_block = ""
+    claims_path = directory / f"{name}.claims"
+    claims_path.unlink(missing_ok=True)
+    out_path = state.read_out(name)
+    if role in READONLY_ROLES and out_path and Path(out_path).is_file():
+        claims = verify.run_claims(
+            Path(out_path).read_text(encoding="utf-8", errors="replace"),
+            cwd=cwd,
+            claims_path=claims_path,
+        )
+        claims_block = _claims_block(claims)
+
+    red_block = ""
+    red_files: list[str] = []
+    _tests, red_files = verify.red_candidates(changed)
+    red_rc: int | None = None
+    try:
+        red_rc = verify.run_red(
+            check,
+            cwd=cwd,
+            red=directory / f"{name}.red",
+            base=base,
+            changed=changed,
+            check_exit=state.read(name, "check-exit"),
+            role=role or "worker",
+            concurrent=state.exists(name, "concurrent"),
+            red_skip=state.red_skip(name),
+            done=reply.reply_done(text),
+            out_path=directory / f"{name}.red-out",
+            exit_path=directory / f"{name}.red-exit",
+        )
+    except HdError as red_error:
+        (directory / f"{name}.red-exit").unlink(missing_ok=True)
+        red_block = f"--- red: error exit=1\nhd: {red_error}"
+    if red_rc is not None:
+        if red_rc != 0:
+            red_block = (
+                f"--- red: Check exit={red_rc} with {len(red_files)} implementation files"
+                " at the ask's start"
+            )
+        else:
+            red_block = (
+                f"--- red: Check passes with the implementation reverted: {' '.join(red_files)}"
+            )
+
+    rounds = state.read_autofix(name)
+    check_exit = state.read(name, "check-exit")
+    outside_text = state.read(name, "outside")
+    check_fail = bool(check_exit.strip() and check_exit.strip() != "0")
+    outside_fail = bool(
+        outside_text.strip() and state.read_scope(name) and not state.exists(name, "concurrent")
+    )
+    red_exit = state.read(name, "red-exit")
+    red_fail = red_exit.strip() == "0"
+    bad = claims.bad if claims is not None else 0
+    found = claims.found if claims is not None else 0
+    missing_files = 0
+    claims_autofix = True
+    if bad >= 20 and found == 0 and claims is not None:
+        for detail in claims.details[:bad]:
+            if detail.endswith(": no such file"):
+                missing_files += 1
+        if missing_files * 2 >= bad:
+            claims_autofix = False
+    claims_fail = bool((bad and claims_autofix) or found)
+    needs_decision_claims = (
+        not reply.reply_done(text) and reply.reply_needs_decision(text) and claims_fail
+    )
+    if needs_decision_claims:
+        check_fail = False
+        outside_fail = False
+        red_fail = False
+    if rounds < AUTOFIX_LIMIT and (
+        (reply.reply_done(text) and (check_fail or outside_fail or claims_fail or red_fail))
+        or needs_decision_claims
+    ):
+        verify.raise_if_cancelled()
+        rounds += 1
+        state.write_autofix(name, rounds)
+        reasons: list[str] = []
+        if check_fail:
+            reasons.append(f"check exit={check_exit.strip()}")
+        if outside_fail:
+            reasons.append(f"outside Scope: {outside_text.replace(chr(10), ' ')}")
+        if claims_fail:
+            claim_reasons: list[str] = []
+            if bad and claims_autofix:
+                claim_reasons.append(f"{bad} not found")
+            if found:
+                claim_reasons.append(f"{found} absent found")
+            reasons.append("claims: " + ", ".join(claim_reasons))
+        if red_fail:
+            reasons.append("red: tests pass without the implementation")
+        reason = "; ".join(reasons)
+        message = _autofix_message(
+            name,
+            check_fail=check_fail,
+            check_rc=check_exit.strip(),
+            outside_fail=outside_fail,
+            outside=outside_text,
+            claims=claims,
+            claims_autofix=claims_autofix,
+            claims_fail=claims_fail,
+            bad=bad,
+            found=found,
+            red_fail=red_fail,
+            red_block=red_block,
+            needs_decision_claims=needs_decision_claims,
+        )
+        output = f"--- autofix {rounds}/{AUTOFIX_LIMIT}: {reason}\n{message}"
+        code, dispatch_output = _dispatch_prompt(
+            name, message, timeout, "autofix", False, client=client, zcode=zcode
+        )
+        if kind == "zcode":
+            marker = zcode.exit_marker(name)
+            if marker and Path(marker).is_file():
+                return Settlement("\n".join([output, zcode.print_exit(name)]), True)
+            if dispatch_output == "timeout":
+                return Settlement(
+                    "\n".join(
+                        [
+                            output,
+                            still_working(
+                                name,
+                                "was sent an autofix round",
+                                client=client,
+                                zcode=zcode,
+                            ),
+                        ]
+                    ),
+                    False,
+                )
+            if code != 0:
+                _dispatch_error(name, dispatch_output, code)
+        elif code != 0:
+            if "timeout" in dispatch_output:
+                return Settlement(
+                    "\n".join(
+                        [
+                            output,
+                            still_working(
+                                name,
+                                "was sent an autofix round",
+                                client=client,
+                                zcode=zcode,
+                            ),
+                        ]
+                    ),
+                    False,
+                )
+            _dispatch_error(name, dispatch_output, code)
+        settled = settle_ask(name, timeout, client=client, zcode=zcode)
+        return Settlement("\n".join([output, settled.output]), settled.settled)
+
+    parts: list[str] = []
+    if (
+        (reply.reply_done(text) and not claims_autofix and not check_fail and not outside_fail)
+        and not found
+        and not red_fail
+    ) or (reply.reply_needs_decision(text) and not claims_autofix and not found):
+        parts.append(
+            f"--- autofix skipped: claims: {missing_files}/{bad} citations have no such file"
+            " (likely wrong ref, path prefix, or cwd)"
+        )
+    parts.append(inspect.print_result(name, client=client, zcode=zcode))
+    for block in (check_block, red_block, scope_block, claims_block, concurrent_block):
+        if block:
+            parts.append(block)
+    verify.raise_if_cancelled()
+    journal.journal_ask(
+        name,
+        claims,
+        run_dir=directory,
+        run_root=environment.run_root(),
+        reply=text,
+        ctx=_ctx(name, client, zcode),
+    )
+    return Settlement("\n".join(parts), True)
+
+
+def _write_review_done(
+    name: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> None:
+    review_id = state.read_review_id(name)
+    out_file = state.read_out(name)
+    if not review_id or not out_file or not Path(out_file).is_file():
+        return
+    if Path(out_file).stat().st_size == 0:
+        return
+    if not reply.reply_done(_reply_text(name, client, zcode)):
+        return
+    if _provider_error(name, client, zcode):
+        return
+    gates.record_review_done(review_id, state.read_model(name), run_root=environment.run_root())
+
+
+def finish(
+    name: str,
+    timeout: int,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+    in_finish: bool = False,
+) -> str:
+    directory = environment.run_dir()
+    verify.raise_if_cancelled()
+    if in_finish:
+        return settle_ask(name, timeout, client=client, zcode=zcode).output
+    with settle_lock(directory, name):
+        verify.raise_if_cancelled()
+        if state.exists(name, "ask-end"):
+            return inspect.print_result(name, client=client, zcode=zcode)
+        result = settle_ask(name, timeout, client=client, zcode=zcode)
+        verify.raise_if_cancelled()
+        if not result.settled:
+            return result.output
+        _write_review_done(name, client=client, zcode=zcode)
+        if _agent_status(name, client) != "blocked":
+            state.write_ask_end(name, int(time.time()))
+        return result.output

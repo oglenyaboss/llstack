@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -87,24 +89,47 @@ def json_field(completed: subprocess.CompletedProcess[str], *keys: str) -> Any:
 
 
 class AgentWaitHandle:
-    def __init__(self, process: subprocess.Popen[str]) -> None:
+    def __init__(self, process: subprocess.Popen[str], *, process_group: bool = False) -> None:
         self._process = process
+        self._process_group = process_group
 
     def poll(self) -> int | None:
         return self._process.poll()
 
     def wait(self, timeout: float | None = None) -> int:
-        return self._process.wait(timeout=timeout)
+        self._process.communicate(timeout=timeout)
+        return self._process.returncode
 
-    def cancel(self) -> None:
+    def _signal(self, signum: int) -> None:
         if self._process.poll() is not None:
             return
-        self._process.terminate()
+        if self._process_group:
+            try:
+                os.killpg(self._process.pid, signum)
+                return
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+        with contextlib.suppress(ProcessLookupError):
+            self._process.send_signal(signum)
+
+    def terminate(self) -> None:
+        self._signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self._signal(signal.SIGKILL)
+
+    def cancel(self, grace_s: float = CANCEL_TIMEOUT_S) -> None:
+        if self._process.poll() is not None:
+            self._process.communicate()
+            return
+        self.terminate()
         try:
-            self._process.wait(timeout=CANCEL_TIMEOUT_S)
+            self._process.communicate(timeout=grace_s)
         except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait()
+            self.kill()
+            self._process.communicate()
 
     def __enter__(self) -> AgentWaitHandle:
         return self
@@ -323,8 +348,9 @@ class SubprocessHerdr:
             stderr=subprocess.PIPE,
             text=True,
             env=self._env,
+            start_new_session=True,
         )
-        return AgentWaitHandle(process)
+        return AgentWaitHandle(process, process_group=True)
 
     def agent_read(
         self,

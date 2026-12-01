@@ -1389,10 +1389,34 @@ def test_cli_passes_ask_and_wait_arguments_to_the_handlers(
     assert received == [["w1", "brief", "--timeout", "5"], ["w1", "w2", "--timeout", "5"]]
 
 
-def test_cli_default_ask_and_wait_are_not_implemented(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    for command in ("ask", "wait"):
-        with pytest.raises(NotImplementedError):
-            cli.main([command, "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+def test_cli_default_ask_and_wait_dispatch(
+    paths: Paths,
+    fake_herdr: FakeHerdr,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hdlib.ask as ask_module
+    import hdlib.wait as wait_module
+
+    received: list[tuple[str, list[str]]] = []
+
+    def fake_ask(arguments: Sequence[str], client: Any, zcode: Any) -> str:
+        received.append(("ask", list(arguments)))
+        return "asked"
+
+    def fake_wait(arguments: Sequence[str], client: Any, zcode: Any) -> str:
+        received.append(("wait", list(arguments)))
+        return "waited"
+
+    monkeypatch.setattr(ask_module, "cmd_ask", fake_ask)
+    monkeypatch.setattr(wait_module, "cmd_wait", fake_wait)
+    cli.main(["ask", "w1", "hi", "--no-wait"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["wait", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+    assert received == [
+        ("ask", ["w1", "hi", "--no-wait"]),
+        ("wait", ["w1"]),
+    ]
+    assert capsys.readouterr().out == "asked\nwaited\n"
 
 
 def test_cli_reports_hd_errors_on_stderr(

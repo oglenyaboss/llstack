@@ -99,6 +99,39 @@ class _CheckInterrupted(Exception):
         self.signum = signum
 
 
+SIGNAL_EXIT: dict[int, int] = {signal.SIGTERM: 143, signal.SIGINT: 130, signal.SIGHUP: 129}
+_cancellation = threading.local()
+
+
+def begin_cancellation() -> None:
+    _cancellation.active = True
+    _cancellation.code = 0
+
+
+def end_cancellation() -> None:
+    _cancellation.active = False
+    _cancellation.code = 0
+
+
+def note_cancellation(signum: int) -> None:
+    if getattr(_cancellation, "active", False) and not getattr(_cancellation, "code", 0):
+        _cancellation.code = SIGNAL_EXIT.get(signum, 143)
+
+
+def cancellation_active() -> bool:
+    return bool(getattr(_cancellation, "active", False))
+
+
+def cancellation_code() -> int:
+    return int(getattr(_cancellation, "code", 0))
+
+
+def raise_if_cancelled() -> None:
+    code = cancellation_code()
+    if code:
+        raise SystemExit(code)
+
+
 def _interrupt(signum: int, frame: FrameType | None) -> None:
     raise _CheckInterrupted(signum)
 
@@ -139,6 +172,7 @@ def run_check(
 ) -> tuple[int, str]:
     if run_dir is not None and name is not None:
         (Path(run_dir) / f"{name}.check-exit").unlink(missing_ok=True)
+    raise_if_cancelled()
     if not check:
         return 0, ""
     process = subprocess.Popen(
@@ -154,20 +188,24 @@ def run_check(
     previous = _install_signal_handlers()
     try:
         try:
+            raise_if_cancelled()
             output, _ = process.communicate(timeout=timeout_s)
             rc = process.returncode
+            raise_if_cancelled()
         except subprocess.TimeoutExpired:
             _restore_signal_handlers(previous)
             previous = {}
             _kill_group(process)
             output, _ = process.communicate()
             rc = 124
-        except _CheckInterrupted:
+        except _CheckInterrupted as interrupted:
             _restore_signal_handlers(previous)
             previous = {}
             _kill_group(process)
             output, _ = process.communicate()
             rc = 124
+            if cancellation_active():
+                raise SystemExit(SIGNAL_EXIT.get(interrupted.signum, 143)) from None
         except BaseException:
             _restore_signal_handlers(previous)
             previous = {}
@@ -176,10 +214,12 @@ def run_check(
             raise
     finally:
         _restore_signal_handlers(previous)
+    raise_if_cancelled()
     if run_dir is not None and name is not None:
         directory = Path(run_dir)
         _write(directory / f"{name}.check-exit", f"{rc}\n")
         _write(directory / f"{name}.check-out", output.rstrip("\n") + "\n")
+    raise_if_cancelled()
     return rc, output
 
 

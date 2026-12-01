@@ -57,7 +57,18 @@ case "$cmd" in
     shift || true
     case "$sub" in
       get) printf '{"result":{"agent":{"agent_session":{"value":"%s"}}}}\n' "${FAKE_SESSION:-}" ;;
-      wait) exec sleep "${FAKE_WAIT_SLEEP:-0}" ;;
+      wait)
+        if [[ -n "${FAKE_WAIT_PID_FILE:-}" ]]; then printf '%s\n' "$$" > "$FAKE_WAIT_PID_FILE"; fi
+        if [[ -n "${FAKE_WAIT_IGNORE_TERM:-}" ]]; then
+          trap '' TERM INT HUP
+          ( sleep "${FAKE_WAIT_SLEEP:-0}" ) &
+          if [[ -n "${FAKE_WAIT_PID_FILE:-}" ]]; then
+            printf '%s\n' "$!" >> "$FAKE_WAIT_PID_FILE"
+          fi
+          wait
+          exit 0
+        fi
+        exec sleep "${FAKE_WAIT_SLEEP:-0}" ;;
       *) printf '{}\n' ;;
     esac
     ;;
@@ -862,6 +873,56 @@ def test_herdr_agent_wait_handle_is_cancellable(
     assert handle.poll() is not None
     assert time.monotonic() - started < 3.0
     assert recorded_calls(fake_herdr) == [["agent", "wait", "w1-abcd", "--timeout", "60000"]]
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return True
+    try:
+        fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return len(fields) > 2 and fields[2] != "Z"
+
+
+def test_herdr_agent_wait_handle_kills_a_sigterm_ignoring_child(
+    fake_herdr: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = tmp_path / "wait.pids"
+    monkeypatch.setenv("FAKE_WAIT_SLEEP", "30")
+    monkeypatch.setenv("FAKE_WAIT_IGNORE_TERM", "1")
+    monkeypatch.setenv("FAKE_WAIT_PID_FILE", str(pid_file))
+    client = herdr.SubprocessHerdr()
+    handle = client.agent_wait_handle("w1-abcd", timeout_ms=60000)
+    deadline = time.monotonic() + 5
+    while True:
+        if pid_file.exists() and len(pid_file.read_text(encoding="utf-8").splitlines()) >= 2:
+            break
+        if time.monotonic() > deadline:
+            pytest.fail("wait child never started")
+        time.sleep(0.01)
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            handle.wait(timeout=0.1)
+    finally:
+        handle.cancel(grace_s=0.2)
+    assert time.monotonic() - started < 1.0
+    assert handle.poll() is not None
+    pids = [int(value) for value in pid_file.read_text(encoding="utf-8").splitlines()]
+    deadline = time.monotonic() + 2
+    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert [pid for pid in pids if _pid_alive(pid)] == []
 
 
 def test_locks_admit_busy_and_flock_persists(tmp_path: Path) -> None:

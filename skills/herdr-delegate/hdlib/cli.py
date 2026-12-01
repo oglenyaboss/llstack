@@ -103,13 +103,6 @@ def _peek(arguments: Sequence[str], *, client: HerdrClient) -> str:
     return inspector.cmd_peek(arguments[0], lines, client=client)
 
 
-def _unimplemented(command: str) -> CommandHandler:
-    def handler(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) -> str:
-        raise NotImplementedError(f"hd {command} is not implemented yet")
-
-    return handler
-
-
 def dispatch(
     argv: Sequence[str],
     *,
@@ -158,13 +151,21 @@ def main(
     wait: CommandHandler | None = None,
 ) -> None:
     arguments = sys.argv[1:] if argv is None else list(argv)
+    if ask is None or wait is None:
+        from . import ask as ask_module
+        from . import wait as wait_module
+
+        if ask is None:
+            ask = ask_module.cmd_ask
+        if wait is None:
+            wait = wait_module.cmd_wait
     try:
         output = dispatch(
             arguments,
             client=SubprocessHerdr() if client is None else client,
             zcode=NullZCodeAdapter() if zcode is None else zcode,
-            ask=_unimplemented("ask") if ask is None else ask,
-            wait=_unimplemented("wait") if wait is None else wait,
+            ask=ask,
+            wait=wait,
         )
     except HdError as error:
         print(f"hd: {error}", file=sys.stderr)
