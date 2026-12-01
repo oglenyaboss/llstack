@@ -22,6 +22,7 @@ import hdlib.state as state
 import hdlib.wait as wait
 import hdlib.zcode as zcode
 import pytest
+from conftest import pid_alive
 from hdlib.errors import HdError
 from hdlib.herdr import HerdrClient
 from hdlib.zcode_iface import ZCodeAdapter
@@ -1328,25 +1329,6 @@ cmd_wait(["a", "b", "--timeout", "30000"], client, ZCodeExecutor(client=client))
 """
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return True
-    try:
-        fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return len(fields) > 2 and fields[2] != "Z"
-
-
 def test_sigterm_during_a_slow_wait_exits_143_without_live_children(paths: Paths) -> None:
     settled_case(paths, "a", "reply a\nSTATUS: done")
     settled_case(paths, "b", "reply b\nSTATUS: done")
@@ -1388,9 +1370,9 @@ def test_sigterm_during_a_slow_wait_exits_143_without_live_children(paths: Paths
     assert elapsed < 1.0, elapsed
     pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
     deadline = time.monotonic() + 2
-    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert [pid for pid in pids if _pid_alive(pid)] == []
+    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 HOOK_HERDR = """#!/usr/bin/env bash
@@ -1908,9 +1890,9 @@ def test_launcher_writes_the_marker_and_releases_on_sigterm(paths: Paths) -> Non
     assert "pane release-agent --source llstack:zcode --agent zcode pane-1" in calls
     child = int(child_pid_file.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 2
-    while _pid_alive(child) and time.monotonic() < deadline:
+    while pid_alive(child) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert not _pid_alive(child)
+    assert not pid_alive(child)
 
 
 def test_launcher_reports_missing_working_directory_and_config(paths: Paths) -> None:

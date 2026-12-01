@@ -5,19 +5,25 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+import tempfile
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 SKILL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SKILL))
 TESTS = Path(__file__).resolve().parent
 PYFAKE = TESTS / "pyfake"
 PANE_ID = "test:p0"
 WORKSPACE_ID = "w1"
+PROC = Path("/proc")
+DEAD_PROCESS_STATES = frozenset({"Z", "X", "x"})
 DEFAULT_CONFIG: dict[str, object] = {"default": {"harness": "pi", "model": "prov/m1"}}
-REMOVED_PREFIXES = ("HD_", "HERDR_")
+REMOVED_PREFIXES = ("HD_", "HERDR_", "ZCODE_")
 REMOVED_NAMES = (
     "FAKE_DIR",
     "FAKE_SHELL_PID",
@@ -33,6 +39,148 @@ class Run:
     argv: list[str]
     returncode: int
     output: str
+
+
+HOOK_PRELUDE = r"""import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def _run_root() -> Path:
+    return Path(os.environ["XDG_CACHE_HOME"]) / "herdr-delegate"
+
+
+def state_file(name: str) -> Path:
+    found = sorted(_run_root().rglob(name))
+    if not found:
+        raise SystemExit(f"no state file {name}")
+    return found[0]
+
+
+def turn(session: str, text: str, stop: str = "stop", error: str = "") -> None:
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "usage": {"input": 1000, "cacheRead": 2000, "cacheWrite": 0},
+        "stopReason": stop,
+    }
+    if error:
+        message["errorMessage"] = error
+    with open(session, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "message", "message": message}) + "\n")
+
+
+def payload_path(name: str) -> str:
+    path = Path(os.environ["FAKE_DIR"]) / "agents" / name / "last-prompt"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    values = [
+        line[len("OUTPUT_FILE: "):]
+        for line in text.splitlines()
+        if line.startswith("OUTPUT_FILE: ")
+    ]
+    return values[-1] if values else ""
+
+
+def write_payload(name: str, text: str = "payload\n") -> None:
+    path = payload_path(name)
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+
+def zstate(name: str = "w1") -> Path:
+    return state_file(f"{name}.zcode")
+
+
+def event(state: Path, record: dict) -> None:
+    with open(Path(state) / "events.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
+def log(state: Path, record: dict) -> None:
+    directory = Path(state) / "log"
+    directory.mkdir(parents=True, exist_ok=True)
+    with open(directory / "zcode-test.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
+def report(pane: str, pane_state: str) -> None:
+    subprocess.run(
+        [
+            "herdr",
+            "pane",
+            "report-agent",
+            "--source",
+            "llstack:zcode",
+            "--agent",
+            "zcode",
+            "--state",
+            pane_state,
+            pane,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def counter(name: str) -> int:
+    path = Path(os.environ["FAKE_DIR"]) / name
+    try:
+        return int(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+
+
+def bump(name: str) -> int:
+    value = counter(name) + 1
+    (Path(os.environ["FAKE_DIR"]) / name).write_text(str(value), encoding="utf-8")
+    return value
+"""
+
+
+def wait_for(path: Path, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"{path} did not appear within {timeout}s")
+
+
+def wait_until(predicate: Callable[[], bool], label: str, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {label}")
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if not PROC.is_dir():
+        return True
+    try:
+        fields = (PROC / str(pid) / "stat").read_text(encoding="utf-8").split()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True
+    return len(fields) > 2 and fields[2] not in DEAD_PROCESS_STATES
 
 
 def base_environment() -> dict[str, str]:
@@ -144,6 +292,113 @@ class HdEnv:
         path.chmod(0o755)
         return path
 
+    def hook(self, name: str, body: str) -> Path:
+        path = self.fake / name
+        path.write_text("#!/usr/bin/env python3\n" + HOOK_PRELUDE + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def turn(self, session: Path | str, text: str, stop: str = "stop", error: str = "") -> None:
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "usage": {"input": 1000, "cacheRead": 2000, "cacheWrite": 0},
+            "stopReason": stop,
+        }
+        if error:
+            message["errorMessage"] = error
+        record = {"type": "message", "message": message}
+        with Path(session).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    def payload_path(self, name: str) -> str:
+        prompt = self.agent_dir(name) / "last-prompt"
+        values = [
+            line[len("OUTPUT_FILE: ") :]
+            for line in prompt.read_text(encoding="utf-8").splitlines()
+            if line.startswith("OUTPUT_FILE: ")
+        ]
+        return values[-1] if values else ""
+
+    def write_payload(self, name: str, text: str = "payload\n") -> None:
+        path = self.payload_path(name)
+        if not path:
+            return
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def state_file(self, name: str) -> Path:
+        matches = sorted(self.run_root.rglob(name))
+        assert matches, f"no state file {name}"
+        return matches[0]
+
+    def has_state(self, name: str) -> bool:
+        return bool(list(self.run_root.rglob(name)))
+
+    def state_entries(self, name: str) -> list[Path]:
+        return sorted(self.run_root.rglob(name))
+
+    def journal_entries(self, event: str = "") -> list[dict[str, Any]]:
+        path = self.run_root / "journal.jsonl"
+        if not path.is_file():
+            return []
+        records = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return [record for record in records if not event or record.get("event") == event]
+
+    def prompt_calls(self, name: str = "") -> int:
+        return sum(
+            1
+            for call in self.calls_matching("agent", "prompt")
+            if len(call) > 2 and (not name or call[2].startswith(name))
+        )
+
+    def single_agent_dir(self) -> Path:
+        directory = self.fake / "agents"
+        assert directory.is_dir(), "fake herdr has no agents"
+        found = sorted(path for path in directory.iterdir() if path.is_dir())
+        assert len(found) == 1, f"expected one agent, found {found}"
+        return found[0]
+
+    def path_without(self, *names: str) -> str:
+        farm = Path(tempfile.mkdtemp(dir=self.root, prefix="path-without-"))
+        for directory in self.env["PATH"].split(os.pathsep):
+            if not directory or not Path(directory).is_dir():
+                continue
+            for entry in Path(directory).iterdir():
+                target = farm / entry.name
+                if entry.name in names or target.exists() or target.is_symlink():
+                    continue
+                target.symlink_to(entry)
+        interpreter = str(Path(sys.executable).resolve().parent)
+        return os.pathsep.join([str(PYFAKE), interpreter, str(farm)])
+
+    def popen(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        env: Mapping[str, str | None] | None = None,
+    ) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [str(self.hd_path), *args],
+            cwd=str(cwd or self.repo),
+            env=self.child_env(env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    def collected(self, process: subprocess.Popen[str], timeout: float = 60.0) -> Run:
+        stdout, _ = process.communicate(timeout=timeout)
+        return Run(argv=cast(list[str], process.args), returncode=process.returncode, output=stdout)
+
+    def agent_prompt_text(self) -> str:
+        return (self.single_agent_dir() / "last-prompt").read_text(encoding="utf-8")
+
     def calls(self) -> list[list[str]]:
         log = self.fake / "calls.log"
         if not log.is_file():
@@ -207,6 +462,7 @@ def hd_env(tmp_path: Path) -> HdEnv:
             "HERDR_WORKSPACE_ID": WORKSPACE_ID,
             "FAKE_DIR": str(fake),
             "FAKE_SHELL_PID": str(os.getpid()),
+            "HD": str(SKILL / "hd"),
         }
     )
     env = HdEnv(

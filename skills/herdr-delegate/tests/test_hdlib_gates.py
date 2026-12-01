@@ -20,6 +20,7 @@ import hdlib.journal as journal
 import hdlib.reply as reply
 import hdlib.verify as verify
 import pytest
+from conftest import pid_alive
 from hdlib.errors import HdError
 
 VALID_BRIEF = """\
@@ -1083,23 +1084,6 @@ run_check(sys.argv[1], cwd=sys.argv[2], run_dir=sys.argv[3], name="w1", timeout_
 """
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return True
-    try:
-        fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
-    except OSError:
-        return True
-    return len(fields) > 2 and fields[2] != "Z"
-
-
 def test_run_check_sigterm_kills_process_group_and_records_124(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
@@ -1139,8 +1123,8 @@ def test_run_check_sigterm_kills_process_group_and_records_124(tmp_path: Path) -
     assert (run_dir / "w1.check-exit").read_text(encoding="utf-8") == "124\n"
     time.sleep(3.5)
     assert not (work / "marker.txt").exists()
-    assert not _pid_alive(child)
-    assert not _pid_alive(grandchild)
+    assert not pid_alive(child)
+    assert not pid_alive(grandchild)
 
 
 def test_run_check_restores_preexisting_signal_handlers(tmp_path: Path) -> None:

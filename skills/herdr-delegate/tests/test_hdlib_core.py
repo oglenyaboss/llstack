@@ -11,12 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import conftest
 import hdlib.config as config
 import hdlib.env as hd_env
 import hdlib.herdr as herdr
 import hdlib.locks as locks
 import hdlib.state as state
 import pytest
+from conftest import pid_alive
 from hdlib.errors import HdError
 
 FAKE_HERDR = r"""#!/usr/bin/env bash
@@ -895,38 +897,94 @@ def test_herdr_agent_wait_handle_is_cancellable(
     assert recorded_calls(fake_herdr) == [["agent", "wait", "w1-abcd", "--timeout", "60000"]]
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return True
-    try:
-        fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-    except OSError:
-        return True
-    return len(fields) > 2 and fields[2] not in ("Z", "X", "x")
+def write_stat(proc: Path, pid: int, state: str) -> Path:
+    directory = proc / str(pid)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "stat"
+    target.write_text(f"{pid} (cmd) {state} 1 1 1 1 1 1 1\n", encoding="utf-8")
+    return target
+
+
+def test_pid_alive_detects_a_live_process() -> None:
+    assert pid_alive(os.getpid()) is True
+
+
+def test_pid_alive_falls_back_without_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conftest, "PROC", tmp_path / "missing")
+    assert pid_alive(os.getpid()) is True
+
+
+def test_pid_alive_treats_esrch_from_kill_as_dead(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(pid: int, sig: int) -> None:
+        raise ProcessLookupError(3, "No such process")
+
+    monkeypatch.setattr(os, "kill", missing)
+    assert pid_alive(os.getpid()) is False
+
+
+def test_pid_alive_treats_eperm_as_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(pid: int, sig: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "kill", denied)
+    assert pid_alive(os.getpid()) is True
+
+
+def test_pid_alive_treats_enoent_as_dead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conftest, "PROC", tmp_path)
+    assert pid_alive(os.getpid()) is False
+
+
+@pytest.mark.parametrize("state", ["Z", "X", "x"])
+def test_pid_alive_treats_dead_states_as_dead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    monkeypatch.setattr(conftest, "PROC", tmp_path)
+    write_stat(tmp_path, os.getpid(), state)
+    assert pid_alive(os.getpid()) is False
+
+
+@pytest.mark.parametrize("state", ["R", "S", "D", "T"])
+def test_pid_alive_treats_live_states_as_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    monkeypatch.setattr(conftest, "PROC", tmp_path)
+    write_stat(tmp_path, os.getpid(), state)
+    assert pid_alive(os.getpid()) is True
 
 
 def test_pid_alive_treats_a_vanished_stat_entry_as_dead(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pid = os.getpid()
+    monkeypatch.setattr(conftest, "PROC", tmp_path)
+    target = write_stat(tmp_path, pid, "S")
     original = Path.read_text
 
     def vanished(self: Path, *args: Any, **kwargs: Any) -> str:
-        if self == Path(f"/proc/{pid}/stat"):
+        if self == target:
             raise ProcessLookupError(3, "No such process")
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", vanished)
-    assert _pid_alive(pid) is False
+    assert pid_alive(pid) is False
+
+
+def test_pid_alive_treats_an_unreadable_stat_as_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = os.getpid()
+    monkeypatch.setattr(conftest, "PROC", tmp_path)
+    target = write_stat(tmp_path, pid, "S")
+    original = Path.read_text
+
+    def broken(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == target:
+            raise OSError(5, "Input/output error")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", broken)
+    assert pid_alive(pid) is True
 
 
 def test_herdr_agent_wait_handle_kills_a_sigterm_ignoring_child(
@@ -955,9 +1013,9 @@ def test_herdr_agent_wait_handle_kills_a_sigterm_ignoring_child(
     assert handle.poll() is not None
     pids = [int(value) for value in pid_file.read_text(encoding="utf-8").splitlines()]
     deadline = time.monotonic() + 2
-    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert [pid for pid in pids if _pid_alive(pid)] == []
+    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 def test_locks_admit_busy_and_flock_persists(tmp_path: Path) -> None:

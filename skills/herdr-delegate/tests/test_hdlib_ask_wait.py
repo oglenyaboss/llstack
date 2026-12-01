@@ -23,6 +23,7 @@ import hdlib.state as state
 import hdlib.verify as verify
 import hdlib.wait as wait
 import pytest
+from conftest import pid_alive
 from hdlib.errors import HdError
 from hdlib.herdr import AgentWaitHandle, HerdrClient
 from hdlib.zcode_iface import NullZCodeAdapter, ZCodeAdapter
@@ -1173,9 +1174,9 @@ def test_run_check_cancelled_after_spawn_kills_the_process_group(
     assert observed["process"].poll() is not None
     pids = [int(shell_pid.read_text(encoding="utf-8")), int(child_pid.read_text(encoding="utf-8"))]
     deadline = time.monotonic() + 2
-    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert [pid for pid in pids if _pid_alive(pid)] == []
+    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 def test_settle_ask_does_not_journal_after_cancellation_during_gates(
@@ -1285,25 +1286,6 @@ def test_cmd_wait_rejects_duplicate_agent_names(paths: Paths, fake: FakeHerdr) -
         wait.cmd_wait(["a", "a"], client_of(fake), NullZCodeAdapter())
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return True
-    try:
-        fields = (proc / str(pid) / "stat").read_text(encoding="utf-8").split()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return len(fields) > 2 and fields[2] != "Z"
-
-
 SIGNAL_HERDR = """#!/usr/bin/env bash
 set -u
 printf '%s\\n' "$$" > "${PID_DIR}/$3.$$.pid"
@@ -1387,9 +1369,9 @@ def test_single_wait_signal_reaps_a_stubborn_child(paths: Paths, signum: int, co
     assert elapsed < 1.0
     pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
     deadline = time.monotonic() + 2
-    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert [pid for pid in pids if _pid_alive(pid)] == []
+    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 def test_sigterm_cancels_parallel_wait_children_including_a_stubborn_one(
@@ -1434,9 +1416,9 @@ def test_sigterm_cancels_parallel_wait_children_including_a_stubborn_one(
     assert elapsed < 1.0
     pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
     deadline = time.monotonic() + 2
-    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert [pid for pid in pids if _pid_alive(pid)] == []
+    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 SIGNAL_LOCK_HELPER = """
@@ -1540,9 +1522,9 @@ def test_sigterm_stops_a_parallel_zcode_waiter_and_a_herdr_child(
     assert elapsed < 1.0
     pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
     deadline = time.monotonic() + 2
-    while any(_pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert [pid for pid in pids if _pid_alive(pid)] == []
+    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 SETTLE_HERDR = """#!/usr/bin/env bash
@@ -1652,9 +1634,9 @@ def test_signal_during_settlement_check_aborts_without_autofix(
     assert not (paths.run_root / "journal.jsonl").exists()
     child = int(check_child.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 2
-    while _pid_alive(child) and time.monotonic() < deadline:
+    while pid_alive(child) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert not _pid_alive(child)
+    assert not pid_alive(child)
 
 
 RED_CANCEL_HELPER = """
@@ -1742,9 +1724,9 @@ def test_signal_during_red_check_restores_and_propagates(paths: Paths) -> None:
     assert not (paths.tmp / "w1.red-exit").exists()
     child = int(check_child.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 2
-    while _pid_alive(child) and time.monotonic() < deadline:
+    while pid_alive(child) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert not _pid_alive(child)
+    assert not pid_alive(child)
 
 
 def test_cli_dispatches_ask_and_wait_to_the_default_implementations(
