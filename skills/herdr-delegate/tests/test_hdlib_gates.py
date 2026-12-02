@@ -1008,7 +1008,7 @@ def test_review_gate_atomic_publication_and_cross_run_dir_block(tmp_path: Path) 
     )
 
 
-def test_review_gate_rounds_and_force(tmp_path: Path) -> None:
+def test_review_gate_rounds(tmp_path: Path) -> None:
     run_root = tmp_path / "root"
     first = run_root / "p0"
     second = run_root / "p1"
@@ -1025,16 +1025,24 @@ def test_review_gate_rounds_and_force(tmp_path: Path) -> None:
         "rva", "/repo", "main", "b" * 40, "prov/m3", run_root=run_root, alive=alive
     )
     assert error is not None and "re-review" in error and "rva" in error
+
+
+def test_review_gate_ignores_historical_skeptic_ledger_records(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = run_root / "p0"
+    run_dir.mkdir(parents=True)
+    (run_dir / "spec-audit.slot").write_text("skeptic\n", encoding="utf-8")
+    _record_review_ask(run_root, run_dir, name="spec-audit", head="a" * 40, model="prov/m1")
+    gates.record_review_done("r1", "prov/m1", run_root=run_root)
     assert (
         gates.check_review_gate(
             "rva",
             "/repo",
             "main",
-            "c" * 40,
-            "prov/m3",
-            force=True,
+            "a" * 40,
+            "prov/m1",
             run_root=run_root,
-            alive=alive,
+            alive=lambda target: True,
         )
         is None
     )

@@ -15,7 +15,7 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 | gate | Low | Medium | High |
 | --- | --- | --- | --- |
 | pre-push | yes | yes | yes |
-| review | none | one reviewer | two reviewers from different model families; a change spanning several services adds a third only from a distinct model family (never a duplicate of an existing reviewer) |
+| review | none | one reviewer | one strong reviewer; a second reviewer from a different model family is opt-in (when the owner asks or a change spans several services; never a duplicate of an existing reviewer) |
 | evidence in the PR | none | test output, or a screenshot | test output, a screenshot, and how to roll back |
 | e2e before merge | none | none | the affected specs, run locally with the project's e2e command |
 | the owner | nothing; the lead merges | "ok" on the evidence, the diff stays unread | reads the diff of the risky paths, then "ok" on the exact commit |
@@ -50,7 +50,7 @@ The policy text is generic; the `Workflow` section of the project's agent instru
 | Check before push | the pre-push gate, and the test output in the evidence |
 | E2E for High changes | the e2e command for the affected specs |
 | First hour after a High deploy | what to watch during the first hour |
-| Reviewers | the Medium reviewer and first High reviewer, the second High reviewer from a different model family, and the strong reviewer for changes spanning several services |
+| Reviewers | the Medium/High reviewer, an optional second reviewer from a different model family, and the strong/skeptic slot |
 | `.github/risk-tiers.yml` | the tier table |
 
 ## Enforcement

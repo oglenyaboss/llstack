@@ -33,7 +33,7 @@ TEST_PATTERNS = (
 )
 TOKEN = re.compile(r"`([^`]*)`")
 LOCATION = re.compile(r"^(.+):([0-9]+)((-|–)([0-9]+))?$")
-QUOTED = re.compile(r"[ \t]*(—|–|-|:|·)[ \t]*`([^`]*)`")
+QUOTED = re.compile(r"[ \t]*(—|–|-|·)[ \t]*`([^`]*)`")
 MISSING = re.compile(r"ABSENT:[ \t]+`([^`]+)`")
 LINEREF = re.compile(r"^:?[0-9]+((-|–)[0-9]+)?$")
 ELLIPSIS = re.compile(r"(\.\.\.|…)[ \t\n\r\f\v]*$")
@@ -491,6 +491,7 @@ def run_red(
     concurrent: bool = False,
     red_skip: bool = False,
     done: bool = False,
+    must_pass_green: bool = False,
     timeout_s: float = CHECK_TIMEOUT_S,
     env: Mapping[str, str] | None = None,
     out_path: str | Path | None = None,
@@ -510,6 +511,12 @@ def run_red(
         return None
     if (red_path / "list").exists():
         raise HdError(f"interrupted red run at {red}")
+    if must_pass_green:
+        green_rc, green_out = run_check(check, cwd=cwd, timeout_s=timeout_s, env=env)
+        if green_rc != 0:
+            if out_path is not None:
+                _write(out_path, green_out.rstrip("\n") + "\n")
+            raise HdError(f"Red command `{check}` failed on implemented tree (exit={green_rc})")
     root = herdr.tree_root(cwd)
     shutil.rmtree(red_path, ignore_errors=True)
     red_path.mkdir(parents=True)

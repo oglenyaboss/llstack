@@ -14,10 +14,10 @@ BUILTIN_SLOTS = ("sidekick", "worker", "scout", "reviewer", "researcher")
 HARNESSES = ("pi", "codex", "zcode")
 CODEX_ROLES = ("scout", "reviewer", "worker")
 TOOLS = {
-    "sidekick": "read,grep,find,ls,bash,edit,write,tool_search",
-    "worker": "read,grep,find,ls,bash,edit,write,tool_search",
-    "scout": "read,grep,find,ls,bash,write,tool_search",
-    "reviewer": "read,grep,find,ls,bash,write,tool_search",
+    "sidekick": "read,grep,find,ls,bash,edit,write,tool_search,codemode",
+    "worker": "read,grep,find,ls,bash,edit,write,tool_search,codemode",
+    "scout": "read,grep,find,ls,bash,write,tool_search,codemode",
+    "reviewer": "read,grep,find,ls,bash,write,tool_search,codemode",
     "researcher": "read,write,web_search,fetch_content,get_search_content,tool_search",
 }
 

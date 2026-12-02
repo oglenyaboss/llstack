@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import hdlib.ask as ask
+import hdlib.brief as briefs
 import hdlib.cli as cli
 import hdlib.env as hd_env
 import hdlib.gates as gates
@@ -126,6 +127,11 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
     )
 
 
+@pytest.fixture(autouse=True)
+def fast_reply_settling(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ask, "REPLY_SETTLE_DELAYS_S", (0.0, 0.0))
+
+
 @dataclass
 class Agent:
     status: str = "idle"
@@ -166,6 +172,7 @@ class FakeHerdr:
         self.agents: dict[str, Agent] = {}
         self.sessions: dict[str, Path] = {}
         self.prompts: list[tuple[str, str, bool, int | None]] = []
+        self.prompt_untils: list[tuple[str, ...] | None] = []
         self.prompt_handler: Callable[[str, str, int], subprocess.CompletedProcess[str]] | None = (
             None
         )
@@ -206,11 +213,13 @@ class FakeHerdr:
         message: str,
         *,
         wait: bool = False,
+        until: Sequence[str] | None = None,
         timeout_ms: int | None = None,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(["agent", "prompt", target, message])
         self.prompts.append((target, message, wait, timeout_ms))
+        self.prompt_untils.append(tuple(until) if until is not None else None)
         name = target.rsplit("-", 1)[0]
         if self.prompt_handler is not None:
             return self.prompt_handler(name, message, len(self.prompts))
@@ -402,9 +411,27 @@ def test_cmd_ask_no_wait_writes_state_and_leaves_the_ask_open(
     assert len(fake.prompts) == 1
     target, message, wait_flag, timeout_ms = fake.prompts[0]
     assert target == hd_env.target("w1")
-    assert wait_flag is False
-    assert timeout_ms is None
+    assert wait_flag is True
+    assert timeout_ms == 5000
+    assert fake.prompt_untils[0] == ("working", "blocked")
     assert f"OUTPUT_FILE: {out}" in message
+
+
+def test_cmd_ask_synchronous_passes_wait_without_until(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+
+    def reply(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("ok\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = reply
+    output = make_ask_call(paths, fake, "w1", "Q", "--timeout", "12345")
+    assert "STATUS: done" in output
+    assert len(fake.prompts) == 1
+    _target, _message, wait_flag, timeout_ms = fake.prompts[0]
+    assert wait_flag is True
+    assert timeout_ms == 12345
+    assert fake.prompt_untils[0] is None
 
 
 def test_cmd_ask_validates_a_file_brief_then_accepts_a_bare_followup(
@@ -735,6 +762,15 @@ def test_review_admission_sees_another_panes_live_publication(
     assert not (first / "rv.ask-end").exists()
 
 
+def test_worker_brief_rejects_stub_red_commands() -> None:
+    with pytest.raises(HdError, match="Red command cannot be empty"):
+        briefs.validate_worker_brief(VALID_BRIEF + "Red:\n", "test -f src/a.txt")
+    with pytest.raises(HdError, match="Red must run a real verification command"):
+        briefs.validate_worker_brief(VALID_BRIEF + "Red: `true`\n", "test -f src/a.txt")
+    briefs.validate_worker_brief(VALID_BRIEF + "Red: `bash tests/fast.sh`\n", "test -f src/a.txt")
+    briefs.validate_worker_brief(VALID_BRIEF + "Red: `skip`\n", "test -f src/a.txt")
+
+
 def test_cmd_ask_timeout_prints_still_working_without_closing(
     paths: Paths, fake: FakeHerdr
 ) -> None:
@@ -757,6 +793,25 @@ def test_cmd_ask_dispatch_stderr_timeout_leaves_the_ask_open(paths: Paths, fake:
     assert "STATUS: still_working" in output
     assert state.exists("w1", "ask-start")
     assert not state.exists("w1", "ask-end")
+
+
+def test_cmd_ask_no_wait_startup_timeout_keeps_the_ask_open(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    fake.prompt_handler = lambda target, message, index: completed("timeout waiting", returncode=1)
+    with pytest.raises(HdError, match="timeout waiting"):
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert not state.exists("w1", "ask-end")
+    assert state.exists("w1", "ask-start")
+
+
+def test_cmd_ask_no_wait_rejected_prompt_closes_the_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    fake.prompt_handler = lambda target, message, index: completed(
+        stderr="agent_blocked", returncode=1
+    )
+    with pytest.raises(HdError, match="agent_blocked"):
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert state.exists("w1", "ask-end")
 
 
 def test_cmd_ask_dispatch_stderr_denied_closes_the_ask(paths: Paths, fake: FakeHerdr) -> None:
@@ -1073,6 +1128,26 @@ class FakeZCode:
         return self.log_dirs.get(name, "")
 
 
+def test_settle_ask_retries_an_empty_reply(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    replies = iter(["", "done\nSTATUS: done"])
+    slept: list[float] = []
+    monkeypatch.setattr(ask, "REPLY_SETTLE_DELAYS_S", (0.0, 0.0))
+    monkeypatch.setattr(time, "sleep", lambda seconds: slept.append(seconds))
+    monkeypatch.setattr(
+        ask, "_reply_text", lambda name, client, zcode: next(replies, "done\nSTATUS: done")
+    )
+    monkeypatch.setattr(ask, "_provider_error", lambda name, client, zcode: "")
+    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    assert slept == [0.0]
+    assert result.settled
+    assert result.output.startswith("done\nSTATUS: done\nctx=")
+    assert "STATUS: no_reply" not in result.output
+
+
 def test_settle_ask_handles_zcode_terminal_states(paths: Paths, fake: FakeHerdr) -> None:
     zcode = FakeZCode()
     adapter = cast(ZCodeAdapter, zcode)
@@ -1212,6 +1287,29 @@ def test_finish_leaves_a_blocked_agent_open_and_unjournaled(paths: Paths, fake: 
     assert not (paths.run_root / "journal.jsonl").exists()
 
 
+def test_cmd_ask_skeptic_slot_skips_the_review_ledger(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake, "sk", role="reviewer")
+    state.write_slot("sk", "skeptic")
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("No findings.\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    output = make_ask_call(paths, fake, "sk", "Review the diff.")
+    assert "STATUS: done" in output
+    assert not state.exists("sk", "review-id")
+    assert not (paths.run_root / "reviews.jsonl").exists()
+
+
+def test_skeptic_slot_keeps_the_readonly_check_refusal(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "sk", role="reviewer")
+    state.write_slot("sk", "skeptic")
+    with pytest.raises(HdError, match="not allowed for read-only role reviewer"):
+        make_ask_call(paths, fake, "sk", "Review the diff.\nCheck: `true`")
+    assert fake.prompts == []
+
+
 def test_cmd_wait_runs_the_batch_concurrently_and_settles_in_order(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1238,6 +1336,239 @@ def test_cmd_wait_runs_the_batch_concurrently_and_settles_in_order(
     assert sorted(seen) == ["a", "b"]
     assert output.index("=== a ===") < output.index("=== b ===")
     assert output.count("STATUS: still_working") == 2
+
+
+def test_cmd_wait_any_settles_the_first_finish_and_cancels_pending(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "a")
+    ready = setup_agent(paths, fake, "b")
+    write_session(ready, pi_reply("ready b\nSTATUS: done"))
+    a_registered = threading.Event()
+    cancelled_names: list[str] = []
+
+    class Handle:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.done = threading.Event()
+
+        def poll(self) -> int | None:
+            return 0 if self.done.is_set() else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.done.wait(timeout=5)
+            self.done.set()
+            return 0 if self.name == "b" else 143
+
+        def terminate(self) -> None:
+            cancelled_names.append(self.name)
+            self.done.set()
+
+        def kill(self) -> None:
+            self.done.set()
+
+        def cancel(self, grace_s: float = 5.0) -> None:
+            self.done.set()
+
+    def wait_state(
+        name: str,
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+        handles: Any,
+        cancelled: threading.Event,
+    ) -> str:
+        handle = Handle(name)
+        handles.add(name, handle)
+        if name == "a":
+            a_registered.set()
+            handle.done.wait(timeout=15)
+            return "timeout"
+        assert a_registered.wait(timeout=15)
+        return "ready"
+
+    monkeypatch.setattr(wait, "_wait_state", wait_state)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    assert output.startswith("=== b ===\n")
+    assert "ready b\nSTATUS: done" in output
+    assert output.endswith("--- still_working: a")
+    assert "=== a ===" not in output
+    assert cancelled_names == ["a"]
+    assert not state.exists("a", "ask-end")
+
+
+def test_cmd_wait_any_ignores_a_timeout_while_another_agent_runs(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "a")
+    ready = setup_agent(paths, fake, "b")
+    write_session(ready, pi_reply("ready b\nSTATUS: done"))
+    timed_out = threading.Event()
+    cancelled_names: list[str] = []
+
+    class Handle:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.done = threading.Event()
+
+        def poll(self) -> int | None:
+            return 0 if self.done.is_set() else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.done.wait(timeout=5)
+            self.done.set()
+            return 0 if self.name == "b" else 143
+
+        def terminate(self) -> None:
+            self.done.set()
+
+        def kill(self) -> None:
+            self.done.set()
+
+        def cancel(self, grace_s: float = 5.0) -> None:
+            cancelled_names.append(self.name)
+            self.done.set()
+
+    def wait_state(
+        name: str,
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+        handles: Any,
+        cancelled: threading.Event,
+    ) -> str:
+        handle = Handle(name)
+        handles.add(name, handle)
+        if name == "a":
+            timed_out.set()
+            return "timeout"
+        assert timed_out.wait(timeout=5)
+        time.sleep(0.2)
+        return "ready"
+
+    monkeypatch.setattr(wait, "_wait_state", wait_state)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    assert cancelled_names == []
+    assert output.startswith("=== b ===\n")
+    assert output.endswith("--- still_working: a")
+
+
+def test_cmd_wait_any_falls_back_to_the_batch_verdict(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "a")
+    setup_agent(paths, fake, "b")
+
+    def timeout_state(
+        name: str,
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+        handles: Any,
+        cancelled: threading.Event,
+    ) -> str:
+        return "timeout"
+
+    monkeypatch.setattr(wait, "_wait_state", timeout_state)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    assert output.count("=== a ===") == 1
+    assert output.count("=== b ===") == 1
+    assert output.count("STATUS: still_working") == 2
+    assert "--- still_working:" not in output
+
+
+def test_cmd_wait_any_with_one_name_delegates_to_wait_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, int]] = []
+
+    def fake_wait_one(
+        name: str,
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+    ) -> str:
+        seen.append((name, timeout))
+        return f"single {name}"
+
+    monkeypatch.setattr(wait, "wait_one", fake_wait_one)
+    client = cast(HerdrClient, object())
+    zcode = NullZCodeAdapter()
+    assert wait.cmd_wait(["--any", "a", "--timeout", "1000"], client, zcode) == "single a"
+    assert seen == [("a", 1000)]
+
+
+def test_cmd_wait_any_preserves_a_ready_race_during_cancellation(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = setup_agent(paths, fake, "a")
+    second = setup_agent(paths, fake, "b")
+    write_session(first, pi_reply("ready a\nSTATUS: done"))
+    write_session(second, pi_reply("ready b\nSTATUS: done"))
+    b_started = threading.Event()
+
+    def wait_state(
+        name: str,
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+        handles: Any,
+        cancelled: threading.Event,
+    ) -> str:
+        if name == "b":
+            b_started.set()
+            assert cancelled.wait(timeout=5)
+            return "ready"
+        assert b_started.wait(timeout=5)
+        return "ready"
+
+    monkeypatch.setattr(wait, "_wait_state", wait_state)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    assert "=== a ===" in output
+    assert "=== b ===" in output
+    assert "--- still_working:" not in output
+
+
+def test_cmd_wait_any_keeps_an_autofix_timeout_winner_in_still_working_footer(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "a")
+    setup_agent(paths, fake, "b")
+    state.write_ask_start("a", 100)
+    state.write_ask_start("b", 100)
+
+    def wait_phase(
+        names: Sequence[str],
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+        handles: Any,
+        cancelled: threading.Event,
+        stop: dict[str, int],
+        wait_any: bool = False,
+    ) -> dict[str, str]:
+        return {"a": "ready", "b": "still_working"}
+
+    def fake_finish(
+        name: str,
+        timeout: int,
+        *,
+        client: HerdrClient,
+        zcode: Any,
+    ) -> str:
+        return "STATUS: still_working\nctx=10k elapsed=1s\na was sent an autofix round"
+
+    monkeypatch.setattr(wait, "_wait_phase", wait_phase)
+    monkeypatch.setattr(wait, "finish", fake_finish)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    assert "=== a ===" in output
+    assert output.endswith("--- still_working: a b")
 
 
 def test_cmd_wait_isolates_a_broken_agent_and_returns_one(

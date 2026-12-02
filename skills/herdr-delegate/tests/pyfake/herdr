@@ -221,7 +221,16 @@ def agent_wait(arguments: List[str]) -> int:
 
 def agent_read(arguments: List[str]) -> int:
     target = arguments[0] if arguments else ""
+    rest = arguments[1:]
+    source = "recent-unwrapped"
+    if "--source" in rest:
+        source = rest[rest.index("--source") + 1]
     assert FAKE_DIR is not None
+    if source == "recent-unwrapped" and (FAKE_DIR / "recent-read-fail").is_file():
+        fail({"error": {"code": "no_recent", "message": "no recent output"}}, 1)
+    if source == "visible" and (FAKE_DIR / "visible-screen").is_file():
+        sys.stdout.write(read_text(FAKE_DIR / "visible-screen"))
+        return 0
     pane = None
     if not (FAKE_DIR / "agents" / target).is_dir():
         pane = pane_target(target)

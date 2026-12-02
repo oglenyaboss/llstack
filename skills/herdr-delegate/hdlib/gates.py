@@ -173,13 +173,10 @@ def check_review_gate(
     branch: str,
     head: str,
     raw_model: str,
-    force: bool = False,
     *,
     run_root: str | Path,
     alive: Alive,
 ) -> str | None:
-    if force:
-        return None
     directory = Path(run_root)
     model = state.normalize_model(raw_model)
     heads: list[str] = []
@@ -192,6 +189,8 @@ def check_review_gate(
         previous_head = _field(record, "head")
         previous_model = _field(record, "model")
         previous_name = _field(record, "name")
+        if _read(previous_rd / f"{previous_name}.slot") == "skeptic":
+            continue
         previous_target = _field(record, "target")
         done_model = _done_model(directory, review_id)
         if done_model is not None:

@@ -118,7 +118,8 @@ def test_spawn_model_and_thinking(hd_env: HdEnv) -> None:
     assert "--kind pi" in args
     assert f"--append-system-prompt {SKILL / 'roles' / 'worker.md'}" in args
     assert f"--append-system-prompt {SKILL / 'roles' / '_envelope.md'}" in args
-    assert "--tools read,grep,find,ls,bash,edit,write,tool_search" in args
+    assert "--tools read,grep,find,ls,bash,edit,write,tool_search,codemode" in args
+    assert "-e builtin:codemode" in args
 
 
 def test_spawn_model_near_miss_refused(hd_env: HdEnv) -> None:
@@ -563,6 +564,8 @@ def test_spawn_extensions_and_scout(hd_env: HdEnv) -> None:
     tools = tools_argument(scout_args)
     assert "edit" not in tools.split(",")
     assert "write" in tools.split(",")
+    assert "codemode" in tools.split(",")
+    assert "-e builtin:codemode" in scout_args
 
 
 def test_spawn_reviewer_pi_tools(hd_env: HdEnv) -> None:
@@ -572,10 +575,28 @@ def test_spawn_reviewer_pi_tools(hd_env: HdEnv) -> None:
     assert hd_env.calls()
     args = hd_env.start_args("rv")
     assert f"--append-system-prompt {SKILL / 'roles' / 'reviewer.md'}" in args
-    assert "--tools read,grep,find,ls,bash,write,tool_search" in args
+    assert "--tools read,grep,find,ls,bash,write,tool_search,codemode" in args
     tools = tools_argument(args)
-    assert tools == "read,grep,find,ls,bash,write,tool_search"
+    assert tools == "read,grep,find,ls,bash,write,tool_search,codemode"
     assert "edit" not in tools.split(",")
+    assert "-e builtin:codemode" in args
+
+
+@pytest.mark.parametrize(
+    ("role", "tools"),
+    [
+        ("sidekick", "read,grep,find,ls,bash,edit,write,tool_search,codemode"),
+        ("worker", "read,grep,find,ls,bash,edit,write,tool_search,codemode"),
+        ("scout", "read,grep,find,ls,bash,write,tool_search,codemode"),
+        ("reviewer", "read,grep,find,ls,bash,write,tool_search,codemode"),
+    ],
+)
+def test_spawn_pi_tools_and_codemode_extension(hd_env: HdEnv, role: str, tools: str) -> None:
+    spawned = hd_env.hd("spawn", "w1", role)
+    assert spawned.returncode == 0, spawned.output
+    args = hd_env.start_args("w1")
+    assert tools_argument(args) == tools
+    assert "-e builtin:codemode" in args
 
 
 def test_spawn_missing_cwd(hd_env: HdEnv) -> None:

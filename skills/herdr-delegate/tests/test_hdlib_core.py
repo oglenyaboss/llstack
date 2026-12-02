@@ -17,6 +17,7 @@ import hdlib.env as hd_env
 import hdlib.herdr as herdr
 import hdlib.locks as locks
 import hdlib.state as state
+import hdlib.verify as verify
 import pytest
 from conftest import pid_alive
 from hdlib.errors import HdError
@@ -430,10 +431,10 @@ def test_config_check_codex_role_rejects_researcher() -> None:
 @pytest.mark.parametrize(
     ("role", "tools"),
     [
-        ("sidekick", "read,grep,find,ls,bash,edit,write,tool_search"),
-        ("worker", "read,grep,find,ls,bash,edit,write,tool_search"),
-        ("scout", "read,grep,find,ls,bash,write,tool_search"),
-        ("reviewer", "read,grep,find,ls,bash,write,tool_search"),
+        ("sidekick", "read,grep,find,ls,bash,edit,write,tool_search,codemode"),
+        ("worker", "read,grep,find,ls,bash,edit,write,tool_search,codemode"),
+        ("scout", "read,grep,find,ls,bash,write,tool_search,codemode"),
+        ("reviewer", "read,grep,find,ls,bash,write,tool_search,codemode"),
         (
             "researcher",
             "read,write,web_search,fetch_content,get_search_content,tool_search",
@@ -442,6 +443,16 @@ def test_config_check_codex_role_rejects_researcher() -> None:
 )
 def test_config_role_tools(role: str, tools: str) -> None:
     assert config.role_tools(role) == tools
+
+
+def test_verify_claims_rejects_colon_but_keeps_dash_citations(tmp_path: Path) -> None:
+    source = tmp_path / "src" / "a.txt"
+    source.parent.mkdir()
+    source.write_text("".join(f"l{index}\n" for index in range(1, 11)), encoding="utf-8")
+    colon = verify.run_claims("- `.github/risk-tiers.yml:1-20`: `just check`", cwd=tmp_path)
+    assert colon == verify.Claims(cited=0, bad=0, absent=0, found=0)
+    dash = verify.run_claims("- `src/a.txt:5` — `l5`", cwd=tmp_path)
+    assert dash == verify.Claims(cited=1, bad=0, absent=0, found=0)
 
 
 def test_config_role_tools_rejects_unknown() -> None:
@@ -567,6 +578,15 @@ def test_state_touch_flags(hd_paths: HdPaths) -> None:
     assert state.path("w1", "red-skip").read_bytes() == b""
     state.set_red_skip("w1", False)
     assert not state.red_skip("w1")
+
+
+def test_state_red_cmd_round_trip(hd_paths: HdPaths) -> None:
+    assert state.read_red_cmd("w1") == ""
+    state.write_red_cmd("w1", "bash tests/fast.sh")
+    assert state.read_red_cmd("w1") == "bash tests/fast.sh"
+    state.write_red_cmd("w1", "")
+    assert state.read_red_cmd("w1") == ""
+    assert not state.path("w1", "red-cmd").exists()
 
 
 def test_state_tried_models_and_text(hd_paths: HdPaths) -> None:
@@ -939,6 +959,31 @@ def test_herdr_client_builds_arguments(fake_herdr: Path) -> None:
         ],
         ["tab", "get", "t1"],
         ["workspace", "list"],
+    ]
+
+
+def test_herdr_client_prompt_wait_until_arguments(fake_herdr: Path) -> None:
+    herdr.SubprocessHerdr().agent_prompt(
+        "w1-abcd",
+        "go",
+        wait=True,
+        until=("working", "blocked"),
+        timeout_ms=5000,
+    )
+    assert recorded_calls(fake_herdr) == [
+        [
+            "agent",
+            "prompt",
+            "w1-abcd",
+            "go",
+            "--wait",
+            "--until",
+            "working",
+            "--until",
+            "blocked",
+            "--timeout",
+            "5000",
+        ]
     ]
 
 

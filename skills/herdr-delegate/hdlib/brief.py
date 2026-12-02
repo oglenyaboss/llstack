@@ -202,8 +202,24 @@ def _validate_check(brief: str, check: str) -> str:
     return ""
 
 
+def _validate_red(brief: str) -> str:
+    if not any(RED_FIELD.match(line) for line in brief.split("\n")):
+        return ""
+    value = extract_red(brief).strip(SPACE)
+    if not value:
+        return "- Red command cannot be empty"
+    if value == "skip":
+        return ""
+    if value in STUB_CHECKS or STUB_PART in value:
+        return f"- Red must run a real verification command (rejected stub: {value})"
+    return ""
+
+
 def validate_worker_brief(brief: str, check: str) -> None:
     report = _validate_sections(brief)
+    red_report = _validate_red(brief)
+    if red_report:
+        report = f"{report}\n{red_report}" if report else red_report
     check_report = _validate_check(brief, check)
     if check_report:
         report = f"{report}\n{check_report}" if report else check_report

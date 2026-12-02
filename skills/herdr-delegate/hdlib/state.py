@@ -172,6 +172,10 @@ def red_skip(name: str) -> bool:
     return exists(name, "red-skip")
 
 
+def read_red_cmd(name: str) -> str:
+    return read(name, "red-cmd")
+
+
 def write_role(name: str, role: str) -> None:
     write(name, "role", role)
 
@@ -263,6 +267,13 @@ def set_red_skip(name: str, enabled: bool) -> None:
         path(name, "red-skip").touch()
     else:
         remove(name, "red-skip")
+
+
+def write_red_cmd(name: str, command: str) -> None:
+    if command:
+        write(name, "red-cmd", command)
+    else:
+        remove(name, "red-cmd")
 
 
 def write_tried(name: str, models: Iterable[str]) -> None:

@@ -12,7 +12,15 @@ from .errors import HdError
 from .herdr import HerdrClient, json_field
 from .zcode_iface import ZCodeAdapter
 
-PI_FLAGS = ("--no-extensions", "-e", "builtin:mcp", "-e", "builtin:tool-search")
+PI_FLAGS = (
+    "--no-extensions",
+    "-e",
+    "builtin:mcp",
+    "-e",
+    "builtin:tool-search",
+    "-e",
+    "builtin:codemode",
+)
 PI_MODEL_FLAGS = ("--no-context-files", "--no-skills", "--no-prompt-templates")
 
 

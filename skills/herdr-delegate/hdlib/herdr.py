@@ -167,6 +167,7 @@ class HerdrClient(Protocol):
         message: str,
         *,
         wait: bool = False,
+        until: Sequence[str] | None = None,
         timeout_ms: int | None = None,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]: ...
@@ -326,12 +327,15 @@ class SubprocessHerdr:
         message: str,
         *,
         wait: bool = False,
+        until: Sequence[str] | None = None,
         timeout_ms: int | None = None,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         args = ["agent", "prompt", target, message]
         if wait:
             args.append("--wait")
+        for value in until or ():
+            args += ["--until", value]
         if timeout_ms is not None:
             args += ["--timeout", str(timeout_ms)]
         return self.run(*args, timeout=timeout)

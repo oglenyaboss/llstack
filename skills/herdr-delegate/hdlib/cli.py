@@ -19,7 +19,7 @@ USAGE = (
             "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR] [--model M]"
             " [--thinking T] [--session FILE]",
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
-            "hd wait <name...> [--timeout MS]",
+            "hd wait [--any] <name...> [--timeout MS]",
             "hd result <name>",
             "hd diff <name> [git diff args]",
             "hd peek <name> [lines]",

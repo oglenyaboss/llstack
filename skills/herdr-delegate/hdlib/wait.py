@@ -5,7 +5,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from types import FrameType
 from typing import Any, NoReturn
 
@@ -39,20 +39,29 @@ def _usage() -> NoReturn:
 class _Handles:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._items: list[AgentWaitHandle] = []
+        self._items: dict[str, list[AgentWaitHandle]] = {}
 
-    def add(self, handle: AgentWaitHandle) -> None:
+    def add(self, name: str, handle: AgentWaitHandle) -> None:
         with self._lock:
-            self._items.append(handle)
+            self._items.setdefault(name, []).append(handle)
 
-    def remove(self, handle: AgentWaitHandle) -> None:
+    def remove(self, name: str, handle: AgentWaitHandle) -> None:
         with self._lock:
-            if handle in self._items:
-                self._items.remove(handle)
+            handles = self._items.get(name, [])
+            if handle in handles:
+                handles.remove(handle)
+            if not handles:
+                self._items.pop(name, None)
 
     def snapshot(self) -> list[AgentWaitHandle]:
         with self._lock:
-            return list(self._items)
+            return [handle for handles in self._items.values() for handle in handles]
+
+    def terminate_for(self, names: Iterable[str]) -> None:
+        with self._lock:
+            handles = [handle for name in names for handle in self._items.get(name, [])]
+        for handle in handles:
+            handle.terminate()
 
     def any_alive(self) -> bool:
         return any(handle.poll() is None for handle in self.snapshot())
@@ -98,7 +107,7 @@ def _wait_state(
             return f"err:no pending request for {name}"
         return _wait_zcode(name, timeout, zcode, cancelled)
     handle = client.agent_wait_handle(state.agent_target(name), timeout_ms=timeout)
-    handles.add(handle)
+    handles.add(name, handle)
     try:
         if cancelled.is_set():
             handle.cancel(grace_s=0)
@@ -106,7 +115,14 @@ def _wait_state(
         code = handle.wait()
         return "ready" if code == 0 else "timeout"
     finally:
-        handles.remove(handle)
+        handles.remove(name, handle)
+
+
+def _future_result(future: concurrent.futures.Future[str]) -> str:
+    try:
+        return future.result()
+    except Exception as error:
+        return f"err:{error}"
 
 
 def _wait_phase(
@@ -118,6 +134,7 @@ def _wait_phase(
     handles: _Handles,
     cancelled: threading.Event,
     stop: dict[str, int],
+    wait_any: bool = False,
 ) -> dict[str, str]:
     results: dict[str, str] = {}
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(names))
@@ -135,8 +152,34 @@ def _wait_phase(
             for name in names
         }
         pending = set(submitted)
+        cancelled_pending: set[str] = set()
         while pending and not stop["code"]:
-            _done, pending = concurrent.futures.wait(pending, timeout=POLL_INTERVAL_S)
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=POLL_INTERVAL_S,
+                return_when=(
+                    concurrent.futures.FIRST_COMPLETED
+                    if wait_any
+                    else concurrent.futures.ALL_COMPLETED
+                ),
+            )
+            if wait_any and not stop["code"]:
+                finished: list[tuple[str, str]] = []
+                for future in done:
+                    name = submitted[future]
+                    value = _future_result(future)
+                    if value != "timeout":
+                        finished.append((name, value))
+                if finished:
+                    results.update(finished)
+                    cancelled_pending = {submitted[future] for future in pending}
+                    cancelled.set()
+                    handles.terminate_for(cancelled_pending)
+                    deadline = time.monotonic() + CANCEL_GRACE_S
+                    while time.monotonic() < deadline and handles.any_alive():
+                        time.sleep(0.01)
+                    handles.kill_all()
+                    break
         if stop["code"]:
             cancelled.set()
             handles.terminate_all()
@@ -145,10 +188,10 @@ def _wait_phase(
                 time.sleep(0.01)
             handles.kill_all()
         for future, name in submitted.items():
-            try:
-                results[name] = future.result()
-            except Exception as error:
-                results[name] = f"err:{error}"
+            value = _future_result(future)
+            results[name] = (
+                "still_working" if name in cancelled_pending and value == "timeout" else value
+            )
     finally:
         handles.kill_all()
         executor.shutdown(wait=True)
@@ -225,13 +268,17 @@ def _restore_handlers(previous: dict[int, Any]) -> None:
             continue
 
 
-def _parse(arguments: Sequence[str]) -> tuple[list[str], int]:
+def _parse(arguments: Sequence[str]) -> tuple[list[str], int, bool]:
     timeout = DEFAULT_TIMEOUT_MS
     names: list[str] = []
+    wait_any = False
     index = 0
     while index < len(arguments):
         value = arguments[index]
-        if value == "--timeout":
+        if value == "--any":
+            wait_any = True
+            index += 1
+        elif value == "--timeout":
             if index + 1 >= len(arguments) or not arguments[index + 1].isdigit():
                 _usage()
             timeout = int(arguments[index + 1])
@@ -245,7 +292,52 @@ def _parse(arguments: Sequence[str]) -> tuple[list[str], int]:
             index += 1
     if not names:
         _usage()
-    return names, timeout
+    return names, timeout, wait_any
+
+
+def _settle_finished(
+    names: Sequence[str],
+    timeout: int,
+    results: dict[str, str],
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> tuple[list[str], int, set[str]]:
+    parts: list[str] = []
+    overall_rc = 0
+    still_open: set[str] = set()
+    for name in names:
+        verify.raise_if_cancelled()
+        parts.append(f"=== {name} ===")
+        try:
+            value = results.get(name, "err:wait failed")
+            if value == "timeout":
+                parts.append(still_working(name, "", client=client, zcode=zcode))
+                still_open.add(name)
+            elif value.startswith("err:"):
+                print(f"hd: {value[len('err:') :]}", file=sys.stderr)
+                overall_rc = 1
+            else:
+                settled = finish(name, timeout, client=client, zcode=zcode)
+                parts.append(settled)
+                if not state.exists(name, "ask-end") and "STATUS: still_working" in settled:
+                    still_open.add(name)
+        except HdError as error:
+            print(f"hd: {error}", file=sys.stderr)
+            overall_rc = 1
+        except Exception as error:
+            print(f"hd: {error}", file=sys.stderr)
+            overall_rc = 1
+    return parts, overall_rc, still_open
+
+
+def _emit(parts: Sequence[str], overall_rc: int) -> str:
+    output = "\n".join(part.rstrip("\n") for part in parts)
+    if overall_rc:
+        sys.stdout.write(output + "\n")
+        sys.stdout.flush()
+        raise SystemExit(overall_rc)
+    return output
 
 
 def _settle_batch(
@@ -256,36 +348,39 @@ def _settle_batch(
     client: HerdrClient,
     zcode: ZCodeAdapter,
 ) -> str:
-    parts: list[str] = []
-    overall_rc = 0
-    for name in names:
-        verify.raise_if_cancelled()
-        parts.append(f"=== {name} ===")
-        try:
-            value = results.get(name, "err:wait failed")
-            if value == "timeout":
-                parts.append(still_working(name, "", client=client, zcode=zcode))
-            elif value.startswith("err:"):
-                print(f"hd: {value[len('err:') :]}", file=sys.stderr)
-                overall_rc = 1
-            else:
-                parts.append(finish(name, timeout, client=client, zcode=zcode))
-        except HdError as error:
-            print(f"hd: {error}", file=sys.stderr)
-            overall_rc = 1
-        except Exception as error:
-            print(f"hd: {error}", file=sys.stderr)
-            overall_rc = 1
-    output = "\n".join(part.rstrip("\n") for part in parts)
-    if overall_rc:
-        sys.stdout.write(output + "\n")
-        sys.stdout.flush()
-        raise SystemExit(overall_rc)
-    return output
+    parts, overall_rc, _still_open = _settle_finished(
+        names, timeout, results, client=client, zcode=zcode
+    )
+    return _emit(parts, overall_rc)
+
+
+def _settle_any(
+    names: Sequence[str],
+    timeout: int,
+    results: dict[str, str],
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> str:
+    finished = [
+        name
+        for name in names
+        if results.get(name, "err:wait failed") not in ("timeout", "still_working")
+    ]
+    pending = {name for name in names if name not in finished}
+    if not finished:
+        return _settle_batch(names, timeout, results, client=client, zcode=zcode)
+    parts, overall_rc, still_open = _settle_finished(
+        finished, timeout, results, client=client, zcode=zcode
+    )
+    remaining = [name for name in names if name in pending or name in still_open]
+    if remaining:
+        parts.append(f"--- still_working: {' '.join(remaining)}")
+    return _emit(parts, overall_rc)
 
 
 def cmd_wait(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    names, timeout = _parse(arguments)
+    names, timeout, wait_any = _parse(arguments)
     if len(names) == 1:
         return wait_one(names[0], timeout, client=client, zcode=zcode)
     handles = _Handles()
@@ -302,10 +397,13 @@ def cmd_wait(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter)
             handles=handles,
             cancelled=cancelled,
             stop=stop,
+            wait_any=wait_any,
         )
         verify.raise_if_cancelled()
         if stop["code"]:
             raise SystemExit(stop["code"])
+        if wait_any:
+            return _settle_any(names, timeout, results, client=client, zcode=zcode)
         return _settle_batch(names, timeout, results, client=client, zcode=zcode)
     finally:
         handles.kill_all()

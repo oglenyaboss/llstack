@@ -28,7 +28,7 @@ A batch is every ready issue outside an epic, carried by one PR.
 - One PR per batch, one commit per issue. The commit message names the issue number.
 - No size limit. The owner trims the batch when its hot spots will not fit one reading.
 - The batch's risk tier is the highest tier among its issues. The gate for that tier runs once, for the whole batch.
-- Independent epic subtasks land as their own compact PRs — into the default branch when safe, or into `epic/<name>` when the feature ships together — each passing the review gate for its tier.
+- Independent epic subtasks land as their own compact PRs — into the default branch when safe, or into `epic/<name>` when the feature ships together — each passing the review gate for its tier. After a subtask PR merges into `epic/<name>`, record what landed on its sub-issue and close the sub-issue so dependent intra-epic subtasks unblock in the frontier, keeping the parent epic open for final integration and owner acceptance (reopen or file a `rework` follow-up if final acceptance finds a defect).
 - Use a single assembled epic branch with one review round only for small, indivisible epics (roughly up to 3–5K LOC total): all child commits → one review round → fixes → at most one High re-review of the fix diff → one e2e run for High → the owner's approval. There is no third or fourth review round.
 - On a small assembled epic branch, the worker's `Check` plus the lead's diff review accepts each intermediate subtask; heavy e2e for an epic runs once on the final integration PR, not per subtask.
 - Order for a batch: all commits → review → fixes → e2e → the owner's approval. The approval covers one commit, so nothing changes after it.
@@ -39,9 +39,9 @@ Claim each issue with an assignee before starting. Release the claim if you stop
 
 ### 4. Implement and check
 
-Run the repo's `check` command before every push. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
+Run the repo's `check` command before every push. When the worker's `Check` and `red` gate already cover the issue's acceptance cases, do not spawn an extra standalone verifier agent to re-run the same suite. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
 
-A UI screenshot is evidence for a UI change. When a backend-only change touches a path the policy expects a screenshot for, the human owner may approve an explicit N/A in the PR. It is an approval, not a silent omission, and it is recorded.
+A UI screenshot is evidence for a UI change. Before showing a UI change to the owner, compare the rendered result against the approved mockup or prototype (or target screens) and run a short 2–3 item visual/interaction check (layout and overflow, empty/error/loading states, primary user path). When a backend-only change touches a path the policy expects a screenshot for, the human owner may approve an explicit N/A in the PR. It is an approval, not a silent omission, and it is recorded.
 
 ### 5. Open the PR
 

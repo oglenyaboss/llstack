@@ -102,7 +102,7 @@ Only when `issue-workflow` or `pr-risk` was chosen and the user wants the curren
    - Check before push: `<command>`
    - E2E for High changes: `<command>` | not set up
    - First hour after a High deploy: <what to watch> | not set up
-   - Reviewers: <model A>, <model B> (another family); strong: <model C>
+   - Reviewers: <model A> (review-a), optional <model B> (another family); strong: <model C> (skeptic)
    - GitHub Project: <owner>/<number> | none
    ```
 

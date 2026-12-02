@@ -17,6 +17,7 @@ each test names the legacy ``run_case`` it replaces:
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import time
@@ -1586,6 +1587,7 @@ def test_ask_red_skip(hd_env: HdEnv) -> None:
     red_hook(hd_env, first_pass=True)
     answered = ask_red(hd_env, "\nRed: skip")
     assert "--- red" not in answered.output
+    assert not hd_env.has_state("w1.red-cmd")
     assert hd_env.prompt_calls() == 1
 
 
@@ -2356,7 +2358,7 @@ def test_review_allows_different_models_same_head(hd_env: HdEnv) -> None:
     assert "STATUS: done" in ask(hd_env, "rvb", "Review HEAD.").output
 
 
-def test_review_blocks_duplicate_model_same_head_until_env_override(hd_env: HdEnv) -> None:
+def test_review_blocks_duplicate_model_same_head(hd_env: HdEnv) -> None:
     """run_case review_blocks_duplicate_model_same_head_until_env_override
     (test_review_gate.sh)."""
     review_models(hd_env)
@@ -2378,11 +2380,11 @@ def test_review_blocks_duplicate_model_same_head_until_env_override(hd_env: HdEn
     overridden = hd_env.hd(
         "ask", "rvc", "Env-overridden duplicate review.", env={"HD_FORCE_REVIEW": "1"}
     )
-    assert overridden.returncode == 0, overridden.output
-    assert "STATUS: done" in overridden.output
+    assert overridden.returncode == 1
+    assert "model prov/m1 already reviewed" in overridden.output
 
 
-def test_review_blocks_third_round_on_same_branch_until_env_override(hd_env: HdEnv) -> None:
+def test_review_blocks_third_round_on_same_branch(hd_env: HdEnv) -> None:
     """run_case review_blocks_third_round_on_same_branch_until_env_override
     (test_review_gate.sh)."""
     review_models(hd_env)
@@ -2405,8 +2407,8 @@ def test_review_blocks_third_round_on_same_branch_until_env_override(hd_env: HdE
     overridden = hd_env.hd(
         "ask", "rva", "Env-overridden round 3 review.", env={"HD_FORCE_REVIEW": "1"}
     )
-    assert overridden.returncode == 0, overridden.output
-    assert "STATUS: done" in overridden.output
+    assert overridden.returncode == 1
+    assert "already has 2 review rounds" in overridden.output
 
 
 def test_review_allows_one_reviewer_per_re_review_round(hd_env: HdEnv) -> None:
@@ -2432,8 +2434,9 @@ def test_review_allows_one_reviewer_per_re_review_round(hd_env: HdEnv) -> None:
     overridden = hd_env.hd(
         "ask", "rvb", "Env-overridden second reviewer.", env={"HD_FORCE_REVIEW": "1"}
     )
-    assert overridden.returncode == 0, overridden.output
-    assert "STATUS: done" in overridden.output
+    assert overridden.returncode == 1
+    assert "re-review" in overridden.output
+    assert "rva" in overridden.output
 
 
 def test_review_re_review_follow_up_after_needs_decision(hd_env: HdEnv) -> None:
@@ -3159,7 +3162,7 @@ def test_no_wait_asks_then_batch_wait(hd_env: HdEnv) -> None:
     assert "asked s2" in second.output
     for name in ("s1", "s2"):
         args = (hd_env.agent_dir(name) / "last-prompt-args").read_text(encoding="utf-8")
-        assert "--wait" not in args
+        assert args.strip() == ("--wait --until working --until blocked --timeout 5000")
     assert state(hd_env, "s1.ask-start").exists()
     no_state(hd_env, "s1.ask-end")
     assert state(hd_env, "s2.ask-start").exists()
@@ -3170,8 +3173,12 @@ def test_no_wait_asks_then_batch_wait(hd_env: HdEnv) -> None:
     assert "=== s2 ===" in waited.output
     assert waited.output.count("STATUS: done") == 2
     assert "--- check: true" in waited.output
+    sync = hd_env.hd("ask", "s2", "Q3", "--timeout", "12345")
+    assert sync.returncode == 0, sync.output
+    sync_args = (hd_env.agent_dir("s2") / "last-prompt-args").read_text(encoding="utf-8")
+    assert sync_args.strip() == "--wait --timeout 12345"
     journal = hd_env.run_root / "journal.jsonl"
-    assert len(journal.read_text(encoding="utf-8").splitlines()) == 2
+    assert len(journal.read_text(encoding="utf-8").splitlines()) == 3
 
 
 def test_wait_batch_sigterm_cleans_up_wait_children(hd_env: HdEnv) -> None:
@@ -3212,3 +3219,178 @@ def test_wait_batch_sigterm_cleans_up_wait_children(hd_env: HdEnv) -> None:
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=30)
+
+
+def test_ask_no_wait_startup_timeout_stays_failed_and_keeps_reservation(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1")
+    spawn(hd_env, "w2")
+    hd_env.hook(
+        "on-prompt",
+        "sys.stderr.write('timeout waiting\\n')\nraise SystemExit(1)\n",
+    )
+    failed = hd_env.hd("ask", "w1", "Q1", "--no-wait")
+    assert failed.returncode == 1
+    assert "timeout waiting" in failed.output
+    assert "STATUS: still_working" not in failed.output
+    no_state(hd_env, "w1.ask-end")
+    blocked = hd_env.hd("ask", "w2", "Q2", "--no-wait")
+    assert blocked.returncode == 1
+    assert "active ask" in blocked.output
+
+
+def test_skeptic_slot_is_exempt_from_the_review_gate(hd_env: HdEnv) -> None:
+    (hd_env.fake / "pi-models").write_text("prov m1\n", encoding="utf-8")
+    hd_env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {
+                "review-a": {"role": "reviewer", "model": "prov/m1"},
+                "skeptic": {"role": "reviewer", "model": "prov/m1"},
+            },
+        }
+    )
+    review_done(hd_env)
+    spawn(hd_env, "rva", "review-a")
+    spawn(hd_env, "sk", "skeptic")
+    assert ask(hd_env, "rva", "Round 1 review.").returncode == 0
+    assert ask(hd_env, "sk", "Skeptic review of HEAD.").returncode == 0
+    assert ask(hd_env, "sk", "Skeptic review again at HEAD.").returncode == 0
+
+    (hd_env.repo / "src" / "a.txt").write_text("base\nfix1\n", encoding="utf-8")
+    commit(hd_env, "src/a.txt", message="fix1")
+    assert ask(hd_env, "rva", "Round 2 re-review.").returncode == 0
+    assert ask(hd_env, "sk", "Skeptic review of the new HEAD.").returncode == 0
+
+    ledger = (hd_env.run_root / "reviews.jsonl").read_text(encoding="utf-8")
+    records = [json.loads(line) for line in ledger.splitlines()]
+    assert [record["name"] for record in records] == ["rva", "rva"]
+    assert not hd_env.has_state("sk.review-id")
+
+
+def test_ask_red_runs_the_custom_fast_command(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        'Path("src").mkdir(exist_ok=True)\n'
+        'Path("tests").mkdir(exist_ok=True)\n'
+        'Path("src/impl.txt").write_text("hello\\n", encoding="utf-8")\n'
+        'Path("tests/fast.sh").write_text("grep -q hello src/impl.txt\\n", encoding="utf-8")\n'
+        'Path("tests/check.sh").write_text("true\\n", encoding="utf-8")\n'
+        "write_payload(target)\n"
+        'turn(session, "STATUS: done")\n',
+    )
+    answered = ask(
+        hd_env,
+        "w1",
+        "Do the work.\nCheck: `bash tests/check.sh`\nRed: `bash tests/fast.sh`",
+    )
+    assert re.search(r"--- red: Red `bash tests/fast\.sh` exit=[1-9]\d*", answered.output)
+    assert "grep: src/impl.txt" in state(hd_env, "w1.red-out").read_text(encoding="utf-8")
+    assert "Check passes with the implementation reverted" not in answered.output
+    assert state(hd_env, "w1.red-cmd").read_text(encoding="utf-8").strip() == ("bash tests/fast.sh")
+    red_exit = state(hd_env, "w1.red-exit").read_text(encoding="utf-8").strip()
+    assert red_exit != "0" and red_exit.isdigit()
+
+
+def test_ask_red_broken_custom_command_reports_error_before_revert(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        'Path("src").mkdir(exist_ok=True)\n'
+        'Path("tests").mkdir(exist_ok=True)\n'
+        'Path("src/impl.txt").write_text("hello\\n", encoding="utf-8")\n'
+        'Path("tests/check.sh").write_text("true\\n", encoding="utf-8")\n'
+        "write_payload(target)\n"
+        'turn(session, "STATUS: done")\n',
+    )
+    answered = ask(
+        hd_env,
+        "w1",
+        "Do the work.\nCheck: `bash tests/check.sh`\nRed: `bash tests/typo.sh`",
+    )
+    assert "--- red: error exit=1" in answered.output
+    assert "failed on implemented tree" in answered.output
+    no_state(hd_env, "w1.red-exit")
+
+
+def test_ask_red_stub_is_rejected_by_worker_brief_validation(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1")
+    done_hook(hd_env)
+    rejected = hd_env.hd("ask", "w1", VALID_BRIEF + "Red: `true`\n", "--no-wait")
+    assert rejected.returncode == 1
+    assert "Red must run a real verification command" in rejected.output
+    assert hd_env.prompt_calls() == 0
+    no_state(hd_env, "w1.ask-start")
+
+
+def test_ask_claims_ignore_colon_after_a_location(hd_env: HdEnv) -> None:
+    (hd_env.repo / "src" / "a.txt").write_text(
+        "".join(f"l{index}\n" for index in range(1, 11)), encoding="utf-8"
+    )
+    spawn(hd_env, "s1", "scout")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "write_payload(\n"
+        "    target,\n"
+        "    '- `.github/risk-tiers.yml:1-20`: `just check`\\n'\n"
+        "    '- `src/a.txt:5` — `l5`',\n"
+        ")\n"
+        'turn(session, "STATUS: done")\n',
+    )
+    answered = ask(hd_env, "s1", "Read the file.")
+    assert "--- claims: 1 cited, 0 not found" in answered.output
+
+
+def test_peek_falls_back_to_the_visible_screen(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1")
+    (hd_env.fake / "recent-read-fail").write_text("1\n", encoding="utf-8")
+    (hd_env.fake / "visible-screen").write_text("LIVE\n", encoding="utf-8")
+    peeked = hd_env.hd("peek", "w1")
+    assert peeked.returncode == 0, peeked.output
+    assert peeked.output == "LIVE\n"
+
+
+def test_wait_any_returns_the_first_finish_and_lists_pending(hd_env: HdEnv) -> None:
+    spawn(hd_env, "s1", "scout")
+    spawn(hd_env, "s2", "scout")
+    waiting_hook(hd_env)
+    assert "STATUS: still_working" in ask(hd_env, "s1", "Check 1.").output
+    assert "STATUS: still_working" in ask(hd_env, "s2", "Check 2.").output
+    ready = hd_env.fake / "s2-ready"
+    hd_env.hook(
+        "on-wait",
+        "target = sys.argv[1]\n"
+        f"ready = Path({str(ready)!r})\n"
+        "if target.startswith('s2-'):\n"
+        "    ready.write_text('1\\n', encoding='utf-8')\n"
+        "    raise SystemExit(0)\n"
+        "deadline = time.monotonic() + 10\n"
+        "while time.monotonic() < deadline and not ready.exists():\n"
+        "    time.sleep(0.01)\n"
+        "raise SystemExit(1)\n",
+    )
+    waited = hd_env.hd("wait", "--any", "s1", "s2", "--timeout", "30000")
+    assert waited.returncode == 0, waited.output
+    assert "=== s2 ===" in waited.output
+    assert "from s2-" in waited.output
+    assert "=== s1 ===" not in waited.output
+    assert "--- still_working: s1" in waited.output
+    assert not hd_env.has_state("s1.ask-end")
+
+
+def test_wait_any_all_timeouts_fall_back_to_the_batch_verdict(hd_env: HdEnv) -> None:
+    spawn(hd_env, "s1", "scout")
+    spawn(hd_env, "s2", "scout")
+    waiting_hook(hd_env)
+    assert "STATUS: still_working" in ask(hd_env, "s1", "Check 1.").output
+    assert "STATUS: still_working" in ask(hd_env, "s2", "Check 2.").output
+    hd_env.hook("on-wait", "raise SystemExit(1)\n")
+    waited = hd_env.hd("wait", "--any", "s1", "s2", "--timeout", "5000")
+    assert waited.returncode == 0, waited.output
+    assert "=== s1 ===" in waited.output
+    assert "=== s2 ===" in waited.output
+    assert waited.output.count("STATUS: still_working") == 2
+    assert "--- still_working:" not in waited.output

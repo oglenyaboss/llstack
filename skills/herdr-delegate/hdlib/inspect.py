@@ -14,13 +14,21 @@ def _text(value: object) -> str:
     return "null" if value is None else str(value)
 
 
+def _agent_read(name: str, lines: int, *, client: HerdrClient) -> subprocess.CompletedProcess[str]:
+    primary = client.agent_read(state.agent_target(name), source="recent-unwrapped", lines=lines)
+    if primary.returncode == 0:
+        return primary
+    visible = client.agent_read(state.agent_target(name), source="visible", lines=lines)
+    return visible if visible.returncode == 0 else primary
+
+
 def screen_tail(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     if state.read_kind(name) == "zcode":
         pane = zcode.pane(name)
         if pane and client.pane_get(pane).returncode == 0:
             return client.pane_read(pane, source="visible").stdout
         return "SCREEN TAIL"
-    return client.agent_read(state.agent_target(name), source="recent-unwrapped", lines=40).stdout
+    return _agent_read(name, 40, client=client).stdout
 
 
 def print_result(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
@@ -52,7 +60,7 @@ def cmd_diff(name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:
 
 
 def cmd_peek(name: str, lines: int, *, client: HerdrClient) -> str:
-    completed = client.agent_read(state.agent_target(name), source="recent-unwrapped", lines=lines)
+    completed = _agent_read(name, lines, client=client)
     if completed.returncode != 0:
         raise HdError(completed.stderr.strip() or f"no agent {name}")
     return completed.stdout

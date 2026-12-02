@@ -53,6 +53,8 @@ class FakeHerdr:
         self.panes: dict[str, dict[str, Any]] = {}
         self.agents: dict[str, dict[str, Any]] = {}
         self.screens: dict[str, str] = {}
+        self.recent_error: str = ""
+        self.visible_screens: dict[str, str] = {}
         self.close_failures: set[str] = set()
         self.pane_seq = 0
         self.tab_seq = 0
@@ -122,10 +124,18 @@ class FakeHerdr:
         message: str,
         *,
         wait: bool = False,
+        until: Sequence[str] | None = None,
         timeout_ms: int | None = None,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "prompt", target, message])
+        call = ["agent", "prompt", target, message]
+        if wait:
+            call.append("--wait")
+        for value in until or ():
+            call += ["--until", value]
+        if timeout_ms is not None:
+            call += ["--timeout", str(timeout_ms)]
+        self.calls.append(call)
         return completed()
 
     def agent_wait(
@@ -148,6 +158,13 @@ class FakeHerdr:
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(["agent", "read", target, "--source", source, "--lines", str(lines)])
+        if source == "recent-unwrapped" and self.recent_error:
+            return completed(returncode=1, stderr=self.recent_error)
+        if source == "visible":
+            if target in self.visible_screens:
+                return completed(self.visible_screens[target])
+            if self.recent_error:
+                return completed(returncode=1, stderr="visible also failed")
         return completed(self.screens.get(target, "SCREEN\n"))
 
     def agent_rename(
@@ -488,6 +505,11 @@ class Paths:
     run_root: Path
 
 
+@pytest.fixture(autouse=True)
+def fast_reply_settling(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ask, "REPLY_SETTLE_DELAYS_S", (0.0, 0.0))
+
+
 @pytest.fixture
 def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
     root = tmp_path.resolve()
@@ -698,7 +720,7 @@ def test_cmd_spawn_pi_records_state_and_starts_agent(
     assert command[command.index("--model") + 1] == "prov/m1"
     assert "--thinking" not in command
     assert command[command.index("--tools") + 1] == (
-        "read,grep,find,ls,bash,edit,write,tool_search"
+        "read,grep,find,ls,bash,edit,write,tool_search,codemode"
     )
     assert command[command.index("--append-system-prompt") + 1] == str(
         SKILL_DIR / "roles" / "worker.md"
@@ -708,7 +730,9 @@ def test_cmd_spawn_pi_records_state_and_starts_agent(
         str(SKILL_DIR / "roles" / "_envelope.md"),
     ]
     assert "-e" in command
+    assert "builtin:mcp" in command
     assert "builtin:tool-search" in command
+    assert "builtin:codemode" in command
     assert "--no-context-files" in command
 
 
@@ -750,6 +774,7 @@ def test_cmd_spawn_pi_passes_extensions_to_pi_and_the_catalog(
     assert extensions == [
         "builtin:mcp",
         "builtin:tool-search",
+        "builtin:codemode",
         str(state_file),
         "/x/a.ts",
         str(paths.home / "b.ts"),
@@ -1177,6 +1202,33 @@ def test_cmd_peek_reads_recent_lines(paths: Paths, fake_herdr: FakeHerdr) -> Non
     assert call[call.index("--source") + 1] == "recent-unwrapped"
 
 
+def test_cmd_peek_falls_back_to_the_visible_screen(paths: Paths, fake_herdr: FakeHerdr) -> None:
+    target = hd_env.target("w1")
+    fake_herdr.recent_error = "no recent output"
+    fake_herdr.visible_screens[target] = "LIVE\n"
+    assert inspect.cmd_peek("w1", 5, client=fake_herdr) == "LIVE\n"
+    calls = fake_herdr.matching("agent", "read")
+    assert [call[call.index("--source") + 1] for call in calls] == [
+        "recent-unwrapped",
+        "visible",
+    ]
+
+
+def test_screen_tail_falls_back_to_the_visible_screen(paths: Paths, fake_herdr: FakeHerdr) -> None:
+    fake_herdr.recent_error = "no recent output"
+    fake_herdr.visible_screens[hd_env.target("w1")] = "LIVE\n"
+    assert inspect.screen_tail("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == "LIVE\n"
+
+
+def test_cmd_peek_keeps_the_primary_error_when_both_sources_fail(
+    paths: Paths, fake_herdr: FakeHerdr
+) -> None:
+    fake_herdr.recent_error = "no agent w1"
+    with pytest.raises(HdError, match="no agent w1"):
+        inspect.cmd_peek("w1", 5, client=fake_herdr)
+    assert len(fake_herdr.matching("agent", "read")) == 2
+
+
 def test_cmd_note_appends_a_compact_journal_event(paths: Paths) -> None:
     state.write_role("w1", "worker")
     state.write_cwd("w1", str(paths.repo))
@@ -1314,6 +1366,7 @@ def test_cli_usage_without_a_command(
         "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR]"
         " [--model M] [--thinking T] [--session FILE]"
     )
+    assert lines[2] == "hd wait [--any] <name...> [--timeout MS]"
     assert lines[-1] == (
         "slots: config $HD_CONFIG or ~/.config/hd/config.json; built in:"
         " sidekick worker scout reviewer researcher"
@@ -1364,7 +1417,7 @@ def test_settle_ask_sends_utf8_autofix_for_raw_outside_path(
 
     assert ask.settle_ask("w1", 1000, client=fake_herdr, zcode=NullZCodeAdapter()).settled
     [prompt] = fake_herdr.matching("agent", "prompt")
-    assert b"Files changed outside Scope: caf\xef\xbf\xbd.md." in prompt[-1].encode("utf-8")
+    assert b"Files changed outside Scope: caf\xef\xbf\xbd.md." in prompt[3].encode("utf-8")
     assert (paths.run_dir / "w1.outside").read_bytes() == b"caf\xe9.md\n"
 
 

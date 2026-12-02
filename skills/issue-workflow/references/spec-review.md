@@ -1,6 +1,6 @@
 # Spec review (skeptic gate before `ready-for-agent`)
 
-An independent skeptic (`skeptic` slot in `hd`, a model family different from the lead) audits drafted specs before they receive `ready-for-agent`. The lead drafted the specs under high context pressure; the skeptic reads them fresh and tries to disprove that they are implementable as written.
+An independent skeptic (`skeptic` slot in `hd`, a fresh session on a strong model; a different model family is optional) audits drafted specs before they receive `ready-for-agent`. The lead drafted the specs under high context pressure; the skeptic reads them fresh and tries to disprove that they are implementable as written.
 
 ## When to run
 

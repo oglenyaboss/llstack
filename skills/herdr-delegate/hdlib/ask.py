@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -23,6 +22,7 @@ DEFAULT_TIMEOUT_MS = 600000
 AUTOFIX_LIMIT = 2
 CODEX_DIALOG = re.compile(r"hooks? needs? review|trust this folder\?", re.IGNORECASE)
 READONLY_ROLES = ("reviewer", "scout")
+REPLY_SETTLE_DELAYS_S: tuple[float, ...] = (0.05, 0.1, 0.15, 0.2)
 
 
 @dataclass(frozen=True)
@@ -150,12 +150,21 @@ def _dispatch_prompt(
         except HdError:
             state.close_ask(name)
             raise
-    response = client.agent_prompt(
-        state.agent_target(name),
-        message,
-        wait=not no_wait,
-        timeout_ms=None if no_wait else timeout,
-    )
+    if no_wait:
+        response = client.agent_prompt(
+            state.agent_target(name),
+            message,
+            wait=True,
+            until=("working", "blocked"),
+            timeout_ms=5000,
+        )
+    else:
+        response = client.agent_prompt(
+            state.agent_target(name),
+            message,
+            wait=True,
+            timeout_ms=timeout,
+        )
     return response.returncode, response.stdout + response.stderr
 
 
@@ -261,7 +270,6 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD") if head else ""
     if not branch:
         branch = "HEAD"
-    force = os.environ.get("HD_FORCE_REVIEW") == "1"
     run_root = environment.run_root()
 
     with locks.admit_lock(directory):
@@ -274,7 +282,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         )
         if refusal:
             raise HdError(refusal)
-        if role == "reviewer" and head:
+        if role == "reviewer" and state.read_slot(name) != "skeptic" and head:
             root = str(herdr.tree_root(cwd))
             model = state.read_model(name)
 
@@ -285,7 +293,6 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                     branch,
                     head,
                     model,
-                    force,
                     run_root=run_root,
                     alive=_alive_target(client),
                 )
@@ -318,6 +325,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     brief_path.write_text(brief + "\n", encoding="utf-8")
     state.write_check(name, check)
     state.set_red_skip(name, red_field == "skip")
+    state.write_red_cmd(name, red_field if red_field and red_field != "skip" else "")
     state.write_scope(name, briefs.extract_scope_paths(brief))
     try:
         tree = herdr.snapshot_tree(cwd)
@@ -340,6 +348,10 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         zcode=zcode,
     )
     if code != 0:
+        if no_wait:
+            if "timeout" in result or "agent_prompt_stalled" in result:
+                raise HdError(result.strip() or f"could not confirm start for {name} (exit {code})")
+            _dispatch_error(name, result, code)
         if "timeout" in result:
             return "\n".join(
                 [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
@@ -620,6 +632,13 @@ def settle_ask(
         )
     text = _reply_text(name, client, zcode)
     error = _provider_error(name, client, zcode)
+    if kind != "zcode" and not text and not error:
+        for delay in REPLY_SETTLE_DELAYS_S:
+            time.sleep(delay)
+            text = _reply_text(name, client, zcode)
+            error = _provider_error(name, client, zcode)
+            if text or error:
+                break
     if error:
         if state.retried(name):
             skip = ""
@@ -663,6 +682,9 @@ def settle_ask(
     cwd = state.read_cwd(name)
     role = state.read_role(name)
     check = state.read_check(name)
+    red_cmd = state.read_red_cmd(name)
+    red_check = red_cmd or check
+    custom_red = bool(red_cmd and red_cmd != check)
     check_block = ""
     if check:
         check_rc_value, check_out = verify.run_check(check, cwd=cwd, run_dir=directory, name=name)
@@ -717,7 +739,7 @@ def settle_ask(
     red_rc: int | None = None
     try:
         red_rc = verify.run_red(
-            check,
+            red_check,
             cwd=cwd,
             red=directory / f"{name}.red",
             base=base,
@@ -727,6 +749,7 @@ def settle_ask(
             concurrent=state.exists(name, "concurrent"),
             red_skip=state.red_skip(name),
             done=reply.reply_done(text),
+            must_pass_green=custom_red,
             out_path=directory / f"{name}.red-out",
             exit_path=directory / f"{name}.red-exit",
         )
@@ -734,9 +757,10 @@ def settle_ask(
         (directory / f"{name}.red-exit").unlink(missing_ok=True)
         red_block = f"--- red: error exit=1\nhd: {red_error}"
     if red_rc is not None:
+        label = f"Red `{red_check}`" if custom_red else "Check"
         if red_rc != 0:
             red_block = (
-                f"--- red: Check exit={red_rc} with {len(red_files)} implementation files"
+                f"--- red: {label} exit={red_rc} with {len(red_files)} implementation files"
                 " at the ask's start"
             )
         else:
