@@ -139,6 +139,9 @@ def agent_get(target: str) -> int:
     run_hook("on-agent-get", [target])
     directory = FAKE_DIR / "agents" / target
     if directory.is_dir():
+        pane = read_value(directory / "pane", "p1")
+        if (directory / "pane").is_file() and (pane_dir(pane) / "closed").exists():
+            agent_not_found(target)
         status = read_value(directory / "status", "idle")
         emit(
             {
@@ -146,7 +149,7 @@ def agent_get(target: str) -> int:
                     "agent": {
                         "agent": "pi",
                         "agent_status": status,
-                        "pane_id": "p1",
+                        "pane_id": pane,
                         "tab_id": "t1",
                         "agent_session": {"value": str(directory / "session.jsonl")},
                     }
@@ -179,9 +182,17 @@ def agent_start(arguments: List[str]) -> int:
     assert FAKE_DIR is not None
     name = arguments[0] if arguments else ""
     rest = arguments[1:]
+    failure = run_hook("on-agent-start", arguments)
+    if failure:
+        return failure
     directory = FAKE_DIR / "agents" / name
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "status").write_text("idle", encoding="utf-8")
+    pane_file = directory / "pane"
+    if "--pane" in rest and rest.index("--pane") + 1 < len(rest):
+        pane_file.write_text(rest[rest.index("--pane") + 1], encoding="utf-8")
+    else:
+        pane_file.unlink(missing_ok=True)
     (directory / "session.jsonl").write_text("", encoding="utf-8")
     (directory / "start.args").write_text(
         f"agent start {name} {' '.join(rest)}\n", encoding="utf-8"
@@ -519,6 +530,7 @@ def pane_close(pane: str) -> int:
     directory = pane_dir(pane)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "closed").touch()
+    run_hook("on-pane-close", [pane])
     above = read_value(directory / "below")
     if above:
         rows = int(read_value(pane_dir(above) / "rows") or "0")
@@ -582,6 +594,7 @@ def tab_command(arguments: List[str]) -> int:
         count = len(list(tabs.glob(f"{workspace}:t*")))
         tab = f"{workspace}:t{count + 1}"
         (tabs / tab).write_text(f"p{sequence}\n", encoding="utf-8")
+        run_hook("on-tab-create", [f"p{sequence}"])
         emit(
             {
                 "result": {

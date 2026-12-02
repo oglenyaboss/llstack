@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, state
+from . import config, state, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
@@ -131,6 +132,12 @@ def record_spawn(
     fallback: str,
     keep_ask_state: bool,
 ) -> None:
+    state.preserve_pane(name, pane)
+    state.write_cwd(name, os.path.realpath(cwd))
+    state.write(name, "pane", pane)
+    state.write(name, "target", environment.target(name) if harness != "zcode" else "")
+    state.write(name, "herdr-endpoint", wt.endpoint())
+    state.write_role(name, role)
     if not keep_ask_state:
         state.close_ask(name)
         state.remove(name, "brief-validated")
@@ -140,7 +147,6 @@ def record_spawn(
     state.write_model(name, model)
     state.write_thinking(name, thinking)
     state.write_raw(name, "fallback", fallback + "\n")
-    state.write_cwd(name, cwd)
 
 
 def start_agent(
@@ -270,7 +276,7 @@ def spawn_codex(
     )
 
 
-def cmd_spawn(
+def _cmd_spawn(
     name: str,
     slot: str,
     *,
@@ -390,6 +396,42 @@ def cmd_spawn(
     )
 
 
+def cmd_spawn(
+    name: str,
+    slot: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+    agent: str | None = None,
+    cwd: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    session: str | None = None,
+    keep_ask_state: bool = False,
+    _admitted: bool = False,
+) -> str:
+    directory = _directory(cwd)
+
+    def run() -> str:
+        return _cmd_spawn(
+            name,
+            slot,
+            client=client,
+            zcode=zcode,
+            agent=agent,
+            cwd=directory,
+            model=model,
+            thinking=thinking,
+            session=session,
+            keep_ask_state=keep_ask_state,
+        )
+
+    if _admitted:
+        return run()
+    with wt.admission(directory):
+        return run()
+
+
 def agent_pane(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     if state.read_kind(name) == "zcode":
         return zcode.pane(name)
@@ -414,7 +456,7 @@ def cmd_stop(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     return f"stopped {name} ({pane}); bring back with: hd resume {name}"
 
 
-def cmd_resume(
+def _cmd_resume(
     name: str,
     *,
     client: HerdrClient,
@@ -466,3 +508,68 @@ def cmd_resume(
     if saved_fallback:
         state.write_raw(name, "fallback", saved_fallback + "\n")
     return output
+
+
+def cmd_resume(
+    name: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+    cwd: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+) -> str:
+    directory = environment.run_dir()
+    suffixes = (
+        "cwd",
+        "pane",
+        "target",
+        "herdr-endpoint",
+        "role",
+        "slot",
+        "agent",
+        "model",
+        "thinking",
+        "fallback",
+        "rollout",
+        "out",
+        "mark",
+        "session",
+    )
+    paths = [state.path(name, suffix) for suffix in suffixes]
+    prior = {p.name: p.read_bytes() for p in paths if p.is_file()}
+    directive = directory / f"{name}.zcode"
+    directive_prior = (
+        {p.name: p.read_bytes() for p in directive.iterdir() if p.is_file()}
+        if directive.is_dir()
+        else {}
+    )
+    old_pane = state.read(name, "pane")
+    try:
+        if state.read_kind(name) == "zcode":
+            with wt.admission(cwd or state.read_cwd(name)):
+                return _cmd_resume(
+                    name, client=client, zcode=zcode, cwd=cwd, model=model, thinking=thinking
+                )
+        return _cmd_resume(
+            name, client=client, zcode=zcode, cwd=cwd, model=model, thinking=thinking
+        )
+    except BaseException:
+        pane = state.read(name, "pane")
+        if pane and pane != old_pane:
+            guard = f"{name}-resume-{uuid.uuid4().hex}"
+            for suffix in ("cwd", "pane", "herdr-endpoint"):
+                state.write(guard, suffix, state.read(name, suffix))
+            state.write(guard, "ask-start", "0")
+        for p in paths:
+            if p.is_file() and p.name not in prior:
+                p.unlink()
+        for filename, content in prior.items():
+            (directory / filename).write_bytes(content)
+        if directive.is_dir():
+            for p in directive.iterdir():
+                if p.is_file() and p.name not in directive_prior:
+                    p.unlink()
+            for filename, content in directive_prior.items():
+                (directive / filename).write_bytes(content)
+        raise

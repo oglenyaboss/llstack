@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -209,6 +210,16 @@ def write_fallback(name: str, fallback: Sequence[FallbackEntry]) -> None:
 
 def write_cwd(name: str, cwd: str) -> None:
     write(name, "cwd", cwd)
+
+
+def preserve_pane(name: str, pane: str) -> None:
+    previous = read(name, "pane")
+    if not previous or previous == pane or not exists(name, "role"):
+        return
+    guard = f"{name}-pane-{uuid.uuid4().hex}"
+    for suffix in ("cwd", "pane", "herdr-endpoint"):
+        write(guard, suffix, read(name, suffix))
+    write(guard, "ask-start", "0")
 
 
 def write_out(name: str, out: str) -> None:

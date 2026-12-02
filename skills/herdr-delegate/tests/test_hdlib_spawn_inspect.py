@@ -1371,6 +1371,9 @@ def test_cli_usage_without_a_command(
         "slots: config $HD_CONFIG or ~/.config/hd/config.json; built in:"
         " sidekick worker scout reviewer researcher"
     )
+    assert "hd wt create" in cli.USAGE
+    assert "hd wt ls" in cli.USAGE
+    assert "hd wt rm" in cli.USAGE
     assert cli.USAGE.endswith("\n")
 
 

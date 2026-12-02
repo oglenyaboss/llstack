@@ -401,7 +401,7 @@ def _agent_pane(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _fallback_switch(
+def _fallback_switch_inner(
     name: str,
     error: str,
     *,
@@ -447,6 +447,7 @@ def _fallback_switch(
         model=model or None,
         thinking=thinking or None,
         keep_ask_state=True,
+        _admitted=True,
     )
     state.write_raw(
         name,
@@ -457,6 +458,19 @@ def _fallback_switch(
     state.remove(name, "mark")
     state.remove(name, "retried")
     return line
+
+
+def _fallback_switch(
+    name: str,
+    error: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> str:
+    from . import wt
+
+    with wt.admission(state.read_cwd(name)):
+        return _fallback_switch_inner(name, error, client=client, zcode=zcode)
 
 
 def _fallback_message(name: str) -> str:
