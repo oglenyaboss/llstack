@@ -12,4 +12,4 @@ pre-push:
     typecheck:
       run: just typecheck
     test:
-      run: just test
+      run: unset $(git rev-parse --local-env-vars) && just test
