@@ -22,7 +22,11 @@ def _read(run_dir: Path, name: str, suffix: str, default: str = "") -> str:
 
 def _lines(run_dir: Path, name: str, suffix: str) -> list[str]:
     try:
-        return (run_dir / f"{name}.{suffix}").read_text(encoding="utf-8").splitlines()
+        target = run_dir / f"{name}.{suffix}"
+        if suffix in ("scope", "changed", "outside"):
+            with target.open(encoding="utf-8", errors="replace", newline="\n") as handle:
+                return [line.removesuffix("\n") for line in handle]
+        return target.read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
 

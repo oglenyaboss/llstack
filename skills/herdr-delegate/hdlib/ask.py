@@ -326,7 +326,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     state.write_base(name, tree)
     offset = 0
     if session and Path(session).is_file():
-        offset = Path(session).read_text(encoding="utf-8", errors="replace").count("\n")
+        offset = Path(session).read_bytes().count(b"\n")
     state.write_mark(name, session, offset)
 
     message = _ask_message(brief, str(out))
@@ -588,7 +588,7 @@ def _autofix_message(
             f"\nFix it within the same brief and Scope, update OUTPUT_FILE {out}, then end your"
             " turn with the report envelope."
         )
-    return message
+    return message.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
 
 
 def settle_ask(

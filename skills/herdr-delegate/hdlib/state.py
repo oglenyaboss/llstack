@@ -16,6 +16,7 @@ from .herdr import HerdrClient, git_toplevel, json_field
 CONTEXT_FILES = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 MODEL_SUFFIX = re.compile(r"(.+):(?:off|minimal|low|medium|high|xhigh|max)")
 CONTEXT_USAGE_KEYS = ("input", "cacheRead", "cacheWrite")
+_PATH_LISTS = ("scope", "changed", "outside")
 
 
 def path(name: str, suffix: str) -> Path:
@@ -24,7 +25,10 @@ def path(name: str, suffix: str) -> Path:
 
 def read(name: str, suffix: str, default: str = "") -> str:
     try:
-        return path(name, suffix).read_text(encoding="utf-8").rstrip("\n")
+        target = path(name, suffix)
+        if suffix in _PATH_LISTS:
+            return target.read_bytes().decode("utf-8", errors="surrogateescape").rstrip("\n")
+        return target.read_text(encoding="utf-8").rstrip("\n")
     except OSError:
         return default
 
@@ -39,7 +43,9 @@ def write_raw(name: str, suffix: str, value: str) -> None:
 
 def read_lines(name: str, suffix: str) -> list[str]:
     lines = read(name, suffix)
-    return lines.splitlines() if lines else []
+    if not lines:
+        return []
+    return lines.split("\n") if suffix in _PATH_LISTS else lines.splitlines()
 
 
 def write_lines(name: str, suffix: str, values: Iterable[str]) -> None:

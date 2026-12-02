@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from typing import NoReturn
@@ -112,7 +113,7 @@ def dispatch(
     zcode: ZCodeAdapter,
     ask: CommandHandler,
     wait: CommandHandler,
-) -> str:
+) -> str | subprocess.CompletedProcess[bytes]:
     if not argv:
         usage()
     command = argv[0]
@@ -182,5 +183,11 @@ def main(
     except HdError as error:
         print(f"hd: {error}", file=sys.stderr)
         raise SystemExit(1) from None
-    if output:
+    if isinstance(output, subprocess.CompletedProcess):
+        sys.stdout.buffer.write(output.stdout)
+        sys.stderr.buffer.write(output.stderr)
+        status = output.returncode
+        if status:
+            raise SystemExit(128 - status if status < 0 else status)
+    elif output:
         sys.stdout.write(output if output.endswith("\n") else output + "\n")

@@ -85,11 +85,7 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
                     os.killpg(pgid, signal.SIGKILL)
             process.wait()
     if pgid is not None:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
 
 
@@ -192,6 +188,8 @@ def run_check(
             raise_if_cancelled()
             output, _ = process.communicate(timeout=timeout_s)
             rc = process.returncode
+            if rc < 0:
+                rc = 128 - rc
             raise_if_cancelled()
         except subprocess.TimeoutExpired:
             _restore_signal_handlers(previous)
@@ -262,13 +260,14 @@ def scope_matches(changed: Sequence[str], scope: Sequence[str]) -> list[str]:
 
 def _read(run_dir: str | Path, name: str, suffix: str) -> str:
     try:
-        return (Path(run_dir) / f"{name}.{suffix}").read_text(encoding="utf-8").rstrip("\n")
+        content = (Path(run_dir) / f"{name}.{suffix}").read_bytes()
+        return content.decode("utf-8", errors="surrogateescape").rstrip("\n")
     except OSError:
         return ""
 
 
 def _write_lines(path: Path, values: Sequence[str]) -> None:
-    _write(path, "".join(f"{value}\n" for value in values))
+    path.write_bytes("".join(f"{value}\n" for value in values).encode("utf-8", "surrogateescape"))
 
 
 def _diff_changed(cwd: str | Path, base: str) -> list[str]:
@@ -286,11 +285,12 @@ def _diff_changed(cwd: str | Path, base: str) -> list[str]:
             herdr.snapshot_tree(cwd),
         ],
         capture_output=True,
-        text=True,
     )
     if completed.returncode != 0:
         return []
-    return [line for line in completed.stdout.splitlines() if line]
+    return [
+        line.decode("utf-8", "surrogateescape") for line in completed.stdout.split(b"\n") if line
+    ]
 
 
 def run_scope(
@@ -319,7 +319,7 @@ def run_scope(
     if scope is None:
         if directory is None or name is None:
             raise HdError("run_scope needs a scope or a run_dir and name")
-        scope = [line for line in _read(directory, name, "scope").splitlines() if line]
+        scope = [line for line in _read(directory, name, "scope").split("\n") if line]
     if directory is not None and name is not None and not scope:
         if role in ("reviewer", "scout"):
             if not changed:
@@ -377,7 +377,7 @@ def restore_red(root: str | Path, red: str | Path) -> int:
         return 0
     count = 0
     failed = False
-    for line in listing.read_text(encoding="utf-8").splitlines():
+    for line in listing.read_bytes().decode("utf-8", "surrogateescape").split("\n"):
         if not line:
             continue
         if "\t" in line:
@@ -422,11 +422,10 @@ def _git_mode(root: Path, base: str, path: str) -> str:
     completed = subprocess.run(
         ["git", "-C", str(root), "ls-tree", base, "--", f":(literal){path}"],
         capture_output=True,
-        text=True,
     )
     if completed.returncode != 0 or not completed.stdout.strip():
         return ""
-    return completed.stdout.split()[0]
+    return completed.stdout.split(maxsplit=1)[0].decode("ascii")
 
 
 def _git_blob(root: Path, spec: str) -> bytes:
@@ -521,7 +520,7 @@ def run_red(
         for path in files:
             entries.append(_stage_entry(root, red_path, base, path))
         listing = red_path / "pending"
-        _write(listing, "".join(f"{kind}\t{path}\n" for kind, path in entries))
+        _write_lines(listing, [f"{kind}\t{path}" for kind, path in entries])
         listing.replace(red_path / "list")
         for kind, path in entries:
             _revert_entry(root, red_path, kind, path)

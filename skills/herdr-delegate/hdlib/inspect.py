@@ -40,19 +40,15 @@ def print_result(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     return f"{text}\nctx={ctx}"
 
 
-def cmd_diff(name: str, *arguments: str) -> str:
+def cmd_diff(name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:
     base = state.read_base(name)
     if not base:
         raise HdError(f"no snapshot for {name} (cwd is not a git tree)")
     cwd = state.read_cwd(name)
-    completed = subprocess.run(
+    return subprocess.run(
         ["git", "-C", cwd, "diff", *arguments, base, herdr.snapshot_tree(cwd)],
         capture_output=True,
-        text=True,
     )
-    if completed.returncode != 0:
-        raise HdError(f"git diff failed in {cwd}: {completed.stderr.strip()}")
-    return completed.stdout
 
 
 def cmd_peek(name: str, lines: int, *, client: HerdrClient) -> str:

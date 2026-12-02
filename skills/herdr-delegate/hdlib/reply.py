@@ -45,7 +45,8 @@ def new_entries(session: str | Path, mark: tuple[str, int] | None) -> list[str]:
     target = Path(session)
     if not target.is_file():
         raise HdError(f"no session file for {session}")
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    with target.open(encoding="utf-8", errors="replace", newline="\n") as handle:
+        lines = [line.removesuffix("\n") for line in handle]
     offset = 0
     if mark is not None and mark[0] == str(session):
         offset = mark[1]

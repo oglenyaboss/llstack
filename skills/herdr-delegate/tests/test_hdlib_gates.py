@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -15,9 +16,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import hdlib.brief as brief
+import hdlib.env as hd_env
 import hdlib.gates as gates
 import hdlib.journal as journal
 import hdlib.reply as reply
+import hdlib.state as state
 import hdlib.verify as verify
 import pytest
 from conftest import pid_alive
@@ -126,6 +129,31 @@ def test_new_entries_accepts_two_line_and_legacy_marks(tmp_path: Path) -> None:
     assert reply.new_entries(session, reply.session_mark_read(legacy)) == ["d"]
     with pytest.raises(HdError, match="no session file"):
         reply.new_entries(tmp_path / "absent.jsonl", None)
+
+
+def test_pi_jsonl_preserves_unicode_separator_before_and_after_mark(tmp_path: Path) -> None:
+    session = tmp_path / "s.jsonl"
+
+    def record(text: str) -> str:
+        return json.dumps(
+            {
+                "type": "message",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            },
+            ensure_ascii=False,
+        )
+
+    first, current = record("Alpha\u2028Beta"), record("Current")
+    session.write_text(first + "\n", encoding="utf-8")
+    assert reply.reply_text(reply.new_entries(session, None)) == "Alpha\u2028Beta"
+    mark = tmp_path / "w1.mark"
+    mark.write_text(f"{session}\n1\n", encoding="utf-8")
+    with session.open("a", encoding="utf-8") as handle:
+        handle.write(current + "\n")
+    entries = reply.new_entries(session, None)
+    assert entries == [first, current]
+    assert "\n".join(reply.reply_text([entry]) for entry in entries) == "Alpha\u2028Beta\nCurrent"
+    assert reply.reply_text(reply.new_entries(session, reply.read_mark_file(mark))) == "Current"
 
 
 def test_reply_text_pi_and_codex(tmp_path: Path) -> None:
@@ -358,6 +386,44 @@ def test_run_check_records_exit_and_output(tmp_path: Path) -> None:
     assert not (run_dir / "w1.check-exit").exists()
 
 
+def test_run_check_records_shell_status_for_signaled_bash(tmp_path: Path) -> None:
+    assert verify.run_check("kill -TERM $$", cwd=tmp_path, run_dir=tmp_path, name="w1") == (
+        143,
+        "",
+    )
+    assert (tmp_path / "w1.check-exit").read_bytes() == b"143\n"
+
+
+def test_run_check_ignores_eperm_only_after_reaping_group_leader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    killpg = os.killpg
+    delivered: list[int] = []
+    denied: list[tuple[int, int]] = []
+
+    def deny_after_reap(pgid: int, signum: int) -> None:
+        if signum in (0, signal.SIGKILL):
+            try:
+                os.kill(pgid, 0)
+            except ProcessLookupError:
+                denied.append((pgid, signum))
+                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM)) from None
+        killpg(pgid, signum)
+        delivered.append(signum)
+
+    monkeypatch.setattr(os, "killpg", deny_after_reap)
+    result, _ = verify.run_check(
+        "exec sleep 10", cwd=tmp_path, timeout_s=0.2, run_dir=tmp_path, name="w1"
+    )
+    assert result == 124
+    assert (tmp_path / "w1.check-exit").read_bytes() == b"124\n"
+    assert delivered == [signal.SIGTERM]
+    assert len(denied) == 1
+    pgid, signum = denied[0]
+    assert signum == signal.SIGKILL
+    assert not pid_alive(pgid)
+
+
 def test_run_check_records_exit_and_replaces_invalid_utf8(tmp_path: Path) -> None:
     assert verify.run_check(
         r"printf 'a\377z\n'; exit 7", cwd=tmp_path, run_dir=tmp_path, name="w1"
@@ -450,6 +516,53 @@ def test_run_scope_stateful_uses_scope_file_and_role_policy(tmp_path: Path) -> N
     ) == ["other/x.py"]
 
 
+@pytest.mark.parametrize("raw_deletion", [False, True], ids=["unicode", "unicode-and-raw"])
+def test_run_scope_round_trips_git_paths_in_state_and_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_deletion: bool
+) -> None:
+    repo = init_repo(tmp_path)
+    unicode_path = "released\u2028notes.md"
+    raw_path = b"caf\xe9.md"
+    (repo / unicode_path).write_text("worker\n", encoding="utf-8")
+    blob = git(repo, "hash-object", "-w", "--", unicode_path).strip().encode("ascii")
+    tree = (
+        subprocess.run(
+            ["git", "mktree", "-z"],
+            cwd=repo,
+            input=b"100644 blob " + blob + b"\t" + raw_path + b"\0" if raw_deletion else b"",
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode("ascii")
+        .strip()
+    )
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("HERDR_PANE_ID", "test:p0")
+    directory = hd_env.run_dir()
+    state.write_cwd("w1", str(repo))
+    state.write_base("w1", tree)
+    state.write_scope("w1", ["*.md"])
+    expected_paths = [os.fsdecode(raw_path), unicode_path] if raw_deletion else [unicode_path]
+    displayed_paths = ["caf�.md", unicode_path] if raw_deletion else [unicode_path]
+
+    assert verify.run_scope(run_dir=directory, name="w1") == []
+    assert state.read_lines("w1", "changed") == expected_paths
+    assert state.read_lines("w1", "outside") == []
+
+    exact_scope = [unicode_path] if raw_deletion else [unicode_path, "must-not-match"]
+    state.write_scope("w1", exact_scope)
+    outside = expected_paths[:-1]
+    assert verify.run_scope(run_dir=directory, name="w1") == outside
+    assert state.read_scope("w1") == exact_scope
+    assert state.read_lines("w1", "outside") == outside
+    assert state.read("w1", "outside") == "\n".join(outside)
+    journal.journal_ask("w1", None, run_dir=directory, run_root=tmp_path)
+    event = json.loads((tmp_path / "journal.jsonl").read_bytes())
+    assert event["changed"] == displayed_paths
+    assert event["outside_scope"] == displayed_paths[:-1]
+    assert event["scope"] == exact_scope
+
+
 def test_restore_red_restores_added_modified_and_keeps_deleted_absent(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
@@ -532,6 +645,42 @@ def test_run_red_backs_up_and_restores_worker_tree(tmp_path: Path) -> None:
     assert (repo / "src" / "impl.txt").read_text() == "worker\n"
     assert not (repo / "src" / "gone.txt").exists()
     assert stat.S_IMODE((repo / "src" / "new.sh").stat().st_mode) == 0o755
+    assert not red.exists()
+
+
+@pytest.mark.parametrize(
+    "filename", ["released\u2028notes.py", os.fsdecode(b"caf\xe9.py")], ids=["unicode", "raw"]
+)
+def test_run_red_restores_git_path_without_splitting(tmp_path: Path, filename: str) -> None:
+    repo = init_repo(tmp_path)
+    git(repo, "config", "core.quotePath", "false")
+    path = repo / filename
+    try:
+        path.write_text("base\n", encoding="utf-8")
+    except OSError as error:
+        if filename == os.fsdecode(b"caf\xe9.py") and error.errno in (errno.EILSEQ, errno.EINVAL):
+            pytest.skip(
+                "filesystem does not accept a non-UTF-8 filename; Scope covers it via Git mktree"
+            )
+        raise
+    commit(repo, "base")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    path.write_text("worker\n", encoding="utf-8")
+    (repo / "test_notes.py").touch()
+    red = tmp_path / "w1.red"
+    assert (
+        verify.run_red(
+            f'test "$(cat {shlex.quote(path.name)})" = base',
+            cwd=repo,
+            red=red,
+            base=base,
+            changed=[path.name, "test_notes.py"],
+            check_exit=0,
+            done=True,
+        )
+        == 0
+    )
+    assert path.read_text(encoding="utf-8") == "worker\n"
     assert not red.exists()
 
 

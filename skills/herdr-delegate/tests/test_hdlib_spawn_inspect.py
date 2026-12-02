@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import hdlib.ask as ask
 import hdlib.cli as cli
 import hdlib.env as hd_env
 import hdlib.herdr as herdr
@@ -1152,11 +1153,13 @@ def test_cmd_diff_prints_the_tree_diff_against_the_snapshot(
 ) -> None:
     state.write_base("w1", herdr.snapshot_tree(str(paths.repo)))
     (paths.repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
-    output = inspect.cmd_diff("w1")
-    assert "-original" in output
-    assert "+changed" in output
-    assert "tracked.txt" in output
-    assert inspect.cmd_diff("w1", "--name-only") == "tracked.txt\n"
+    result = inspect.cmd_diff("w1")
+    assert result.returncode == 0
+    assert result.stderr == b""
+    assert b"-original\n" in result.stdout
+    assert b"+changed\n" in result.stdout
+    assert b"tracked.txt" in result.stdout
+    assert inspect.cmd_diff("w1", "--name-only").stdout == b"tracked.txt\n"
 
 
 def test_cmd_diff_requires_a_snapshot(paths: Paths) -> None:
@@ -1318,6 +1321,53 @@ def test_cli_usage_without_a_command(
     assert cli.USAGE.endswith("\n")
 
 
+def test_cmd_ask_counts_only_lf_bytes_for_session_mark(paths: Paths, fake_herdr: FakeHerdr) -> None:
+    paths.run_dir.mkdir(parents=True)
+    session = paths.session_dir / "w1.jsonl"
+    write_reply(session, "stale")
+    session.write_bytes(session.read_bytes().rstrip(b"\n") + b"\r\n\r")
+    fake_herdr.agents[hd_env.target("w1")] = {
+        "agent_status": "idle",
+        "agent_session": {"value": str(session)},
+    }
+    assert ask.cmd_ask(["w1", "test prompt", "--no-wait"], fake_herdr, NullZCodeAdapter()) == (
+        "asked w1"
+    )
+    assert state.read_mark("w1") == (str(session), 1)
+
+
+def test_settle_ask_sends_utf8_autofix_for_raw_outside_path(
+    paths: Paths, fake_herdr: FakeHerdr
+) -> None:
+    paths.run_dir.mkdir(parents=True)
+    blob = git(paths.repo, "hash-object", "-w", "tracked.txt").strip().encode("ascii")
+    tree = (
+        subprocess.run(
+            ["git", "mktree", "-z"],
+            cwd=paths.repo,
+            input=b"100644 blob " + blob + b"\tcaf\xe9.md\0",
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode("ascii")
+        .strip()
+    )
+    state.write_base("w1", tree)
+    state.write_scope("w1", ["tracked.txt"])
+    state.write_autofix("w1", 1)
+    session = paths.session_dir / "w1.jsonl"
+    write_reply(session, "STATUS: done")
+    fake_herdr.agents[hd_env.target("w1")] = {
+        "agent_status": "idle",
+        "agent_session": {"value": str(session)},
+    }
+
+    assert ask.settle_ask("w1", 1000, client=fake_herdr, zcode=NullZCodeAdapter()).settled
+    [prompt] = fake_herdr.matching("agent", "prompt")
+    assert b"Files changed outside Scope: caf\xef\xbf\xbd.md." in prompt[-1].encode("utf-8")
+    assert (paths.run_dir / "w1.outside").read_bytes() == b"caf\xe9.md\n"
+
+
 def test_cli_dispatches_spawn_stop_resume_and_ls(
     paths: Paths,
     fake_herdr: FakeHerdr,
@@ -1361,6 +1411,64 @@ def test_cli_dispatches_result_diff_peek_and_note(
     assert capsys.readouterr().out == "tracked.txt\n"
     cli.main(["note", "w1", "root cause"], client=fake_herdr, zcode=NullZCodeAdapter())
     assert capsys.readouterr().out == f"noted in {paths.run_root / 'journal.jsonl'}\n"
+
+
+@pytest.mark.parametrize(
+    ("args", "content", "status", "expected"),
+    [
+        pytest.param([], b"caf\xe9\r\n", 0, b"+caf\xe9\r\n", id="raw-patch"),
+        pytest.param(["--exit-code"], b"caf\xe9\n", 1, b"+caf\xe9\n", id="exit-code"),
+        pytest.param(["--exit-code"], b"changed\n", 1, b"+changed\n", id="exit-code-ascii"),
+        pytest.param(
+            ["--check"], b"changed \n", 2, b"tracked.txt:1: trailing whitespace.", id="check"
+        ),
+        pytest.param(["--name-only", "-z"], b"changed\n", 0, b"tracked.txt\0", id="nul-list"),
+    ],
+)
+def test_cli_diff_preserves_git_output_and_status(
+    paths: Paths,
+    fake_herdr: FakeHerdr,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    args: list[str],
+    content: bytes,
+    status: int,
+    expected: bytes,
+) -> None:
+    state.write_base("w1", herdr.snapshot_tree(paths.repo))
+    (paths.repo / "tracked.txt").write_bytes(content)
+    argv = ["diff", "w1", *args]
+    if status:
+        with pytest.raises(SystemExit) as raised:
+            cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+        assert raised.value.code == status
+    else:
+        cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+    captured = capsysbinary.readouterr()
+    assert captured.err == b""
+    if "-z" in args:
+        assert captured.out == expected
+    else:
+        assert expected in captured.out
+        if "--check" not in args:
+            assert b"-original\n" in captured.out
+
+
+def test_cli_diff_forwards_git_stderr_and_fatal_status(
+    paths: Paths, fake_herdr: FakeHerdr, capsysbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    missing = "missing-diff-base"
+    state.write_base("w1", missing)
+    direct = subprocess.run(
+        ["git", "diff", missing, herdr.snapshot_tree(paths.repo)], capture_output=True
+    )
+    assert direct.returncode == 128
+    assert b"ambiguous argument 'missing-diff-base'" in direct.stderr
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["diff", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+    assert raised.value.code == 128
+    captured = capsysbinary.readouterr()
+    assert captured.err == direct.stderr
+    assert captured.out == b""
 
 
 def test_cli_passes_ask_and_wait_arguments_to_the_handlers(
