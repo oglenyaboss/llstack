@@ -358,6 +358,14 @@ def test_run_check_records_exit_and_output(tmp_path: Path) -> None:
     assert not (run_dir / "w1.check-exit").exists()
 
 
+def test_run_check_records_exit_and_replaces_invalid_utf8(tmp_path: Path) -> None:
+    assert verify.run_check(
+        r"printf 'a\377z\n'; exit 7", cwd=tmp_path, run_dir=tmp_path, name="w1"
+    ) == (7, "a�z\n")
+    assert (tmp_path / "w1.check-exit").read_text(encoding="utf-8") == "7\n"
+    assert (tmp_path / "w1.check-out").read_text(encoding="utf-8") == "a�z\n"
+
+
 def test_run_red_timeout_kills_grandchild_and_restores(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
     (repo / "src").mkdir()
@@ -406,6 +414,26 @@ def test_run_scope_bash_glob_semantics() -> None:
     assert not verify.scope_pattern_matches("a/bb", "a/?")
     assert verify.scope_pattern_matches("src/a/b.py", "src/")
     assert not verify.scope_pattern_matches("src2/a.py", "src/")
+
+
+def test_run_scope_matches_posix_class_and_escaped_brackets() -> None:
+    changed = ["tests/test_1.py", "tests/test_a.py", "docs/[draft].md", "docs/draft.md"]
+    scope = [r"tests/test_[[:digit:]].py", r"docs/\[draft\].md"]
+    assert verify.run_scope(changed=changed, scope=scope) == ["tests/test_a.py", "docs/draft.md"]
+
+
+def test_run_scope_treats_inputs_as_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    startup = tmp_path / "startup.bash"
+    startup.write_text("exit 99\n", encoding="utf-8")
+    monkeypatch.setenv("BASH_ENV", str(startup))
+    marker = tmp_path / "marker"
+    substitution = f"$(touch {shlex.quote(str(marker))})"
+    odd_path = os.fsdecode(b"  odd\r\n\\\xff")
+    assert verify.run_scope(
+        changed=["src*/nested/file", "src-real/file", substitution, odd_path],
+        scope=["src*/", f"pattern/{substitution}"],
+    ) == ["src-real/file", substitution, odd_path]
+    assert not marker.exists()
 
 
 def test_run_scope_stateful_uses_scope_file_and_role_policy(tmp_path: Path) -> None:

@@ -182,7 +182,8 @@ def run_check(
         start_new_session=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     rc = 0
     previous = _install_signal_handlers()
@@ -223,61 +224,40 @@ def run_check(
     return rc, output
 
 
-def _glob_regex(pattern: str) -> str:
-    out: list[str] = []
-    index = 0
-    while index < len(pattern):
-        char = pattern[index]
-        if char == "*":
-            out.append(".*")
-            index += 1
-        elif char == "?":
-            out.append(".")
-            index += 1
-        elif char == "[":
-            index = _bracket(pattern, index, out)
-        else:
-            out.append(re.escape(char))
-            index += 1
-    return "".join(out)
-
-
-def _bracket(pattern: str, start: int, out: list[str]) -> int:
-    index = start + 1
-    negated = ""
-    if index < len(pattern) and pattern[index] in "!^":
-        negated = "^"
-        index += 1
-    content: list[str] = []
-    if index < len(pattern) and pattern[index] == "]":
-        content.append(re.escape("]"))
-        index += 1
-    while index < len(pattern) and pattern[index] != "]":
-        char = pattern[index]
-        content.append(char if char == "-" else re.escape(char))
-        index += 1
-    if index >= len(pattern):
-        out.append(re.escape("["))
-        return start + 1
-    out.append("[" + negated + "".join(content) + "]")
-    return index + 1
+_SCOPE_SCRIPT = r"""
+while IFS= read -r -d '' path; do
+    for pattern; do
+        if [[ "$path" == $pattern || ( "$pattern" == */ && "$path" == "$pattern"* ) ]]; then
+            continue 2
+        fi
+    done
+    printf '%s\0' "$path" || exit
+done
+"""
 
 
 def scope_pattern_matches(path: str, pattern: str) -> bool:
-    if pattern.endswith("/") and path.startswith(pattern):
-        return True
-    try:
-        return re.fullmatch(_glob_regex(pattern), path, re.DOTALL) is not None
-    except re.error:
-        return False
+    return not scope_matches([path], [pattern])
 
 
 def scope_matches(changed: Sequence[str], scope: Sequence[str]) -> list[str]:
-    outside: list[str] = []
-    for path in changed:
-        if not any(scope_pattern_matches(path, pattern) for pattern in scope):
-            outside.append(path)
-    return outside
+    if not changed or not scope:
+        return list(changed)
+    env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    try:
+        completed = subprocess.run(
+            ["bash", "-c", _SCOPE_SCRIPT, "scope", *scope],
+            input=b"".join(os.fsencode(path) + b"\0" for path in changed),
+            capture_output=True,
+            env=env,
+        )
+    except OSError as error:
+        raise HdError(f"could not run Bash Scope matcher: {error}") from error
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise HdError(f"Bash Scope matcher exited {completed.returncode}: {stderr}")
+    return [os.fsdecode(path) for path in completed.stdout.split(b"\0")[:-1]]
 
 
 def _read(run_dir: str | Path, name: str, suffix: str) -> str:

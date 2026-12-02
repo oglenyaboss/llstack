@@ -7,7 +7,7 @@ You are installing llstack for the user you are talking to. Each step ends with 
 Collect, read-only:
 
 - OS: `uname -s`.
-- Tools: `bash --version` (the `bash` on PATH; each brief's `Check:` and `red` run under it), `python3 --version` (3.9+), `git --version` (2.31+), `jq --version` (optional, only for `retro`), `node --version`, and `gh auth status` (no other `gh` calls).
+- Tools: `bash --version` (the `bash` on PATH; used for each brief's `Check:`, `red`, and Scope matching), `python3 --version` (3.9+), `git --version` (2.31+), `jq --version` (optional, only for `retro`), `node --version`, and `gh auth status` (no other `gh` calls).
 - Harnesses: which of `pi`, `claude`, `codex` are on PATH. Config directories: pi `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`, Claude Code `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` plus every other `$HOME/.claude*` directory with a `settings.json` (each is a profile), Codex `~/.codex`. For each, note which of `skills/`, `extensions/`, `settings.json`, `CLAUDE.md` or `AGENTS.md` are symlinks and where they point.
 - Skill directories: `~/.agents/skills` (pi and Codex both read it), each Claude Code `<config dir>/skills`, and the older `<pi dir>/skills` and `~/.codex/skills`. List the skills in each and where each one points.
 - ZCode executor: `command -v zcode`, `zcode --version`, and whether this file exists with a `defaultModelSelection`: `${ZCODE_PERSONAL_PROVIDER_CONFIG_FILE:-${ZCODE_DATA_BASE_DIR:-$HOME}/.zcode/v2/provider_config.json}`. Show only its provider and model IDs, never its keys.
@@ -27,7 +27,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
 | `retro` skill | conducts session retrospectives, tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl` | jq |
-| `herdr-delegate` skill | the lead briefs and verifies, workers run in Herdr panes, `hd` runs each brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash` (for each brief's `Check:` and `red`), `git` 2.31+, and one configured executor: pi with a provider, or ZCode with a personal API-key provider ([setup](skills/herdr-delegate/executors/zcode.md)). |
+| `herdr-delegate` skill | the lead briefs and verifies, workers run in Herdr panes, `hd` runs each brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash` (for each brief's `Check:`, `red`, and Scope matching), `git` 2.31+, and one configured executor: pi with a provider, or ZCode with a personal API-key provider ([setup](skills/herdr-delegate/executors/zcode.md)). |
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |
 | rules | the working rules in `rules/AGENTS.md`, for the user's global agent instructions | nothing |
