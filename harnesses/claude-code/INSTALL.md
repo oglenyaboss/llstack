@@ -36,7 +36,7 @@ Ask which keys the user wants. Keep any feature they actively use.
 1. Offer the compact hook in `${CLAUDE_DIR}/settings.json`. After context compaction, it reminds the lead of its role and lists still-running agents:
 
    ```json
-   {"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "bash <skills dir>/herdr-delegate/on-compact.sh", "timeout": 20}]}]}}
+   {"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": "sh <skills dir>/herdr-delegate/on-compact.sh", "timeout": 20}]}]}}
    ```
 
 2. Optional. Offer the tool denials that route every delegation through `hd`:
@@ -47,7 +47,7 @@ Ask which keys the user wants. Keep any feature they actively use.
 
    Name the losses before asking: no in-process subagents, no structured question dialog, and any plugin that relies on one of these tools stops working. Recommend leaving this out of a first install; the skill works with those tools enabled.
 
-Before editing `${CLAUDE_DIR}/settings.json`: if it exists and `settings.json.bak-llstack` does not already exist, copy it to `settings.json.bak-llstack`; if it does not exist yet, create it. Merge into the existing JSON (keep other keys, append list entries without duplicates), then confirm `jq empty settings.json` succeeds.
+Before editing `${CLAUDE_DIR}/settings.json`: if it exists and `settings.json.bak-llstack` does not already exist, copy it to `settings.json.bak-llstack`; if it does not exist yet, create it. Merge into the existing JSON (keep other keys, append list entries without duplicates), then confirm `python3 -m json.tool "${CLAUDE_DIR}/settings.json" >/dev/null` succeeds.
 
 ## 4. Rules
 

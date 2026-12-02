@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Fake herdr CLI for the hd test suite.
+
+Every invocation is logged to $FAKE_DIR/calls.log, then the subcommand reads
+and writes the same on-disk state as the reference implementation: pane and
+agent directories, hook scripts, aliases, tabs, workspaces.json.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, List, NoReturn, Optional
+
+FAKE_DIR = Path(os.environ["FAKE_DIR"]) if os.environ.get("FAKE_DIR") else None
+
+
+def emit(payload: Any) -> None:
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+
+
+def fail(payload: Any, code: int) -> NoReturn:
+    sys.stderr.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    raise SystemExit(code)
+
+
+def log_call(argv: List[str]) -> None:
+    assert FAKE_DIR is not None
+    line = "\t".join(arg.replace("\n", "\\n") for arg in argv)
+    with (FAKE_DIR / "calls.log").open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return default
+
+
+def read_value(path: Path, default: str = "") -> str:
+    return read_text(path, default).rstrip("\n")
+
+
+def pane_dir(pane: str) -> Path:
+    assert FAKE_DIR is not None
+    return FAKE_DIR / "panes" / pane
+
+
+def pane_target(target: str) -> Optional[str]:
+    assert FAKE_DIR is not None
+    if (FAKE_DIR / "panes" / target).is_dir():
+        return target
+    alias = FAKE_DIR / "aliases" / target
+    if not alias.is_file():
+        return None
+    pane = read_value(alias)
+    return pane if (FAKE_DIR / "panes" / pane).is_dir() else None
+
+
+def pane_state(pane: str) -> Optional[str]:
+    directory = pane_dir(pane)
+    if not directory.is_dir():
+        return None
+    if (directory / "closed").exists() or (directory / "released").exists():
+        return None
+    if not (directory / "reported").exists():
+        return None
+    return read_value(directory / "status", "idle")
+
+
+def pane_agent(pane: str) -> str:
+    return read_value(pane_dir(pane) / "agent", "zcode")
+
+
+def pane_read(pane: str) -> str:
+    screen = pane_dir(pane) / "screen"
+    if screen.is_file():
+        return read_text(screen)
+    return "SCREEN TAIL\n"
+
+
+def run_hook(name: str, arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    hook = FAKE_DIR / name
+    if not hook.is_file() or not os.access(hook, os.X_OK):
+        return 0
+    try:
+        return subprocess.run([str(hook), *arguments]).returncode
+    except OSError:
+        return 126
+
+
+def report_pane(
+    pane: str,
+    source: str,
+    agent: str,
+    state: str,
+    session_id: str,
+    session_path: str,
+) -> None:
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "status").write_text(state + "\n", encoding="utf-8")
+    (directory / "agent").write_text(agent + "\n", encoding="utf-8")
+    (directory / "source").write_text(source + "\n", encoding="utf-8")
+    if session_id:
+        (directory / "session-id").write_text(session_id + "\n", encoding="utf-8")
+    if session_path:
+        (directory / "session-path").write_text(session_path + "\n", encoding="utf-8")
+    (directory / "report.json").write_text(
+        json.dumps(
+            {
+                "source": source,
+                "agent": agent,
+                "state": state,
+                "session_id": session_id,
+                "session_path": session_path,
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    (directory / "reported").touch()
+
+
+def agent_not_found(target: str) -> NoReturn:
+    fail(
+        {"error": {"code": "agent_not_found", "message": f"agent target {target} not found"}},
+        1,
+    )
+
+
+def agent_get(target: str) -> int:
+    assert FAKE_DIR is not None
+    run_hook("on-agent-get", [target])
+    directory = FAKE_DIR / "agents" / target
+    if directory.is_dir():
+        status = read_value(directory / "status", "idle")
+        emit(
+            {
+                "result": {
+                    "agent": {
+                        "agent": "pi",
+                        "agent_status": status,
+                        "pane_id": "p1",
+                        "tab_id": "t1",
+                        "agent_session": {"value": str(directory / "session.jsonl")},
+                    }
+                }
+            }
+        )
+        return 0
+    pane = pane_target(target)
+    if pane is None:
+        agent_not_found(target)
+    status = pane_state(pane)
+    if status is None:
+        agent_not_found(target)
+    emit(
+        {
+            "result": {
+                "agent": {
+                    "agent": pane_agent(pane),
+                    "agent_status": status,
+                    "pane_id": pane,
+                    "tab_id": "w1:t1",
+                }
+            }
+        }
+    )
+    return 0
+
+
+def agent_start(arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    name = arguments[0] if arguments else ""
+    rest = arguments[1:]
+    directory = FAKE_DIR / "agents" / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "status").write_text("idle", encoding="utf-8")
+    (directory / "session.jsonl").write_text("", encoding="utf-8")
+    (directory / "start.args").write_text(
+        f"agent start {name} {' '.join(rest)}\n", encoding="utf-8"
+    )
+    return 0
+
+
+def agent_prompt(arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    target = arguments[0] if arguments else ""
+    text = arguments[1] if len(arguments) > 1 else ""
+    rest = arguments[2:]
+    directory = FAKE_DIR / "agents" / target
+    if not directory.is_dir():
+        fail(
+            {
+                "error": {
+                    "code": "agent_not_ready",
+                    "message": f"agent target {target} is not an active named agent",
+                }
+            },
+            1,
+        )
+    (directory / "last-prompt").write_text(text, encoding="utf-8")
+    (directory / "last-prompt-args").write_text(" ".join(rest) + "\n", encoding="utf-8")
+    count = 1
+    counter = directory / "prompt-count"
+    if counter.is_file():
+        count = int(read_value(counter) or "0") + 1
+    (directory / "prompt-count").write_text(str(count), encoding="utf-8")
+    return run_hook("on-prompt", [target, str(directory / "session.jsonl"), str(count)])
+
+
+def agent_wait(arguments: List[str]) -> int:
+    return run_hook("on-wait", [arguments[0] if arguments else ""])
+
+
+def agent_read(arguments: List[str]) -> int:
+    target = arguments[0] if arguments else ""
+    assert FAKE_DIR is not None
+    pane = None
+    if not (FAKE_DIR / "agents" / target).is_dir():
+        pane = pane_target(target)
+    sys.stdout.write(pane_read(pane) if pane else "SCREEN TAIL\n")
+    return 0
+
+
+def agent_rename(arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    target = arguments[0] if arguments else ""
+    name = arguments[1] if len(arguments) > 1 else ""
+    pane = pane_target(target)
+    if pane is not None:
+        (FAKE_DIR / "aliases").mkdir(parents=True, exist_ok=True)
+        (FAKE_DIR / "aliases" / name).write_text(pane + "\n", encoding="utf-8")
+        (pane_dir(pane) / "alias").write_text(name + "\n", encoding="utf-8")
+    return 0
+
+
+def agent_command(arguments: List[str]) -> int:
+    sub = arguments[0] if arguments else ""
+    rest = arguments[1:]
+    if sub == "get":
+        return agent_get(rest[0] if rest else "")
+    if sub == "start":
+        return agent_start(rest)
+    if sub == "prompt":
+        return agent_prompt(rest)
+    if sub == "wait":
+        return agent_wait(rest)
+    if sub == "read":
+        return agent_read(rest)
+    if sub == "rename":
+        return agent_rename(rest)
+    return 0
+
+
+def pane_get(pane: str) -> int:
+    directory = pane_dir(pane)
+    if pane == "p1" and not directory.is_dir():
+        directory.mkdir(parents=True)
+    if not directory.is_dir() or (directory / "closed").exists():
+        fail({"error": {"code": "pane_not_found", "message": f"pane {pane} not found"}}, 1)
+    emit(
+        {
+            "result": {
+                "pane": {"pane_id": pane, "tab_id": "w1:t1", "workspace_id": "w1"}
+            }
+        }
+    )
+    return 0
+
+
+def pane_process_info(arguments: List[str]) -> int:
+    pane = arguments[1] if len(arguments) > 1 else ""
+    pid = read_value(pane_dir(pane) / "shell-pid") or os.environ.get("FAKE_SHELL_PID", "")
+    value: Any = int(pid) if pid.strip().isdigit() else pid
+    emit({"result": {"process_info": {"pane_id": pane, "shell_pid": value}}})
+    return 0
+
+
+def pane_split(arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    anchor = ""
+    direction = "right"
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        if option == "--pane":
+            anchor = arguments[index + 1] if index + 1 < len(arguments) else ""
+            index += 2
+        elif option == "--direction":
+            direction = arguments[index + 1] if index + 1 < len(arguments) else ""
+            index += 2
+        elif option in ("--cwd", "--ratio", "--env", "--right-click"):
+            index += 2
+        else:
+            index += 1
+    sequence = int(read_value(FAKE_DIR / "pane-seq") or "1") + 1
+    (FAKE_DIR / "pane-seq").write_text(str(sequence), encoding="utf-8")
+    directory = pane_dir(f"p{sequence}")
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = int(read_value(pane_dir(anchor) / "rows") or "52")
+    if direction == "down":
+        rows = rows // 2
+        (pane_dir(anchor) / "rows").write_text(str(rows), encoding="utf-8")
+        (directory / "below").write_text(anchor, encoding="utf-8")
+    (directory / "rows").write_text(str(rows), encoding="utf-8")
+    tab = "w1:t1"
+    tabs = FAKE_DIR / "tabs"
+    if tabs.is_dir():
+        for candidate in sorted(tabs.iterdir()):
+            if anchor and anchor in candidate.read_text(encoding="utf-8").splitlines():
+                with candidate.open("a", encoding="utf-8") as handle:
+                    handle.write(f"p{sequence}\n")
+                tab = candidate.name
+                break
+    emit({"result": {"pane": {"pane_id": f"p{sequence}", "tab_id": tab}}})
+    return 0
+
+
+def pane_list(_arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    tabs = FAKE_DIR / "tabs"
+    if tabs.is_dir():
+        panes: List[dict[str, Any]] = []
+        for candidate in sorted(tabs.iterdir()):
+            for listed in candidate.read_text(encoding="utf-8").splitlines():
+                if not listed:
+                    continue
+                if (pane_dir(listed) / "closed").exists():
+                    continue
+                rows = read_value(pane_dir(listed) / "rows") or "52"
+                panes.append(
+                    {
+                        "pane_id": listed,
+                        "tab_id": candidate.name,
+                        "scroll": {"viewport_rows": int(rows)},
+                    }
+                )
+        emit({"result": {"panes": panes}})
+        return 0
+    emit({"result": {"panes": [{"pane_id": "p1", "tab_id": "w1:t1"}]}})
+    return 0
+
+
+def pane_run(arguments: List[str]) -> int:
+    pane = arguments[0] if arguments else ""
+    command = arguments[1] if len(arguments) > 1 else ""
+    extra = arguments[2:]
+    if extra:
+        command += " " + " ".join(extra)
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "run").write_text(command, encoding="utf-8")
+    code = run_hook("on-pane-run", [pane, command])
+    if code != 0:
+        return code
+    if not (directory / "fail-ready").exists():
+        (directory / "ready").touch()
+    return 0
+
+
+def pane_wait_output(arguments: List[str]) -> int:
+    pane = ""
+    match = ""
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        if option == "--match":
+            match = arguments[index + 1] if index + 1 < len(arguments) else ""
+            index += 2
+        elif option in ("--regex", "--source", "--lines", "--timeout"):
+            index += 2
+        elif option == "--raw":
+            index += 1
+        else:
+            pane = option
+            index += 1
+    if match != "Type a prompt":
+        return 1
+    directory = pane_dir(pane)
+    if not directory.is_dir() or not (directory / "ready").exists():
+        return 1
+    if (directory / "fail-ready").exists():
+        return 1
+    return 0
+
+
+def pane_send_text(arguments: List[str]) -> int:
+    pane = arguments[0] if arguments else ""
+    text = arguments[1] if len(arguments) > 1 else ""
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    count = int(read_value(directory / "send-count") or "0") + 1
+    (directory / "send-count").write_text(str(count), encoding="utf-8")
+    (directory / f"send-text-{count}").write_text(text, encoding="utf-8")
+    (directory / "send-text").write_text(text, encoding="utf-8")
+    return 0
+
+
+def pane_send_keys(arguments: List[str]) -> int:
+    pane = arguments[0] if arguments else ""
+    keys = arguments[1:]
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "send-keys").write_text(" ".join(keys) + "\n", encoding="utf-8")
+    for key in keys:
+        if key == "enter":
+            code = run_hook("on-enter", [pane])
+            if code != 0:
+                return code
+    return 0
+
+
+def pane_report_agent(arguments: List[str]) -> int:
+    pane = ""
+    source = ""
+    agent = ""
+    state = ""
+    session_id = ""
+    session_path = ""
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        value = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if option == "--source":
+            source = value
+            index += 2
+        elif option == "--agent":
+            agent = value
+            index += 2
+        elif option == "--state":
+            state = value
+            index += 2
+        elif option == "--agent-session-id":
+            session_id = value
+            index += 2
+        elif option == "--agent-session-path":
+            session_path = value
+            index += 2
+        elif option in ("--message", "--seq"):
+            index += 2
+        elif option == "--":
+            index += 1
+        else:
+            pane = option
+            index += 1
+    if not pane:
+        return 2
+    report_pane(pane, source, agent, state, session_id, session_path)
+    return 0
+
+
+def pane_report_agent_session(arguments: List[str]) -> int:
+    pane = ""
+    session_id = ""
+    session_path = ""
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        value = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if option in ("--source", "--agent"):
+            index += 2
+        elif option == "--agent-session-id":
+            session_id = value
+            index += 2
+        elif option == "--agent-session-path":
+            session_path = value
+            index += 2
+        elif option in ("--session-start-source", "--seq"):
+            index += 2
+        else:
+            pane = option
+            index += 1
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    if session_id:
+        (directory / "session-id").write_text(session_id + "\n", encoding="utf-8")
+    if session_path:
+        (directory / "session-path").write_text(session_path + "\n", encoding="utf-8")
+    return 0
+
+
+def pane_release_agent(arguments: List[str]) -> int:
+    pane = ""
+    index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        if option in ("--source", "--agent"):
+            index += 2
+        elif option == "--seq":
+            index += 2
+        else:
+            pane = option
+            index += 1
+    if not pane:
+        return 2
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "released").touch()
+    return 0
+
+
+def pane_close(pane: str) -> int:
+    directory = pane_dir(pane)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "closed").touch()
+    above = read_value(directory / "below")
+    if above:
+        rows = int(read_value(pane_dir(above) / "rows") or "0")
+        (pane_dir(above) / "rows").write_text(str(rows * 2), encoding="utf-8")
+    return 0
+
+
+def pane_command(arguments: List[str]) -> int:
+    sub = arguments[0] if arguments else ""
+    rest = arguments[1:]
+    if sub == "get":
+        return pane_get(rest[0] if rest else "")
+    if sub == "process-info":
+        return pane_process_info(rest)
+    if sub == "split":
+        return pane_split(rest)
+    if sub == "list":
+        return pane_list(rest)
+    if sub == "read":
+        sys.stdout.write(pane_read(rest[0] if rest else ""))
+        return 0
+    if sub == "run":
+        return pane_run(rest)
+    if sub == "wait-output":
+        return pane_wait_output(rest)
+    if sub == "send-text":
+        return pane_send_text(rest)
+    if sub == "send-keys":
+        return pane_send_keys(rest)
+    if sub == "report-agent":
+        return pane_report_agent(rest)
+    if sub == "report-agent-session":
+        return pane_report_agent_session(rest)
+    if sub == "release-agent":
+        return pane_release_agent(rest)
+    if sub == "close":
+        return pane_close(rest[0] if rest else "")
+    return 0
+
+
+def tab_command(arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    sub = arguments[0] if arguments else ""
+    if sub == "create":
+        workspace = "w1"
+        index = 1
+        while index < len(arguments):
+            if arguments[index] == "--workspace":
+                workspace = arguments[index + 1] if index + 1 < len(arguments) else ""
+                index += 2
+            else:
+                index += 1
+        sequence = 1
+        counter = FAKE_DIR / "pane-seq"
+        if counter.is_file():
+            sequence = int(read_value(counter) or "0") + 1
+        counter.write_text(str(sequence), encoding="utf-8")
+        pane_dir(f"p{sequence}").mkdir(parents=True, exist_ok=True)
+        tabs = FAKE_DIR / "tabs"
+        tabs.mkdir(parents=True, exist_ok=True)
+        count = len(list(tabs.glob(f"{workspace}:t*")))
+        tab = f"{workspace}:t{count + 1}"
+        (tabs / tab).write_text(f"p{sequence}\n", encoding="utf-8")
+        emit(
+            {
+                "result": {
+                    "tab": {"tab_id": tab},
+                    "root_pane": {"pane_id": f"p{sequence}"},
+                }
+            }
+        )
+        return 0
+    if sub == "get":
+        emit({"result": {"tab": {"pane_count": 1}}})
+        return 0
+    return 0
+
+
+def workspace_command(arguments: List[str]) -> int:
+    assert FAKE_DIR is not None
+    if arguments and arguments[0] == "list":
+        listing = FAKE_DIR / "workspaces.json"
+        if listing.is_file():
+            sys.stdout.write(listing.read_text(encoding="utf-8"))
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    log_call(argv)
+    if not argv:
+        return 0
+    command, rest = argv[0], argv[1:]
+    if command == "agent":
+        return agent_command(rest)
+    if command == "pane":
+        return pane_command(rest)
+    if command == "tab":
+        return tab_command(rest)
+    if command == "workspace":
+        return workspace_command(rest)
+    return 0
+
+
+if __name__ == "__main__":
+    if FAKE_DIR is None:
+        sys.stderr.write("herdr: FAKE_DIR is not set\n")
+        raise SystemExit(1)
+    FAKE_DIR.mkdir(parents=True, exist_ok=True)
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import herdr
+from .verify import Claims
+
+INTEGER = re.compile(r"-?[0-9]+")
+
+
+def _read(run_dir: Path, name: str, suffix: str, default: str = "") -> str:
+    try:
+        return (run_dir / f"{name}.{suffix}").read_text(encoding="utf-8").rstrip("\n")
+    except OSError:
+        return default
+
+
+def _lines(run_dir: Path, name: str, suffix: str) -> list[str]:
+    try:
+        target = run_dir / f"{name}.{suffix}"
+        if suffix in ("scope", "changed", "outside"):
+            with target.open(encoding="utf-8", errors="replace", newline="\n") as handle:
+                return [line.removesuffix("\n") for line in handle]
+        return target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+
+def _timestamp(now: datetime | None) -> str:
+    moment = datetime.now().astimezone() if now is None else now
+    return moment.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _project(cwd: str) -> str:
+    return str(herdr.git_toplevel(cwd) or cwd)
+
+
+def _brief(out: str) -> str:
+    if not out:
+        return ""
+    if out.endswith(".md"):
+        return f"{out[:-3]}.brief"
+    return f"{out}.brief"
+
+
+def _red_exit(run_dir: Path, name: str) -> int | None:
+    value = _read(run_dir, name, "red-exit").strip()
+    return int(value) if INTEGER.fullmatch(value) else None
+
+
+def _claims(claims: Claims | Mapping[str, int] | None) -> dict[str, int] | None:
+    if claims is None:
+        return None
+    if isinstance(claims, Claims):
+        return claims.as_dict()
+    return {str(key): int(value) for key, value in claims.items()}
+
+
+def _status(reply: str) -> str:
+    for line in reply.splitlines():
+        if "STATUS" in line:
+            return line
+    return ""
+
+
+def _append(path: Path, event: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(dict(event), separators=(",", ":"), ensure_ascii=False) + "\n")
+
+
+def journal_ask(
+    name: str,
+    claims: Claims | Mapping[str, int] | None,
+    *,
+    run_dir: str | Path,
+    run_root: str | Path | None = None,
+    reply: str = "",
+    ctx: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    directory = Path(run_dir)
+    root = Path(run_root) if run_root is not None else directory.parent
+    out = _read(directory, name, "out")
+    cwd = _read(directory, name, "cwd") or str(Path.cwd())
+    role = _read(directory, name, "role", "unknown") or "unknown"
+    agent = _read(directory, name, "agent", "pi") or "pi"
+    model = _read(directory, name, "model", f"{agent} default") or f"{agent} default"
+    autofix = _read(directory, name, "autofix")
+    event: dict[str, Any] = {
+        "event": "ask",
+        "ts": _timestamp(now),
+        "project": _project(cwd),
+        "name": name,
+        "role": role,
+        "agent": agent,
+        "model": model,
+        "models": [*_lines(directory, name, "tried"), model],
+        "fallback_errors": _lines(directory, name, "tried-errors"),
+        "status": _status(reply),
+        "autofix": int(autofix) if autofix.isdigit() else 0,
+        "head": _read(directory, name, "head"),
+        "base": _read(directory, name, "base"),
+        "check": _read(directory, name, "check"),
+        "check_exit": _read(directory, name, "check-exit"),
+        "scope": _lines(directory, name, "scope"),
+        "changed": _lines(directory, name, "changed"),
+        "outside_scope": _lines(directory, name, "outside"),
+        "concurrent": _lines(directory, name, "concurrent"),
+        "ctx": ctx,
+        "brief": _brief(out),
+        "payload": out,
+        "claims": _claims(claims),
+        "red_exit": _red_exit(directory, name),
+    }
+    _append(root / "journal.jsonl", event)
+    return event
+
+
+def journal_note(
+    name: str,
+    text: str,
+    *,
+    run_dir: str | Path,
+    run_root: str | Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    directory = Path(run_dir)
+    root = Path(run_root) if run_root is not None else directory.parent
+    out = _read(directory, name, "out")
+    cwd = _read(directory, name, "cwd") or str(Path.cwd())
+    role = _read(directory, name, "role", "unknown") or "unknown"
+    agent = _read(directory, name, "agent", "pi") or "pi"
+    model = _read(directory, name, "model", f"{agent} default") or f"{agent} default"
+    event: dict[str, Any] = {
+        "event": "note",
+        "ts": _timestamp(now),
+        "project": _project(cwd),
+        "name": name,
+        "role": role,
+        "agent": agent,
+        "model": model,
+        "brief": _brief(out),
+        "text": text,
+    }
+    _append(root / "journal.jsonl", event)
+    return event

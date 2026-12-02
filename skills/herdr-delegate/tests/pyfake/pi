@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Fake pi CLI for the hd test suite; answers --list-models from $FAKE_DIR.
+
+The model catalog is one "provider model" pair per line in
+$FAKE_DIR/pi-models, defaulting to "prov m1".
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import List
+
+FAKE_DIR = Path(os.environ["FAKE_DIR"]) if os.environ.get("FAKE_DIR") else None
+HEADER = "provider  model  context  max-out  thinking  images"
+
+
+def main(argv: List[str]) -> int:
+    assert FAKE_DIR is not None
+    with (FAKE_DIR / "pi.calls").open("a", encoding="utf-8") as handle:
+        handle.write(" ".join(argv) + "\n")
+    if "--list-models" not in argv:
+        sys.stderr.write(f"fake pi: unsupported call: {' '.join(argv)}\n")
+        return 2
+    sys.stdout.write(HEADER + "\n")
+    catalog = FAKE_DIR / "pi-models"
+    if catalog.is_file():
+        for line in catalog.read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            provider = fields[0] if fields else ""
+            model = fields[1] if len(fields) > 1 else ""
+            sys.stdout.write(f"{provider}  {model}  1M  64K  yes  yes\n")
+    else:
+        sys.stdout.write("prov  m1  1M  64K  yes  yes\n")
+    return 0
+
+
+if __name__ == "__main__":
+    if FAKE_DIR is None:
+        sys.stderr.write("pi: FAKE_DIR is not set\n")
+        raise SystemExit(1)
+    FAKE_DIR.mkdir(parents=True, exist_ok=True)
+    raise SystemExit(main(sys.argv[1:]))

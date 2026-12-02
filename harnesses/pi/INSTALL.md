@@ -54,9 +54,9 @@ For each target JSON file:
 - If the file does not exist yet, create its parent directory and write the chosen JSON directly (no backup needed).
 - If the file exists, copy it to `<file>.bak-llstack` only when `<file>.bak-llstack` does not already exist (so repeat runs never overwrite the original pre-install backup).
 - Merge into existing JSON: keep untouched keys; append to flat string lists (like `defaultTools`) without duplicates; replace an approved MCP server entry (`mcpServers.<name>`) as a unit so `args` arrays are not concatenated with an older version.
-- Confirm `jq empty <file>` succeeds.
+- Confirm the actual target you touched parses: assign its path to `file` (quote it if the path has spaces), then run `python3 -m json.tool "$file" >/dev/null` and expect exit 0.
 
-Done when every touched JSON file passes `jq empty` and reads back with the chosen keys.
+Done when every touched JSON file parses with `python3 -m json.tool` and reads back with the chosen keys.
 
 ## 5. Rules and providers
 

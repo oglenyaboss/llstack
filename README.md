@@ -48,11 +48,11 @@ By hand: clone the repo, link `skills/<name>` into `~/.agents/skills/` (or your 
 ## Tests
 
 ```sh
-bash skills/herdr-delegate/tests/run.sh
-node --test skills/pr-risk/tests/risk.test.mjs
+just check
+uv run pytest -n auto
 ```
 
-`hd` runs against a fake `herdr`, so neither suite needs Herdr, a model or the network. CI runs both on Linux and macOS.
+`just check` runs formatting, lint, strict type checking and every test. `hd` runs against a fake `herdr` in `skills/herdr-delegate/tests/pyfake/`, so the tests need no Herdr, no model and no network. CI runs them on Linux and macOS, on Python 3.9 and 3.13.
 
 ## Credits
 

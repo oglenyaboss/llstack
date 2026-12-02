@@ -27,8 +27,22 @@ The tested source bundle runs under Node 24.14.0. Keep its adjacent runtime file
 
 ```sh
 personal="${ZCODE_PERSONAL_PROVIDER_CONFIG_FILE:-${ZCODE_DATA_BASE_DIR:-$HOME}/.zcode/v2/provider_config.json}"
-jq '{providerId: .config.defaultModelSelection.providerId, modelId: .config.defaultModelSelection.modelId}' "$personal"
+python3 -c 'import json, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        selection = json.load(handle)["config"]["defaultModelSelection"]
+    provider = selection["providerId"]
+    model = selection["modelId"]
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit("provider file: missing or invalid defaultModelSelection")
+if not isinstance(provider, str) or not isinstance(model, str) or not provider or not model:
+    sys.exit("provider file: missing or invalid defaultModelSelection")
+print(json.dumps({"providerId": provider, "modelId": model}))
+' "$personal"
 ```
+
+The command prints only those two fields. When the file is missing or malformed, or the selection is missing, it exits nonzero with a one-line error and never prints the config or its keys.
 
 The model comes from the slot in hd's config; `hd` copies the whole provider file, including its API key. `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` overrides the source path. Keep keys in that file only: do not put them in hd's config, examples, or a brief. A failed spawn names the missing path or model, never the file's contents.
 
@@ -68,6 +82,6 @@ The pane is a normal persistent ZCode TUI. Use it by hand between asks, with `/`
 - **Private profile.** Each agent gets its own `HOME`, `USERPROFILE`, `ZCODE_DATA_BASE_DIR`, session DB, logs, and runtime config under `${XDG_CACHE_HOME:-$HOME/.cache}/herdr-delegate`. User-home tools, plugins, skills, MCP servers, credentials, and caches are not inherited. `hd` enables only its own user hooks; it does not write project config, ask for project hook trust, or change your global ZCode config.
 - **API keys only.** `hd` supports API-key personal providers copied from the file above. An account login or OAuth credentials are not migrated into the private profile; use pi when the task needs that account.
 - **Read-only is an instruction.** A scout and a reviewer lose `ApplyPatch`; a researcher also loses `Edit` and `Bash`. Those are not a security sandbox; `--mode yolo` grants broad tool permissions.
-- **Context size comes from the session DB.** `hd` reads the latest positive `model_usage.input_tokens` from the agent's `db/db.sqlite` with `sqlite3` and shows it as `ctx=`; without the DB, a positive row, or `sqlite3` it leaves `ctx=` empty rather than inventing a number.
+- **Context size comes from the session DB.** `hd` reads the latest positive `model_usage.input_tokens` from the agent's `db/db.sqlite` with Python's standard library and shows it as `ctx=`; without the DB or a positive row, it leaves `ctx=` empty rather than inventing a number.
 - **Sessions stay with the agent.** `hd resume` restores this agent's private profile and stored session; `--session` applies only to that stored hook log, and cross-agent session import is not supported.
 - **Version-sensitive signals.** Turn completion and provider failures arrive in ZCode's JSONL turn log (`turn.completed` / `turn.failed`), verified on CLI 0.17.1. `hd` retries a failed turn once, then returns `STATUS: provider_error`; a cancelled turn returns `STATUS: cancelled` without a retry, and a completed turn without a full `Stop.responseText` returns `STATUS: no_reply`. The failure names a diagnostics path, not the raw log or API response. Re-check these paths after a CLI upgrade.

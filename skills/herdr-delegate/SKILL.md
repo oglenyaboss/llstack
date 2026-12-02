@@ -106,7 +106,7 @@ These are documented limits, not security boundaries. Hand a brief to an agent o
 
 ## Requirements
 
-`bash` 4.4+, `jq`, `git` 2.31+, and `timeout` or `gtimeout` from GNU coreutils; on macOS, `brew install bash coreutils jq`. Herdr, with the lead running inside a pane (`HERDR_ENV=1`), and any Herdr integration its executor needs. An executor on `PATH`: pi (every role), Codex (scouts, reviewers and workers), or ZCode (every role after [its one-time setup](executors/zcode.md)). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real Herdr panes have been on Linux.
+`python3` 3.9+, `bash` (for each brief's Check, red, and Scope matching), and `git` 2.31+. Herdr, with the lead running inside a pane (`HERDR_ENV=1`), and any Herdr integration its executor needs. An executor on `PATH`: pi (every role), Codex (scouts, reviewers and workers), or ZCode (every role after [its one-time setup](executors/zcode.md)). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real Herdr panes have been on Linux.
 
 The harness, model and thinking come from the [config file](#configuration); `PI_CODING_AGENT_DIR` points at pi's agent directory. For ZCode, the model is `providerId/modelId`, thinking needs model support, and provider keys stay in its personal config; [executors/zcode.md](executors/zcode.md) has its private profile and limits. Per agent: `hd spawn <name> <slot> --agent codex --model M --thinking T --cwd DIR`.
 
@@ -137,7 +137,8 @@ The harness, model and thinking come from the [config file](#configuration); `PI
 ## Tests
 
 ```
-bash skills/herdr-delegate/tests/run.sh
+just check
+uv run pytest -n auto
 ```
 
-The suite runs `hd` against a fake `herdr` in `tests/fake/`, with its own cache dir and git repository per case. It needs no Herdr, no model, and no network.
+The suite runs `hd` against a fake `herdr` in `tests/pyfake/`, with its own cache dir and git repository per case. It needs no Herdr, no model, and no network.
