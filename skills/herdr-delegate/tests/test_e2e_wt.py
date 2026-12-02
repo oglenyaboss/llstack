@@ -60,6 +60,43 @@ def test_spawn_named_worktree_after_move(hd_env: HdEnv) -> None:
     assert hd_env.hd("spawn", "w4", "worker", "--wt", "failed-wt").returncode == 1
 
 
+@pytest.mark.parametrize("mode", ["--wt", "--cwd"])
+def test_spawn_reused_previous_worktree_path(hd_env: HdEnv, mode: str) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    old = Path(created.output.strip())
+    moved = hd_env.root / "moved"
+    assert hd_env.git("worktree", "move", str(old), str(moved)).returncode == 0
+    listed = hd_env.hd("wt", "ls")
+    assert listed.returncode == 0, listed.output
+    assert str(old) in registry(hd_env, "feat-a")["previous_paths"]
+    created = hd_env.hd("wt", "create", "feat-b", "--path", str(old))
+    assert created.returncode == 0, created.output
+    assert registry(hd_env, "feat-b")["slot"] == 2
+    spawned = hd_env.hd("spawn", "w1", "worker", mode, "feat-b" if mode == "--wt" else str(old))
+    assert spawned.returncode == 0, spawned.output
+    call = hd_env.calls_matching("tab", "create")[-1]
+    values = [call[i + 1] for i, value in enumerate(call) if value == "--env"]
+    assert set(values) >= {
+        f"HD_MAIN_ROOT={hd_env.repo.resolve()}",
+        f"HD_WORKTREE_PATH={old}",
+        "HD_WORKTREE_NAME=feat-b",
+        "HD_WORKTREE_BRANCH=feat-b",
+        "HD_WORKTREE_SLOT=2",
+    }
+
+
+def test_cwd_unmarked_current_path_refuses_spawn(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    root = Path(created.output.strip())
+    assert hd_env.git("worktree", "remove", str(root)).returncode == 0
+    assert hd_env.git("worktree", "add", "-b", "replacement", str(root)).returncode == 0
+    result = hd_env.hd("spawn", "w1", "worker", "--cwd", str(root))
+    assert result.returncode == 1 and "identity" in result.output
+    assert root.is_dir()
+
+
 def test_worktree_named_admission_identity_and_busy(hd_env: HdEnv) -> None:
     created = hd_env.hd("wt", "create", "feat-a")
     assert created.returncode == 0, created.output
@@ -308,6 +345,73 @@ def test_create_overlap_and_concurrent_slots(hd_env: HdEnv) -> None:
     first_result = hd_env.collected(first)
     assert first_result.returncode == 0, first_result.output
     assert {registry(hd_env, "feat-a")["slot"], registry(hd_env, "feat-b")["slot"]} == {1, 2}
+
+
+def test_nested_repo_spawn_placement_blocks_remove(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    root = Path(created.output.strip())
+    assert hd_env.git("init", "nested", cwd=root).returncode == 0
+    entered, gate = hd_env.root / "entered", hd_env.root / "gate"
+    hd_env.write_hook(
+        "on-tab-create", f'touch "{entered}"\nwhile [ ! -e "{gate}" ]; do sleep 0.02; done\n'
+    )
+    process = hd_env.popen("spawn", "w1", "worker", "--cwd", str(root / "nested"))
+    try:
+        wait_for_file(entered)
+        refused = hd_env.hd("wt", "rm", "feat-a", "--force")
+        assert refused.returncode == 1 and "busy" in refused.output
+    finally:
+        gate.touch()
+    result = hd_env.collected(process)
+    assert result.returncode == 0, result.output
+    call = hd_env.calls_matching("tab", "create")[-1]
+    values = [call[i + 1] for i, value in enumerate(call) if value == "--env"]
+    assert set(values) >= {
+        f"HD_MAIN_ROOT={hd_env.repo.resolve()}",
+        f"HD_WORKTREE_PATH={root}",
+        "HD_WORKTREE_NAME=feat-a",
+        "HD_WORKTREE_BRANCH=feat-a",
+        "HD_WORKTREE_SLOT=1",
+    }
+
+
+def test_named_nested_worktree_locks_outer(hd_env: HdEnv) -> None:
+    outer = hd_env.hd("wt", "create", "outer")
+    assert outer.returncode == 0, outer.output
+    root = Path(outer.output.strip())
+    inner = hd_env.hd("wt", "create", "inner", "--path", str(root / "inner"))
+    assert inner.returncode == 0, inner.output
+    lock_path = hd_env.repo / ".git/hd-wt/outer.flock"
+    with lock_path.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = hd_env.hd("spawn", "w1", "worker", "--wt", "inner")
+        assert refused.returncode == 1 and "busy" in refused.output
+    spawned = hd_env.hd("spawn", "w1", "worker", "--wt", "inner")
+    assert spawned.returncode == 0, spawned.output
+
+
+def test_unmarked_provisional_manual_recovery(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    path = Path(created.output.strip())
+    metadata = hd_env.repo / ".git/hd-wt/feat-a.json"
+    entry = json.loads(metadata.read_text())
+    Path(entry["git_dir"], "hd-wt-id").unlink()
+    entry.update(status="creating", git_dir=None)
+    metadata.write_text(json.dumps(entry))
+    original = metadata.read_bytes()
+    for args in (("wt", "setup", "feat-a"), ("wt", "rm", "feat-a", "--force")):
+        result = hd_env.hd(*args)
+        assert result.returncode == 1
+        assert str(path) in result.output and "git worktree remove" in result.output
+        assert "hd wt rm feat-a --force" in result.output
+        assert path.is_dir() and metadata.read_bytes() == original
+    assert hd_env.git("worktree", "remove", str(path)).returncode == 0
+    assert hd_env.hd("wt", "rm", "feat-a", "--force").returncode == 0
+    next_create = hd_env.hd("wt", "create", "feat-b")
+    assert next_create.returncode == 0, next_create.output
+    assert registry(hd_env, "feat-b")["slot"] == 1
 
 
 def test_spawn_placement_blocks_remove(hd_env: HdEnv) -> None:

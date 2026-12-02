@@ -55,6 +55,8 @@ Use `hd wt create <name>` to create a managed worktree, `hd wt setup <name>` to 
 
 The optional `.llstack/wt-setup` and `.llstack/wt-teardown` hooks run the selected worktree's code with your permissions; use them only with trusted branches. Update them when dependencies, environment, code generation, or test services change. `hd wt create --no-setup` skips setup. Forced removal after teardown failure can leave external resources behind.
 
+If an interrupted create left an unmarked registered checkout, setup and removal refuse it. Inspect the reported canonical checkout; only if you verify it is the intended checkout, remove it with `git worktree remove <path>` without force, then run `hd wt rm <name> --force` to clear the provisional slot.
+
 Ordinary unmanaged worktrees remain supported: create them with `git worktree add` or `herdr worktree create`, then use `hd spawn <name> worker --cwd <dir>`.
 
 ## Briefs in hd

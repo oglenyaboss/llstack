@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -71,17 +71,14 @@ def current_branch(directory: str | Path) -> str:
 
 
 def worktree_env(directory: str | Path = ".") -> dict[str, str]:
-    found = resolve_worktree(directory)
-    if found is None:
+    found = _enclosing_worktrees(directory)
+    if not found:
         return {}
-    _, entry = found
-    if entry["status"] != "ready" or _identity(_git_dir(directory)) != entry["id"]:
+    _, entry, root = found[0]
+    if entry["status"] != "ready" or _identity(_git_dir(root)) != entry["id"]:
         return {}
-    top = git_toplevel(directory)
-    if top is None:
-        return {}
-    main, _ = main_root_and_common_dir(directory)
-    return hook_env(main, {**entry, "path": os.path.realpath(top)})
+    main, _ = main_root_and_common_dir(root)
+    return hook_env(main, {**entry, "path": str(root)})
 
 
 def hook_env(main: Path, entry: dict[str, Any]) -> dict[str, str]:
@@ -530,9 +527,10 @@ def cmd_setup(name: str) -> str:
             raise HdError(f"unknown worktree {name}")
         if entry["status"] not in ("ready", "setup_failed", "creating"):
             raise HdError(f"worktree {name} cannot be set up while removing")
-        match = _active(worktrees(main)).get(entry["id"])
+        rows = worktrees(main)
+        match = _active(rows).get(entry["id"])
         if not match:
-            raise HdError(f"worktree {name} identity mismatch")
+            raise _identity_error(entry, rows)
         if entry["path"] != match[0]:
             entry["previous_paths"] = list(
                 dict.fromkeys([*entry.get("previous_paths", []), entry["path"]])
@@ -692,7 +690,7 @@ def cmd_rm(name: str, *, force: bool, delete_branch: bool, client: HerdrClient) 
         ):
             path = entry["path"]
         else:
-            raise HdError(f"worktree {name} identity mismatch")
+            raise _identity_error(entry, rows)
         owners = agents(entry, client)
         if owners:
             raise HdError(
@@ -757,26 +755,56 @@ def cmd_rm(name: str, *, force: bool, delete_branch: bool, client: HerdrClient) 
         lock.release()
 
 
-def resolve_worktree(cwd: str | Path) -> tuple[Path, dict[str, Any]] | None:
-    directory = Path(cwd)
+def _identity_error(entry: dict[str, Any], rows: list[dict[str, str]]) -> HdError:
+    path = entry["path"]
+    if (
+        entry["status"] == "creating"
+        and entry.get("git_dir") is None
+        and any(os.path.realpath(row["worktree"]) == path for row in rows)
+        and not _identity(_git_dir(path))
+    ):
+        return HdError(
+            f"worktree {entry['name']} identity mismatch: inspect canonical checkout {path}; "
+            "only if verified as the intended checkout, remove it with git worktree remove "
+            f"(without force), then run hd wt rm {entry['name']} --force"
+        )
+    return HdError(f"worktree {entry['name']} identity mismatch")
+
+
+def _enclosing_worktrees(cwd: str | Path) -> list[tuple[Path, dict[str, Any], Path]]:
+    directory = Path(os.path.realpath(cwd))
     if not directory.is_dir():
-        return None
-    result = git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if result.returncode:
-        return None
-    common = Path(os.path.realpath(result.stdout.strip()))
-    entries = _entries(common)
-    token = _identity(_git_dir(directory))
-    for entry in entries:
-        if token and token == entry["id"]:
-            return common, entry
-    for entry in entries:
-        if any(
-            _inside(str(directory), path)
-            for path in [entry["path"], *entry.get("previous_paths", [])]
-        ):
-            return common, entry
-    return None
+        return []
+    found: list[tuple[Path, dict[str, Any], Path]] = []
+    seen: set[tuple[Path, str]] = set()
+    while True:
+        top = git_toplevel(directory)
+        if top is None:
+            break
+        root = Path(os.path.realpath(top))
+        result = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if result.returncode:
+            break
+        common = Path(os.path.realpath(result.stdout.strip()))
+        token = _identity(_git_dir(root))
+        entries = _entries(common)
+        matches = [entry for entry in entries if token and token == entry["id"]]
+        if not matches:
+            matches = [entry for entry in entries if str(root) == entry["path"]]
+        for entry in matches:
+            key = (common, entry["name"])
+            if key not in seen:
+                found.append((common, entry, root))
+                seen.add(key)
+        if root == root.parent:
+            break
+        directory = root.parent
+    return found
+
+
+def resolve_worktree(cwd: str | Path) -> tuple[Path, dict[str, Any]] | None:
+    found = _enclosing_worktrees(cwd)
+    return (found[0][0], found[0][1]) if found else None
 
 
 @contextmanager
@@ -791,30 +819,34 @@ def named_admission(name: str) -> Iterator[str]:
         match = _active(worktrees(main)).get(entry["id"])
         if entry["status"] != "ready" or not match:
             raise HdError(f"worktree {name} is not ready or identity changed")
-        yield match[0]
+        with _admission(match[0], skip=(common, name)):
+            yield match[0]
     finally:
         lock.release()
 
 
 @contextmanager
+def _admission(cwd: str | Path, skip: tuple[Path, str] | None = None) -> Iterator[None]:
+    found = _enclosing_worktrees(cwd)
+    with ExitStack() as stack:
+        for common, before, root in found:
+            if (common, before["name"]) == skip:
+                continue
+            lock = entry_lock(common, before["name"])
+            lock.acquire()
+            stack.callback(lock.release)
+            entry = load_entry(common, before["name"])
+            if (
+                not entry
+                or entry["id"] != before["id"]
+                or entry["status"] != "ready"
+                or _identity(_git_dir(root)) != entry["id"]
+            ):
+                raise HdError(f"worktree {before['name']} is not ready or identity changed")
+        yield
+
+
+@contextmanager
 def admission(cwd: str | Path) -> Iterator[None]:
-    found = resolve_worktree(cwd)
-    if found is None:
+    with _admission(cwd):
         yield
-        return
-    common, before = found
-    lock = entry_lock(common, before["name"])
-    lock.acquire()
-    try:
-        entry = load_entry(common, before["name"])
-        gd = _git_dir(cwd)
-        if (
-            not entry
-            or entry["id"] != before["id"]
-            or entry["status"] != "ready"
-            or _identity(gd) != entry["id"]
-        ):
-            raise HdError(f"worktree {before['name']} is not ready or identity changed")
-        yield
-    finally:
-        lock.release()
