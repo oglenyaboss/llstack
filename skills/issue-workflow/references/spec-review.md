@@ -19,7 +19,7 @@ An independent skeptic (`skeptic` slot in `hd`, a fresh session on a strong mode
 Every spec-review brief asks the skeptic to disprove the set along five axes:
 
 1. **Code reality at `BASE_SHA`:** factual claims, line citations, schemas, configs, or infra assumptions that contradict the pinned commit.
-2. **Cross-ticket seams and runtime hazards:** missing ownership between children, dependency cycles, lifetimes, concurrency/restart races, or broken handoffs across PRs.
+2. **Cross-ticket seams, DAG waves, and runtime hazards:** missing ownership between children, dependency cycles, lifetimes, concurrency/restart races, broken handoffs across PRs, and — for multi-wave epics — overlapping `Scope` or hidden semantic coupling between parallel siblings, missing seam owner, or drift between the epic container's Mermaid DAG and native `blocked_by` edges.
 3. **Hidden owner decisions:** user-visible behaviors, product policies, or defaults silently invented by the author where a worker would have to guess (these belong in `needs-info`).
 4. **Leaky `Acceptance`:** cases that do not prove a Requirement, allow a tautological/fake pass, or omit a failure mode named in `Traps`.
 5. **Risk tier and `Scope`:** wrong expected risk tier against `.github/risk-tiers.yml`, missing files in `Scope`, or a ticket larger than `m` that needs a split.
@@ -39,7 +39,7 @@ Context:
 
 Audit axes:
 1. Contradictions with the codebase or infra at `<sha>` (cite `path:line` verbatim).
-2. Unclosed cross-ticket seams, lifetimes, restart/concurrency races, or dependency errors.
+2. Unclosed cross-ticket seams, lifetimes, restart/concurrency races, dependency errors, or parallel-wave flaws (sibling `Scope`/semantic overlap, missing seam owner, Mermaid DAG ↔ `blocked_by` mismatch).
 3. Unstated owner decisions hidden inside `ready-for-agent` candidates (flag for `needs-info`).
 4. `Acceptance` gaps: cases that fail to prove an `R` or allow a fake pass.
 5. Wrong expected risk tier, incomplete `Scope`, or size > `m` needing a split.
