@@ -4,10 +4,11 @@
     python3 <skill dir>/scripts/review_pack.py [--base <ref>] [--config <path>]
         [--out <path>] [--spec <path>] [--max-diff-lines <N>] [--help]
 
-The diff is always taken against `git merge-base HEAD <base>` so that staged and
-working-tree edits are included. Noisy and generated files are listed but never
-lined out in the diff or used for impact searches. Exit codes: 0 on success,
-1 on runtime/git errors, 2 on usage errors.
+The diff is always taken against `git merge-base HEAD <base>` using the
+committed branch snapshot (`<merge_base>...HEAD`); working-tree edits are
+ignored. Noisy and generated files are listed but never lined out in the diff
+or used for impact searches. Exit codes: 0 on success, 1 on runtime/git errors,
+2 on usage errors.
 """
 
 from __future__ import annotations
@@ -29,7 +30,6 @@ from risk import (  # noqa: E402
     TIERS_FILE,
     Classification,
     GitError,
-    changed_files,
     classify,
     load_tiers,
     project_root,
@@ -38,7 +38,7 @@ from risk import (  # noqa: E402
 USAGE = f"""usage: python3 review_pack.py [--base <ref>] [--config <path>] [--out <path>]
                                [--spec <path>] [--max-diff-lines <N>] [--help]
 
-  --base <ref>          ref to compare the working tree against (default: origin/HEAD)
+  --base <ref>          ref to compare HEAD against (default: origin/HEAD)
   --config <path>       tier table; a relative path is read from the project root
                         (default: {TIERS_FILE})
   --out <path>          write the pack to this file instead of stdout
@@ -110,6 +110,7 @@ IMPACT_LINE_CAP = 120
 DOC_LINE_CAP = 40
 RECURRING_INLINE_LIMIT = 120
 SPEC_INLINE_LIMIT = 150
+HEADINGS_CAP = 60
 
 PY_SYMBOL = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
 TS_SYMBOL = re.compile(
@@ -148,6 +149,28 @@ class DiffChunk:
     lines: tuple[str, ...]
     added: int
     deleted: int
+    old_path: str | None = None
+    raw_bytes: bytes | None = None
+
+
+@dataclass(frozen=True)
+class ChangedEntry:
+    path: str
+    old_path: str | None
+    added: int
+    deleted: int
+
+    @property
+    def label(self) -> str:
+        if self.old_path is None:
+            return self.path
+        return f"{self.old_path} -> {self.path}"
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        if self.old_path is None:
+            return (self.path,)
+        return (self.old_path, self.path)
 
 
 @dataclass(frozen=True)
@@ -211,19 +234,22 @@ def parse_args(argv: Sequence[str]) -> Options:
     return options
 
 
-def _git(args: Sequence[str], cwd: Path, allow_one: bool = False) -> str:
+def _git_bytes(args: Sequence[str], cwd: Path, allow_one: bool = False) -> bytes:
     try:
         result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False)
     except OSError as error:
         raise GitError(str(error)) from error
-    stdout = result.stdout.decode("utf-8", "replace")
     stderr = result.stderr.decode("utf-8", "replace")
     if result.returncode != 0 and not (allow_one and result.returncode == 1):
         if stderr:
             sys.stderr.write(stderr)
         message = next((line for line in stderr.splitlines() if line), f"git {args[0]} failed")
         raise GitError(message)
-    return stdout
+    return result.stdout
+
+
+def _git(args: Sequence[str], cwd: Path, allow_one: bool = False) -> str:
+    return _git_bytes(args, cwd, allow_one).decode("utf-8", "replace")
 
 
 def _resolve_input(root: Path, cwd: Path, value: str) -> Path:
@@ -277,24 +303,79 @@ def load_tier_table(
     return load_tiers(text, options.config), None
 
 
-def ranked_paths(classification: Classification) -> list[tuple[str, str]]:
-    return [(path, tier) for tier in ORDER for path in sorted(classification.files[tier])]
+def changed_entries(root: Path, merge_base: str) -> list[ChangedEntry]:
+    output = _git(["diff", "--numstat", "-z", "-M", merge_base, "HEAD"], root)
+    fields = output.split("\0")
+    entries: list[ChangedEntry] = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        parts = field.split("\t", 2)
+        if len(parts) != 3:
+            raise RuntimeError(f"unexpected numstat record: {field!r}")
+        added_text, deleted_text, path = parts
+        added = 0 if added_text == "-" else int(added_text)
+        deleted = 0 if deleted_text == "-" else int(deleted_text)
+        if path:
+            entries.append(ChangedEntry(path=path, old_path=None, added=added, deleted=deleted))
+            continue
+        if index + 1 >= len(fields):
+            raise RuntimeError(f"incomplete rename record: {field!r}")
+        old_path, new_path = fields[index], fields[index + 1]
+        index += 2
+        if not old_path or not new_path:
+            raise RuntimeError(f"incomplete rename record: {field!r}")
+        entries.append(ChangedEntry(path=new_path, old_path=old_path, added=added, deleted=deleted))
+    return entries
+
+
+def entry_tier(entry: ChangedEntry, tiers: Mapping[str, Sequence[re.Pattern[str]]]) -> str:
+    if not tiers:
+        return "medium"
+    return classify(list(entry.paths), tiers).tier
+
+
+def entry_is_noisy(entry: ChangedEntry) -> bool:
+    return is_noisy(entry.path) and (entry.old_path is None or is_noisy(entry.old_path))
 
 
 def collect_diff_chunks(
-    cwd: Path, merge_base: str, paths: Sequence[tuple[str, str]]
+    cwd: Path, merge_base: str, entries: Sequence[tuple[ChangedEntry, str]]
 ) -> list[DiffChunk]:
     chunks: list[DiffChunk] = []
-    for path, tier in paths:
-        if is_noisy(path):
+    for entry, tier in entries:
+        if entry_is_noisy(entry):
             continue
-        text = _git(["diff", "-U3", "--no-ext-diff", merge_base, "--", path], cwd)
-        lines = tuple(text.splitlines())
+        pathspecs = [f":(literal){path}" for path in entry.paths]
+        raw_bytes = _git_bytes(
+            ["diff", "-U3", "-M", "--no-ext-diff", merge_base, "HEAD", "--", *pathspecs],
+            cwd,
+        )
+        if raw_bytes and not raw_bytes.endswith(b"\n"):
+            raw_bytes += b"\n"
+        if raw_bytes:
+            decoded = raw_bytes[:-1].decode("utf-8", "replace")
+            lines = tuple(
+                line[:-1] if line.endswith("\r") else line for line in decoded.split("\n")
+            )
+        else:
+            lines = ()
         if not lines:
             continue
-        added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
-        deleted = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
-        chunks.append(DiffChunk(path=path, tier=tier, lines=lines, added=added, deleted=deleted))
+        chunks.append(
+            DiffChunk(
+                path=entry.label,
+                tier=tier,
+                lines=lines,
+                added=entry.added,
+                deleted=entry.deleted,
+                old_path=entry.old_path,
+                raw_bytes=raw_bytes,
+            )
+        )
     return chunks
 
 
@@ -366,17 +447,23 @@ def ranked_symbols(chunks: Sequence[DiffChunk]) -> list[str]:
 def _grep_matches(cwd: Path, args: Sequence[str], excluded: set[str]) -> list[GrepMatch]:
     output = _git(args, cwd, allow_one=True)
     matches: list[GrepMatch] = []
-    for raw in output.splitlines():
-        parts = raw.split(":", 2)
+    for raw in output.split("\n"):
+        if not raw:
+            continue
+        parts = raw.split("\0", 2)
         if len(parts) != 3:
             continue
         path, number, text = parts
+        if path.startswith("HEAD:"):
+            path = path[5:]
         if path in excluded or is_noisy(path):
             continue
         try:
             line_no = int(number)
         except ValueError:
             continue
+        if text.endswith("\r"):
+            text = text[:-1]
         matches.append(GrepMatch(path=path, line_no=line_no, text=text))
     return matches
 
@@ -410,7 +497,7 @@ def build_commits_section(log: str) -> str:
     if commits:
         lines.extend(["```text", *commits, "```"])
     else:
-        lines.append("(uncommitted changes only)")
+        lines.append("none")
     return "\n".join(lines)
 
 
@@ -426,14 +513,27 @@ def _file_block(path: Path, inline_limit: int) -> list[str]:
         for number, line in enumerate(lines, 1)
         if re.match(r"^#+ ", line)
     ]
+    if len(headings) > HEADINGS_CAP:
+        headings = [
+            *headings[: HEADINGS_CAP - 1],
+            f"... +{len(headings) - (HEADINGS_CAP - 1)} more headings omitted",
+        ]
     result.extend(headings) if headings else result.append("- none")
     return result
+
+
+def _inside_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def build_context_section(root: Path, spec_path: Path | None) -> str:
     lines = ["## 3. Recurring Findings & Spec", "", "Recurring findings:"]
     recurring = root / "docs" / "agents" / "recurring-findings.md"
-    if recurring.is_file():
+    if recurring.is_file() and _inside_root(recurring, root):
         lines.extend(_file_block(recurring, RECURRING_INLINE_LIMIT))
     else:
         lines.append("none")
@@ -456,16 +556,22 @@ def build_diff_section(chunks: Sequence[DiffChunk], budget: int, out_path: Path 
     if total > budget and out_path is not None:
         patch_path = _patch_path(out_path)
         patch_path.parent.mkdir(parents=True, exist_ok=True)
-        full: list[str] = []
+        full: list[bytes] = []
+        start = 1
         for chunk in chunks:
-            start = len(full) + 1
-            full.extend(chunk.lines)
-            end = len(full)
+            raw_bytes = chunk.raw_bytes
+            if raw_bytes is None:
+                raw_bytes = ("\n".join(chunk.lines) + "\n").encode("utf-8")
+            if raw_bytes and not raw_bytes.endswith(b"\n"):
+                raw_bytes += b"\n"
+            end = start + raw_bytes.count(b"\n") - 1
             lines.append(
                 f"- `{chunk.path}` ({chunk.tier}, +{chunk.added}/-{chunk.deleted}) "
                 f"→ `{patch_path}:{start}-{end}`"
             )
-        patch_path.write_text("\n".join(full) + "\n", encoding="utf-8")
+            full.append(raw_bytes)
+            start = end + 1
+        patch_path.write_bytes(b"".join(full))
         lines.append("")
         lines.append(f"Full ordered diff ({total} lines) written to `{patch_path}`.")
     elif total > budget:
@@ -492,7 +598,24 @@ def build_impact_section(
         lines.append("none")
         return "\n".join(lines), symbols
     for symbol in symbols:
-        matches = _grep_matches(cwd, ["grep", "-n", "-I", "-F", "-w", "-e", symbol, "--"], changed)
+        matches = _grep_matches(
+            cwd,
+            [
+                "-c",
+                "core.quotePath=false",
+                "grep",
+                "-z",
+                "-n",
+                "-I",
+                "-F",
+                "-w",
+                "-e",
+                symbol,
+                "HEAD",
+                "--",
+            ],
+            changed,
+        )
         matches.sort(key=lambda match: (match.path, match.line_no))
         lines.append(f"`{symbol}` — {len(matches)} external usages")
         for match in matches[:MATCHES_PER_SYMBOL]:
@@ -505,17 +628,18 @@ def build_impact_section(
     return "\n".join(lines), symbols
 
 
-def _doc_needles(paths: Sequence[tuple[str, str]], symbols: Sequence[str]) -> list[str]:
+def _doc_needles(entries: Sequence[ChangedEntry], symbols: Sequence[str]) -> list[str]:
     needles: list[str] = []
-    for path, _tier in paths:
-        if path.lower().endswith((".md", ".rst", ".adoc")):
-            continue
-        name = Path(path).name
-        if name in GENERIC_DOC_NAMES:
-            continue
-        stem = Path(path).stem
-        if len(stem) >= 4 and not stem.startswith("_") and stem not in needles:
-            needles.append(stem)
+    for entry in entries:
+        for path in entry.paths:
+            if path.lower().endswith((".md", ".rst", ".adoc")):
+                continue
+            name = Path(path).name
+            if name in GENERIC_DOC_NAMES:
+                continue
+            stem = Path(path).stem
+            if len(stem) >= 4 and not stem.startswith("_") and stem not in needles:
+                needles.append(stem)
     for symbol in symbols:
         if symbol not in needles:
             needles.append(symbol)
@@ -523,13 +647,30 @@ def _doc_needles(paths: Sequence[tuple[str, str]], symbols: Sequence[str]) -> li
 
 
 def build_doc_drift_section(
-    cwd: Path, paths: Sequence[tuple[str, str]], symbols: Sequence[str], changed: set[str]
+    cwd: Path, entries: Sequence[ChangedEntry], symbols: Sequence[str], changed: set[str]
 ) -> str:
     lines = ["## 6. Doc Drift Candidates", ""]
     seen: set[tuple[str, int]] = set()
     matches: list[GrepMatch] = []
-    for needle in _doc_needles(paths, symbols):
-        found = _grep_matches(cwd, ["grep", "-n", "-I", "-F", "-e", needle, "--", "*.md"], changed)
+    for needle in _doc_needles(entries, symbols):
+        found = _grep_matches(
+            cwd,
+            [
+                "-c",
+                "core.quotePath=false",
+                "grep",
+                "-z",
+                "-n",
+                "-I",
+                "-F",
+                "-e",
+                needle,
+                "HEAD",
+                "--",
+                "*.md",
+            ],
+            changed,
+        )
         for match in found:
             if match.path.startswith("docs/research/"):
                 continue
@@ -569,28 +710,31 @@ def main() -> None:
     if not merge_base:
         raise RuntimeError(f"cannot compare against base {options.base}: no merge base")
     try:
-        files = changed_files(options.base, root)
+        entries = changed_entries(root, merge_base)
     except GitError as error:
         raise RuntimeError(f"cannot compare against base {options.base}: {error}") from error
-    if not files:
+    if not entries:
         raise RuntimeError("empty diff: nothing to pack")
-    if unclassified_label is None:
-        classification = classify(files, tiers)
-        label = classification.tier
-    else:
-        classification = Classification(
-            tier=unclassified_label,
-            files={"high": [], "medium": list(files), "low": []},
-        )
-        label = unclassified_label
-    ranked = ranked_paths(classification)
-    excluded = [path for path, _tier in ranked if is_noisy(path)]
-    code_paths = [(path, tier) for path, tier in ranked if not is_noisy(path)]
-    chunks = collect_diff_chunks(root, merge_base, code_paths)
-    stat = _git(["diff", "--stat", merge_base], root)
+    tiered = [(entry, entry_tier(entry, tiers)) for entry in entries]
+    ranked = sorted(tiered, key=lambda item: (ORDER.index(item[1]), item[0].label))
+    tier_label = next(tier for tier in ORDER if any(item[1] == tier for item in tiered))
+    label = tier_label if unclassified_label is None else unclassified_label
+    classification = Classification(
+        tier=label,
+        files={
+            tier: [entry.label for entry, entry_tier in ranked if entry_tier == tier]
+            for tier in ORDER
+        },
+    )
+    excluded = [entry.label for entry, _tier in ranked if entry_is_noisy(entry)]
+    code_entries = [(entry, tier) for entry, tier in ranked if not entry_is_noisy(entry)]
+    chunks = collect_diff_chunks(root, merge_base, code_entries)
+    stat = _git(["diff", "--stat", "-M", merge_base, "HEAD"], root)
     log = _git(["log", "--oneline", f"{merge_base}..HEAD"], root)
     out_path = _resolve_output(cwd, options.out) if options.out is not None else None
-    changed = set(files)
+    changed: set[str] = set()
+    for entry in entries:
+        changed.update(entry.paths)
     sections = [
         build_risk_section(label, classification, stat, excluded),
         build_commits_section(log),
@@ -599,7 +743,9 @@ def main() -> None:
     ]
     impact, symbols = build_impact_section(root, chunks, changed)
     sections.append(impact)
-    sections.append(build_doc_drift_section(root, code_paths, symbols, changed))
+    sections.append(
+        build_doc_drift_section(root, [entry for entry, _ in code_entries], symbols, changed)
+    )
     pack = "\n\n".join(sections) + "\n"
     if out_path is None:
         sys.stdout.write(pack)

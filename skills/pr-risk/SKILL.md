@@ -38,7 +38,7 @@ Medium gets one reviewer. High gets one strong reviewer by default; a second rev
 python3 <this skill's directory>/scripts/review_pack.py --base <base branch> --out /tmp/<run>/review-pack.md [--spec <path>]
 ```
 
-The pack bundles six fixed sections under hard line caps (risk & changed files, commits, recurring findings & spec, risk-ordered diff with `.diff.patch` spill over `--max-diff-lines`, external `git grep` impact map, and `*.md` doc-drift candidates) without generic repo docs or full source dumps. Give each reviewer [references/review-brief.md](references/review-brief.md), filled in with the pack path, and run it with whatever your client offers: a subagent, another agent CLI, or `herdr-delegate` reviewers (`hd spawn <name> reviewer`). Open 1–3 cited `file:line` per reviewer before trusting its findings, then merge them into one row per root cause: finding, severity, who found it, verified.
+The pack bundles six fixed sections from the committed `<base>...HEAD` snapshot under hard line caps (risk & changed files, commits, recurring findings & spec, risk-ordered diff with `.diff.patch` spill over `--max-diff-lines`, external `git grep` impact map, and `*.md` doc-drift candidates) without generic repo docs or full source dumps. Give each reviewer [references/review-brief.md](references/review-brief.md), filled in with the pack path, and run it with whatever your client offers: a subagent, another agent CLI, or `herdr-delegate` reviewers (`hd spawn <name> reviewer`). Open 1–3 cited `file:line` per reviewer before trusting its findings, then merge them into one row per root cause: finding, severity, who found it, verified.
 
 ## Act on the tier
 
@@ -66,5 +66,5 @@ This classifier and written policy do not enforce branch protection. A hand-type
 ## Tests
 
 ```sh
-uv run pytest skills/pr-risk/tests/
+uv run pytest -n auto skills/pr-risk/tests/
 ```
