@@ -60,7 +60,7 @@ A fact that fails, or a choice that belongs to the owner, sends the issue to `ne
 
 ### 4. Execution
 
-The first action after claiming an issue is to re-check its facts at the current base. A fact that no longer holds, or a decision the body does not contain, sends the issue back to `needs-info` and you move to the next issue. Do not improvise around a contradiction.
+The first action after claiming a `ready-for-agent` issue is checking whether `BASE_SHA..HEAD` touched any path in its `Scope` or `Context` (`git diff --name-only <BASE_SHA>..HEAD -- <paths>`). When untouched, go straight to the worker with no recon scout; otherwise re-check only the affected facts at the current base. A fact that no longer holds, or a decision the body does not contain, sends the issue back to `needs-info` and you move to the next issue. Do not improvise around a contradiction.
 
 Batch selection, the PR shape, and the merge gate: [references/execution-loop.md](references/execution-loop.md) and [references/dependencies-and-frontier.md](references/dependencies-and-frontier.md).
 

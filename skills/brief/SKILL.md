@@ -38,7 +38,7 @@ Done when: exact command and expected output ("pnpm test slug → 13 passed"); t
 Check: `one shell command` proving Done when.
 ```
 
-A brief is an executable spec, not a summary: every Decision, Requirement, Trap, and Acceptance case gets its own line with concrete literals (UI strings, keys, status codes, payloads), never shorthand such as "tests for R1–Rn", and an existing test that blocks the change is named explicitly in `Context`, `Decisions`, and `Scope`. `Scope` stays one line of specific repo-relative paths in backticks, because `hd` reads that line; a directory only when the task owns the whole directory. When `Check:` runs a heavy full suite, add an optional `Red:` line with a backticked fast targeted test command (`Red:` `` `<command>` ``) for `hd`'s red gate, or `Red: skip` for behavior-preserving refactors.
+A brief is an executable spec, not a summary: every Decision, Requirement, Trap, and Acceptance case gets its own line with concrete literals (UI strings, keys, status codes, payloads), never shorthand such as "tests for R1–Rn", and an existing test that blocks the change is named explicitly in `Context`, `Decisions`, and `Scope`. `Scope` stays one line of specific repo-relative paths in backticks, because `hd` reads that line; a directory only when the task owns the whole directory. When `Check:` runs a heavy full suite, add an optional `Red:` line with a backticked fast targeted test command (`Red:` `` `<command>` ``) for `hd`'s red gate (and worker iteration — full `Check:` runs once before `STATUS: done`), or `Red: skip` for behavior-preserving refactors.
 
 Done when an executor with zero context could carry out the brief without guessing.
 
