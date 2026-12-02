@@ -307,6 +307,7 @@ def pane_split(arguments: List[str]) -> int:
     assert FAKE_DIR is not None
     anchor = ""
     direction = "right"
+    pane_env: dict[str, str] = {}
     index = 0
     while index < len(arguments):
         option = arguments[index]
@@ -316,7 +317,11 @@ def pane_split(arguments: List[str]) -> int:
         elif option == "--direction":
             direction = arguments[index + 1] if index + 1 < len(arguments) else ""
             index += 2
-        elif option in ("--cwd", "--ratio", "--env", "--right-click"):
+        elif option == "--env" and index + 1 < len(arguments):
+            key, _, value = arguments[index + 1].partition("=")
+            pane_env[key] = value
+            index += 2
+        elif option in ("--cwd", "--ratio", "--right-click"):
             index += 2
         else:
             index += 1
@@ -324,6 +329,7 @@ def pane_split(arguments: List[str]) -> int:
     (FAKE_DIR / "pane-seq").write_text(str(sequence), encoding="utf-8")
     directory = pane_dir(f"p{sequence}")
     directory.mkdir(parents=True, exist_ok=True)
+    (directory / "env.json").write_text(json.dumps(pane_env), encoding="utf-8")
     rows = int(read_value(pane_dir(anchor) / "rows") or "52")
     if direction == "down":
         rows = rows // 2
@@ -576,10 +582,15 @@ def tab_command(arguments: List[str]) -> int:
     sub = arguments[0] if arguments else ""
     if sub == "create":
         workspace = "w1"
+        pane_env: dict[str, str] = {}
         index = 1
         while index < len(arguments):
             if arguments[index] == "--workspace":
                 workspace = arguments[index + 1] if index + 1 < len(arguments) else ""
+                index += 2
+            elif arguments[index] == "--env" and index + 1 < len(arguments):
+                key, _, value = arguments[index + 1].partition("=")
+                pane_env[key] = value
                 index += 2
             else:
                 index += 1
@@ -589,6 +600,7 @@ def tab_command(arguments: List[str]) -> int:
             sequence = int(read_value(counter) or "0") + 1
         counter.write_text(str(sequence), encoding="utf-8")
         pane_dir(f"p{sequence}").mkdir(parents=True, exist_ok=True)
+        (pane_dir(f"p{sequence}") / "env.json").write_text(json.dumps(pane_env), encoding="utf-8")
         tabs = FAKE_DIR / "tabs"
         tabs.mkdir(parents=True, exist_ok=True)
         count = len(list(tabs.glob(f"{workspace}:t*")))

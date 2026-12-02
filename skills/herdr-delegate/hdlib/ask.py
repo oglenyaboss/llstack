@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import brief as briefs
-from . import config, gates, herdr, inspect, journal, locks, reply, spawn, state, verify
+from . import config, gates, herdr, inspect, journal, locks, reply, spawn, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
@@ -700,8 +701,16 @@ def settle_ask(
     red_check = red_cmd or check
     custom_red = bool(red_cmd and red_cmd != check)
     check_block = ""
+    check_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "HD_MAIN_ROOT" and not key.startswith("HD_WORKTREE_")
+    }
+    check_env.update(wt.worktree_env(cwd))
     if check:
-        check_rc_value, check_out = verify.run_check(check, cwd=cwd, run_dir=directory, name=name)
+        check_rc_value, check_out = verify.run_check(
+            check, cwd=cwd, run_dir=directory, name=name, env=check_env
+        )
         block_lines = [f"--- check: {check}", f"exit={check_rc_value}"]
         tail = "\n".join(check_out.rstrip("\n").splitlines()[-20:])
         if tail:
@@ -764,6 +773,7 @@ def settle_ask(
             red_skip=state.red_skip(name),
             done=reply.reply_done(text),
             must_pass_green=custom_red,
+            env=check_env,
             out_path=directory / f"{name}.red-out",
             exit_path=directory / f"{name}.red-exit",
         )

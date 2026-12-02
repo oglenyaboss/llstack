@@ -78,6 +78,56 @@ def tab_workspaces(env: HdEnv) -> list[str]:
     return workspaces
 
 
+@pytest.mark.parametrize("harness", ["pi", "codex", "zcode"])
+def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv, harness: str) -> None:
+    if harness == "zcode":
+        from test_e2e_zcode import zcode_setup
+
+        zcode_setup(hd_env)
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    root = Path(created.output.strip())
+    sub = root / "subdir"
+    sub.mkdir()
+    for name, args in (("w1", ("--wt", "feat-a")), ("w2", ("--cwd", str(sub)))):
+        result = hd_env.hd("spawn", name, "worker", "--agent", harness, *args)
+        assert result.returncode == 0, result.output
+    expected = [
+        "HD_MAIN_ROOT=" + str(hd_env.repo.resolve()),
+        "HD_WORKTREE_BRANCH=feat-a",
+        "HD_WORKTREE_NAME=feat-a",
+        "HD_WORKTREE_PATH=" + str(root),
+        "HD_WORKTREE_SLOT=1",
+    ]
+
+    def assert_env(call: list[str], values: list[str]) -> None:
+        assert [call[i + 1] for i, value in enumerate(call) if value == "--env"] == values
+
+    calls = hd_env.calls_matching("tab", "create") + hd_env.calls_matching("pane", "split")
+    assert len(calls) == 2
+    for call in calls:
+        assert_env(call, expected)
+    for pane in ("p1", "p2"):
+        recorded = json.loads((hd_env.fake / "panes" / pane / "env.json").read_text())
+        assert recorded == dict(item.split("=", 1) for item in expected)
+    if harness == "codex":
+        rollout = hd_env.root / "rollout.jsonl"
+        rollout.write_text('{"type":"session_meta","payload":{"id":"test"}}\n')
+        hd_env.run_entry("role").with_name("w1.rollout").write_text(str(rollout))
+    assert hd_env.hd("stop", "w1").returncode == 0
+    resumed = hd_env.hd("resume", "w1")
+    assert resumed.returncode == 0, resumed.output
+    assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
+    assert hd_env.hd("stop", "w1").returncode == 0
+    resumed = hd_env.hd("resume", "w1", "--cwd", str(sub))
+    assert resumed.returncode == 0, resumed.output
+    assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
+    assert hd_env.hd("stop", "w1").returncode == 0
+    resumed = hd_env.hd("resume", "w1", "--cwd", str(hd_env.repo))
+    assert resumed.returncode == 0, resumed.output
+    assert_env(hd_env.calls_matching("pane", "split")[-1], [])
+
+
 # --- test_env.sh -----------------------------------------------------------
 
 
@@ -701,6 +751,60 @@ def add_worktree(env: HdEnv, name: str) -> str:
     top = env.git("rev-parse", "--show-toplevel", cwd=env.root / name)
     assert top.returncode == 0, top.stderr
     return top.stdout.strip()
+
+
+def test_worktree_usage_and_workflow_docs(hd_env: HdEnv) -> None:
+    usage = hd_env.hd()
+    assert "--wt NAME" in usage.output
+    skill = (SKILL / "SKILL.md").read_text()
+    for value in (
+        "## Worktrees",
+        "hd wt create",
+        "hd wt setup",
+        "hd wt ls",
+        "hd wt rm",
+        ".llstack/wt-setup",
+        ".llstack/wt-teardown",
+    ):
+        assert value in skill
+    install = (SKILL.parents[1] / "INSTALL.md").read_text()
+    assert "- Worktree hooks:" in install.split("## Workflow", 1)[1]
+
+
+def test_worktree_unmanaged_spawn_has_no_env(hd_env: HdEnv) -> None:
+    result = hd_env.hd("spawn", "w1", "worker", "--cwd", str(hd_env.repo))
+    assert result.returncode == 0, result.output
+    assert "--env" not in hd_env.calls_matching("tab", "create")[-1]
+
+
+def test_worktree_fake_records_env_options(hd_env: HdEnv) -> None:
+    tab = hd_env.herdr("tab", "create", "--workspace", "w1", "--env", "A=1", "--env", "B=2")
+    assert tab.returncode == 0, tab.stderr
+    split = hd_env.herdr("pane", "split", "--pane", "p1", "--env", "A=1", "--env", "B=2")
+    assert split.returncode == 0, split.stderr
+    for pane in ("p1", "p2"):
+        assert json.loads((hd_env.fake / "panes" / pane / "env.json").read_text()) == {
+            "A": "1",
+            "B": "2",
+        }
+
+
+def test_worktree_symlink_workspace_placement(hd_env: HdEnv) -> None:
+    worktree = add_worktree(hd_env, "wt")
+    link = hd_env.root / "alias"
+    link.symlink_to(worktree, target_is_directory=True)
+    (hd_env.fake / "workspaces.json").write_text(
+        json.dumps(
+            {
+                "result": {
+                    "workspaces": [{"workspace_id": "w2", "worktree": {"checkout_path": str(link)}}]
+                }
+            }
+        )
+    )
+    result = hd_env.hd("spawn", "w1", "worker", "--cwd", worktree)
+    assert result.returncode == 0, result.output
+    assert tab_workspaces(hd_env) == ["w2"]
 
 
 def test_place_agent_in_worktree_workspace(hd_env: HdEnv) -> None:

@@ -513,7 +513,11 @@ def agent_workspace(
                 worktree = entry.get("worktree")
                 checkout = worktree.get("checkout_path") if isinstance(worktree, dict) else None
                 identifier = entry.get("workspace_id")
-                if checkout == str(top) and isinstance(identifier, str):
+                if (
+                    isinstance(checkout, str)
+                    and os.path.realpath(checkout) == os.path.realpath(top)
+                    and isinstance(identifier, str)
+                ):
                     matches.append(identifier)
     if lead in matches:
         return str(lead)

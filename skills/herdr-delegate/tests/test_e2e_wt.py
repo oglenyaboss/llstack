@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -33,6 +34,53 @@ def test_create_default_worktree(hd_env: HdEnv) -> None:
     entry = json.loads((hd_env.repo / ".git" / "hd-wt" / "feat-a.json").read_text())
     assert entry["slot"] == 1 and entry["status"] == "ready"
     assert (Path(entry["git_dir"]) / "hd-wt-id").read_text().strip() == entry["id"]
+
+
+def test_spawn_named_worktree_after_move(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    old = Path(created.output.strip())
+    moved = hd_env.root / "moved"
+    assert hd_env.git("worktree", "move", str(old), str(moved)).returncode == 0
+    spawned = hd_env.hd("spawn", "w1", "worker", "--wt", "feat-a")
+    assert spawned.returncode == 0, spawned.output
+    assert f"cwd={moved}" in spawned.output
+    call = hd_env.calls_matching("tab", "create")[-1]
+    values = [call[i + 1] for i, value in enumerate(call) if value == "--env"]
+    assert f"HD_WORKTREE_PATH={moved}" in values
+    assert "HD_WORKTREE_BRANCH=feat-a" in values
+    assert hd_env.hd("spawn", "w2", "worker", "--wt", "feat-a", "--cwd", "/tmp").returncode == 1
+    assert hd_env.hd("spawn", "w3", "worker", "--wt", "missing").returncode == 1
+    failed = hd_env.hd("wt", "create", "failed-wt")
+    assert failed.returncode == 0, failed.output
+    metadata = hd_env.repo / ".git/hd-wt/failed-wt.json"
+    entry = json.loads(metadata.read_text())
+    entry["status"] = "setup_failed"
+    metadata.write_text(json.dumps(entry))
+    assert hd_env.hd("spawn", "w4", "worker", "--wt", "failed-wt").returncode == 1
+
+
+def test_worktree_named_admission_identity_and_busy(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    root = Path(created.output.strip())
+    lock = hd_env.repo / ".git/hd-wt/feat-a.flock"
+    with lock.open("r+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = hd_env.hd("spawn", "w1", "worker", "--wt", "feat-a")
+        assert result.returncode == 1 and "busy" in result.output
+    entry_path = hd_env.repo / ".git/hd-wt/feat-a.json"
+    entry = json.loads(entry_path.read_text())
+    entry["status"] = "setup_failed"
+    entry_path.write_text(json.dumps(entry))
+    result = hd_env.hd("spawn", "w1", "worker", "--wt", "feat-a")
+    assert result.returncode == 1
+    entry["status"] = "ready"
+    entry_path.write_text(json.dumps(entry))
+    assert hd_env.git("worktree", "remove", str(root)).returncode == 0
+    assert hd_env.git("worktree", "add", "-b", "replacement", str(root)).returncode == 0
+    result = hd_env.hd("spawn", "w1", "worker", "--wt", "feat-a")
+    assert result.returncode == 1 and "identity" in result.output
 
 
 def test_live_agent_blocks_removal_until_stopped(hd_env: HdEnv) -> None:

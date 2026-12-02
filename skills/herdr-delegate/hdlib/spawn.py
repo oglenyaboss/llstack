@@ -59,6 +59,7 @@ def _viewport_rows(pane: object) -> int:
 
 
 def place_pane(cwd: str, *, client: HerdrClient) -> str:
+    worktree_env = wt.worktree_env(cwd)
     workspace = state.agent_workspace(cwd, client)
     tab_file = environment.run_dir() / f"tab-{workspace}"
     try:
@@ -79,13 +80,15 @@ def place_pane(cwd: str, *, client: HerdrClient) -> str:
                 anchor = str(max(matching, key=_viewport_rows).get("pane_id") or "")
                 direction = "down"
     if anchor and direction:
-        completed = client.pane_split(anchor, direction=direction, cwd=cwd, no_focus=True)
+        completed = client.pane_split(
+            anchor, direction=direction, cwd=cwd, env=worktree_env, no_focus=True
+        )
         pane = json_field(completed, "result", "pane", "pane_id")
         if not isinstance(pane, str) or not pane:
             raise HdError(f"pane split failed in {cwd}: {completed.stderr.strip()}")
         return pane
     completed = client.tab_create(
-        workspace, cwd=cwd, label=f"agents {Path.cwd().name}", no_focus=True
+        workspace, cwd=cwd, label=f"agents {Path.cwd().name}", env=worktree_env, no_focus=True
     )
     tab_id = json_field(completed, "result", "tab", "tab_id")
     pane = json_field(completed, "result", "root_pane", "pane_id")
@@ -409,7 +412,25 @@ def cmd_spawn(
     session: str | None = None,
     keep_ask_state: bool = False,
     _admitted: bool = False,
+    worktree: str | None = None,
 ) -> str:
+    if worktree is not None:
+        if cwd is not None:
+            raise HdError("--wt and --cwd cannot be combined")
+        with wt.named_admission(worktree) as target:
+            return cmd_spawn(
+                name,
+                slot,
+                client=client,
+                zcode=zcode,
+                agent=agent,
+                cwd=target,
+                model=model,
+                thinking=thinking,
+                session=session,
+                keep_ask_state=keep_ask_state,
+                _admitted=True,
+            )
     directory = _directory(cwd)
 
     def run() -> str:

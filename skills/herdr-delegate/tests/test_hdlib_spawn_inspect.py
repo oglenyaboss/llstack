@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -195,6 +195,7 @@ class FakeHerdr:
         *,
         direction: str,
         cwd: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -295,6 +296,7 @@ class FakeHerdr:
         *,
         cwd: str,
         label: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -1363,7 +1365,7 @@ def test_cli_usage_without_a_command(
         assert captured.err == ""
     lines = cli.USAGE.splitlines()
     assert lines[0] == (
-        "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR]"
+        "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR | --wt NAME]"
         " [--model M] [--thinking T] [--session FILE]"
     )
     assert lines[2] == "hd wait [--any] <name...> [--timeout MS]"

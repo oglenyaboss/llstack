@@ -16,7 +16,7 @@ from typing import Any
 
 from . import env
 from .errors import HdError
-from .herdr import HerdrClient, _git
+from .herdr import HerdrClient, _git, git_toplevel
 from .locks import FileLock
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -77,8 +77,11 @@ def worktree_env(directory: str | Path = ".") -> dict[str, str]:
     _, entry = found
     if entry["status"] != "ready" or _identity(_git_dir(directory)) != entry["id"]:
         return {}
+    top = git_toplevel(directory)
+    if top is None:
+        return {}
     main, _ = main_root_and_common_dir(directory)
-    return hook_env(main, entry)
+    return hook_env(main, {**entry, "path": os.path.realpath(top)})
 
 
 def hook_env(main: Path, entry: dict[str, Any]) -> dict[str, str]:
@@ -762,16 +765,35 @@ def resolve_worktree(cwd: str | Path) -> tuple[Path, dict[str, Any]] | None:
     if result.returncode:
         return None
     common = Path(os.path.realpath(result.stdout.strip()))
-    for entry in _entries(common):
+    entries = _entries(common)
+    token = _identity(_git_dir(directory))
+    for entry in entries:
+        if token and token == entry["id"]:
+            return common, entry
+    for entry in entries:
         if any(
             _inside(str(directory), path)
             for path in [entry["path"], *entry.get("previous_paths", [])]
         ):
             return common, entry
-        gd = _git_dir(directory)
-        if gd and _identity(gd) == entry["id"]:
-            return common, entry
     return None
+
+
+@contextmanager
+def named_admission(name: str) -> Iterator[str]:
+    main, common = main_root_and_common_dir()
+    lock = entry_lock(common, name)
+    lock.acquire()
+    try:
+        entry = load_entry(common, name)
+        if entry is None:
+            raise HdError(f"unknown worktree {name}")
+        match = _active(worktrees(main)).get(entry["id"])
+        if entry["status"] != "ready" or not match:
+            raise HdError(f"worktree {name} is not ready or identity changed")
+        yield match[0]
+    finally:
+        lock.release()
 
 
 @contextmanager

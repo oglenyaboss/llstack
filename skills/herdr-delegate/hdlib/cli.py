@@ -16,7 +16,7 @@ from .zcode_iface import ZCodeAdapter
 USAGE = (
     "\n".join(
         [
-            "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR] [--model M]"
+            "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR | --wt NAME] [--model M]"
             " [--thinking T] [--session FILE]",
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
             "hd wait [--any] <name...> [--timeout MS]",
@@ -41,7 +41,7 @@ USAGE = (
 
 CommandHandler = Callable[[Sequence[str], HerdrClient, ZCodeAdapter], str]
 
-SPAWN_FLAGS = ("--agent", "--cwd", "--model", "--thinking", "--session")
+SPAWN_FLAGS = ("--agent", "--cwd", "--wt", "--model", "--thinking", "--session")
 RESUME_FLAGS = ("--cwd", "--model", "--thinking")
 
 
@@ -79,6 +79,7 @@ def _spawn(arguments: Sequence[str], *, client: HerdrClient, zcode: ZCodeAdapter
         zcode=zcode,
         agent=options.get("agent"),
         cwd=options.get("cwd"),
+        worktree=options.get("wt"),
         model=options.get("model"),
         thinking=options.get("thinking"),
         session=options.get("session"),

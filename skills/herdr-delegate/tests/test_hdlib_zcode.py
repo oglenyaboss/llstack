@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -295,6 +295,7 @@ class FakeHerdr:
         *,
         cwd: str,
         label: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
