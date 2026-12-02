@@ -1850,6 +1850,24 @@ def test_brief_gate_r2_valid(hd_env: HdEnv) -> None:
     assert hd_env.prompt_calls() == 1
 
 
+def test_ask_accepts_exact_scope_path_with_unicode_line_separator(hd_env: HdEnv) -> None:
+    path = "released\u2028notes.md"
+    spawn(hd_env, "w1")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        f"Path({path!r}).write_text('release notes', encoding='utf-8')\n"
+        "turn(session, 'STATUS: done')\n",
+    )
+    brief = VALID_BRIEF.replace("Scope: `src/a.txt` `src/b.txt`", f"Scope: `{path}`").replace(
+        "test -f src/a.txt", f"test -f '{path}'"
+    )
+    answered = ask(hd_env, "w1", brief)
+    assert "--- scope: 1 changed, 0 outside Scope" in answered.output
+    assert "exit=0" in answered.output
+    assert hd_env.prompt_calls() == 1
+
+
 def test_brief_gate_r1_raw(hd_env: HdEnv) -> None:
     """run_case brief_gate_r1_raw (test_brief_gate.sh)."""
     spawn(hd_env, "w1")

@@ -41,7 +41,7 @@ STUB_PART = "--listTests"
 
 
 def _field(brief: str, pattern: re.Pattern[str]) -> str:
-    for line in brief.splitlines():
+    for line in brief.split("\n"):
         match = pattern.match(line)
         if match is None:
             continue
@@ -62,7 +62,7 @@ def extract_red(brief: str) -> str:
 
 
 def extract_scope_paths(brief: str) -> list[str]:
-    for line in brief.splitlines():
+    for line in brief.split("\n"):
         if not SCOPE_LINE.match(line):
             continue
         paths: list[str] = []
@@ -78,7 +78,7 @@ def extract_scope_paths(brief: str) -> list[str]:
 def validate_readonly_brief(role: str, brief: str) -> None:
     if role not in ("scout", "reviewer", "researcher"):
         return
-    if not any(CHECK_LINE.match(line) for line in brief.splitlines()):
+    if not any(CHECK_LINE.match(line) for line in brief.split("\n")):
         return
     raise HdError(f"Check: is not allowed for read-only role {role}; remove Check: from the brief")
 
@@ -92,7 +92,7 @@ def should_validate_worker_brief(
 ) -> bool:
     if role != "worker" or already_validated:
         return False
-    return brief_from_file or any(TRIGGER.match(line) for line in brief.splitlines())
+    return brief_from_file or any(TRIGGER.match(line) for line in brief.split("\n"))
 
 
 def _tokens(line: str) -> list[str]:
@@ -131,7 +131,7 @@ def _validate_sections(brief: str) -> str:
     section = ""
     in_acceptance = False
     in_requirements = False
-    for line in brief.splitlines():
+    for line in brief.split("\n"):
         header = SECTION_HEADER.match(line)
         if header:
             section = header.group(1)
@@ -192,7 +192,7 @@ def _validate_sections(brief: str) -> str:
 
 
 def _validate_check(brief: str, check: str) -> str:
-    if not any(CHECK_LINE.match(line) for line in brief.splitlines()):
+    if not any(CHECK_LINE.match(line) for line in brief.split("\n")):
         return ""
     value = check.strip(SPACE)
     if not value:
