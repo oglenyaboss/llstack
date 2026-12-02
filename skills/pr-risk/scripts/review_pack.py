@@ -35,6 +35,8 @@ from risk import (  # noqa: E402
     project_root,
 )
 
+RECURRING_FILE = "docs/agents/recurring-findings.md"
+
 USAGE = f"""usage: python3 review_pack.py [--base <ref>] [--config <path>] [--out <path>]
                                [--spec <path>] [--max-diff-lines <N>] [--help]
 
@@ -252,6 +254,25 @@ def _git(args: Sequence[str], cwd: Path, allow_one: bool = False) -> str:
     return _git_bytes(args, cwd, allow_one).decode("utf-8", "replace")
 
 
+def _read_head_blob(root: Path, rel_path: str) -> bytes | None:
+    listing = _git_bytes(["ls-tree", "-z", "HEAD", "--", rel_path], root)
+    if not listing:
+        return None
+    record = listing.split(b"\0", 1)[0]
+    if not record:
+        return None
+    metadata, separator, path = record.partition(b"\t")
+    if not separator or path.decode("utf-8", "replace") != rel_path:
+        return None
+    parts = metadata.split(b" ")
+    if len(parts) != 3:
+        return None
+    mode, obj_type, oid = parts
+    if obj_type != b"blob" or mode not in (b"100644", b"100755"):
+        return None
+    return _git_bytes(["cat-file", "blob", oid.decode("ascii")], root)
+
+
 def _resolve_input(root: Path, cwd: Path, value: str) -> Path:
     path = Path(value)
     if path.is_absolute():
@@ -289,22 +310,32 @@ def _trim(text: str, limit: int = 140) -> str:
     return stripped[: limit - 3] + "..."
 
 
+def _display_path(path: str) -> str:
+    return path.replace("\r", "\\r").replace("\n", "\\n")
+
+
 def load_tier_table(
     root: Path, options: Options
 ) -> tuple[Mapping[str, Sequence[re.Pattern[str]]], str | None]:
+    if not options.config_explicit:
+        raw = _read_head_blob(root, options.config)
+        if raw is None:
+            return {}, f"unclassified (no {TIERS_FILE})"
+        return load_tiers(raw.decode("utf-8", "replace"), options.config), None
     path = Path(options.config)
     if not path.is_absolute():
         path = root / path
     if not path.is_file():
-        if options.config_explicit:
-            raise RuntimeError(f"{options.config} not found in {root}")
-        return {}, f"unclassified (no {TIERS_FILE})"
+        raise RuntimeError(f"{options.config} not found in {root}")
     text = path.read_bytes().decode("utf-8", "replace")
     return load_tiers(text, options.config), None
 
 
 def changed_entries(root: Path, merge_base: str) -> list[ChangedEntry]:
-    output = _git(["diff", "--numstat", "-z", "-M", merge_base, "HEAD"], root)
+    output = _git(
+        ["--attr-source=HEAD", "diff", "--numstat", "-z", "-M", merge_base, "HEAD", "--"],
+        root,
+    )
     fields = output.split("\0")
     entries: list[ChangedEntry] = []
     index = 0
@@ -342,29 +373,62 @@ def entry_is_noisy(entry: ChangedEntry) -> bool:
     return is_noisy(entry.path) and (entry.old_path is None or is_noisy(entry.old_path))
 
 
+def _partition_full_diff(raw_diff: bytes) -> list[bytes]:
+    lines = raw_diff.split(b"\n")
+    trailing_newline = False
+    if lines and lines[-1] == b"":
+        lines.pop()
+        trailing_newline = True
+    blocks: list[list[bytes]] = []
+    headers: list[bytes] = []
+    for line in lines:
+        if line.startswith(b"diff --git "):
+            if blocks and line == headers[-1]:
+                blocks[-1].append(line)
+                continue
+            blocks.append([line])
+            headers.append(line)
+        elif blocks:
+            blocks[-1].append(line)
+    suffix = b"\n" if trailing_newline else b""
+    return [b"\n".join(block) + suffix for block in blocks]
+
+
 def collect_diff_chunks(
     cwd: Path, merge_base: str, entries: Sequence[tuple[ChangedEntry, str]]
 ) -> list[DiffChunk]:
+    raw_diff = _git_bytes(
+        [
+            "--attr-source=HEAD",
+            "diff",
+            "-U3",
+            "-M",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            merge_base,
+            "HEAD",
+            "--",
+        ],
+        cwd,
+    )
+    blocks = _partition_full_diff(raw_diff)
+    if len(blocks) != len(entries):
+        raise RuntimeError(
+            f"diff/entry mismatch: {len(blocks)} diff blocks for {len(entries)} entries"
+        )
     chunks: list[DiffChunk] = []
-    for entry, tier in entries:
+    for (entry, tier), raw_bytes in zip(entries, blocks):
         if entry_is_noisy(entry):
             continue
-        pathspecs = [f":(literal){path}" for path in entry.paths]
-        raw_bytes = _git_bytes(
-            ["diff", "-U3", "-M", "--no-ext-diff", merge_base, "HEAD", "--", *pathspecs],
-            cwd,
+        if not raw_bytes:
+            raise RuntimeError(f"empty diff block for {entry.label}")
+        decoded = (
+            raw_bytes[:-1].decode("utf-8", "replace")
+            if raw_bytes.endswith(b"\n")
+            else raw_bytes.decode("utf-8", "replace")
         )
-        if raw_bytes and not raw_bytes.endswith(b"\n"):
-            raw_bytes += b"\n"
-        if raw_bytes:
-            decoded = raw_bytes[:-1].decode("utf-8", "replace")
-            lines = tuple(
-                line[:-1] if line.endswith("\r") else line for line in decoded.split("\n")
-            )
-        else:
-            lines = ()
-        if not lines:
-            continue
+        lines = tuple(line[:-1] if line.endswith("\r") else line for line in decoded.split("\n"))
         chunks.append(
             DiffChunk(
                 path=entry.label,
@@ -447,13 +511,22 @@ def ranked_symbols(chunks: Sequence[DiffChunk]) -> list[str]:
 def _grep_matches(cwd: Path, args: Sequence[str], excluded: set[str]) -> list[GrepMatch]:
     output = _git(args, cwd, allow_one=True)
     matches: list[GrepMatch] = []
-    for raw in output.split("\n"):
-        if not raw:
-            continue
-        parts = raw.split("\0", 2)
-        if len(parts) != 3:
-            continue
-        path, number, text = parts
+    pos = 0
+    while pos < len(output):
+        path_end = output.find("\0", pos)
+        if path_end < 0:
+            break
+        number_end = output.find("\0", path_end + 1)
+        if number_end < 0:
+            break
+        text_start = number_end + 1
+        text_end = output.find("\n", text_start)
+        if text_end < 0:
+            text_end = len(output)
+        path = output[pos:path_end]
+        number = output[path_end + 1 : number_end]
+        text = output[text_start:text_end]
+        pos = text_end + 1 if text_end < len(output) else len(output)
         if path.startswith("HEAD:"):
             path = path[5:]
         if path in excluded or is_noisy(path):
@@ -478,7 +551,9 @@ def build_risk_section(
     for tier in ORDER:
         lines.append(f"{tier}:")
         files = sorted(classification.files[tier])
-        lines.extend(f"- `{path}`" for path in files) if files else lines.append("- none")
+        lines.extend(f"- `{_display_path(path)}`" for path in files) if files else lines.append(
+            "- none"
+        )
         lines.append("")
     lines.append("git diff --stat:")
     stat_lines = stat.strip().splitlines()
@@ -487,7 +562,9 @@ def build_risk_section(
     else:
         lines.append("none")
     lines.extend(["", "Excluded noisy/generated files:"])
-    lines.extend(f"- `{path}`" for path in excluded) if excluded else lines.append("- none")
+    lines.extend(f"- `{_display_path(path)}`" for path in excluded) if excluded else lines.append(
+        "- none"
+    )
     return "\n".join(lines)
 
 
@@ -501,15 +578,15 @@ def build_commits_section(log: str) -> str:
     return "\n".join(lines)
 
 
-def _file_block(path: Path, inline_limit: int) -> list[str]:
-    lines = path.read_bytes().decode("utf-8", "replace").splitlines()
+def _text_block(label: str, raw_bytes: bytes, inline_limit: int) -> list[str]:
+    lines = raw_bytes.decode("utf-8", "replace").splitlines()
     if len(lines) <= inline_limit:
-        result = [f"{path} ({len(lines)} lines):"]
+        result = [f"{label} ({len(lines)} lines):"]
         result.extend(lines) if lines else result.append("(empty)")
         return result
-    result = [f"{path} ({len(lines)} lines, headings only):"]
+    result = [f"{label} ({len(lines)} lines, headings only):"]
     headings = [
-        f"{path}:{number}: {line}"
+        f"{label}:{number}: {line}"
         for number, line in enumerate(lines, 1)
         if re.match(r"^#+ ", line)
     ]
@@ -522,19 +599,15 @@ def _file_block(path: Path, inline_limit: int) -> list[str]:
     return result
 
 
-def _inside_root(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-    except (OSError, ValueError):
-        return False
-    return True
+def _file_block(path: Path, inline_limit: int) -> list[str]:
+    return _text_block(str(path), path.read_bytes(), inline_limit)
 
 
 def build_context_section(root: Path, spec_path: Path | None) -> str:
     lines = ["## 3. Recurring Findings & Spec", "", "Recurring findings:"]
-    recurring = root / "docs" / "agents" / "recurring-findings.md"
-    if recurring.is_file() and _inside_root(recurring, root):
-        lines.extend(_file_block(recurring, RECURRING_INLINE_LIMIT))
+    recurring = _read_head_blob(root, RECURRING_FILE)
+    if recurring is not None:
+        lines.extend(_text_block(RECURRING_FILE, recurring, RECURRING_INLINE_LIMIT))
     else:
         lines.append("none")
     lines.extend(["", "Spec:"])
@@ -566,7 +639,7 @@ def build_diff_section(chunks: Sequence[DiffChunk], budget: int, out_path: Path 
                 raw_bytes += b"\n"
             end = start + raw_bytes.count(b"\n") - 1
             lines.append(
-                f"- `{chunk.path}` ({chunk.tier}, +{chunk.added}/-{chunk.deleted}) "
+                f"- `{_display_path(chunk.path)}` ({chunk.tier}, +{chunk.added}/-{chunk.deleted}) "
                 f"→ `{patch_path}:{start}-{end}`"
             )
             full.append(raw_bytes)
@@ -601,6 +674,7 @@ def build_impact_section(
         matches = _grep_matches(
             cwd,
             [
+                "--attr-source=HEAD",
                 "-c",
                 "core.quotePath=false",
                 "grep",
@@ -619,7 +693,7 @@ def build_impact_section(
         matches.sort(key=lambda match: (match.path, match.line_no))
         lines.append(f"`{symbol}` — {len(matches)} external usages")
         for match in matches[:MATCHES_PER_SYMBOL]:
-            lines.append(f"{match.path}:{match.line_no}: {_trim(match.text)}")
+            lines.append(f"{_display_path(match.path)}:{match.line_no}: {_trim(match.text)}")
         if len(matches) > MATCHES_PER_SYMBOL:
             lines.append(f"... +{len(matches) - MATCHES_PER_SYMBOL} more")
     if len(lines) > IMPACT_LINE_CAP:
@@ -656,6 +730,7 @@ def build_doc_drift_section(
         found = _grep_matches(
             cwd,
             [
+                "--attr-source=HEAD",
                 "-c",
                 "core.quotePath=false",
                 "grep",
@@ -683,7 +758,7 @@ def build_doc_drift_section(
     if not matches:
         lines.append("none")
     for match in matches[:DOC_LINE_CAP]:
-        lines.append(f"{match.path}:{match.line_no}: {_trim(match.text)}")
+        lines.append(f"{_display_path(match.path)}:{match.line_no}: {_trim(match.text)}")
     if len(lines) > DOC_LINE_CAP:
         lines = lines[: DOC_LINE_CAP - 1]
         lines.append(f"... section truncated at {DOC_LINE_CAP} lines")
@@ -716,6 +791,8 @@ def main() -> None:
     if not entries:
         raise RuntimeError("empty diff: nothing to pack")
     tiered = [(entry, entry_tier(entry, tiers)) for entry in entries]
+    chunks = collect_diff_chunks(root, merge_base, tiered)
+    chunks.sort(key=lambda chunk: (ORDER.index(chunk.tier), chunk.path))
     ranked = sorted(tiered, key=lambda item: (ORDER.index(item[1]), item[0].label))
     tier_label = next(tier for tier in ORDER if any(item[1] == tier for item in tiered))
     label = tier_label if unclassified_label is None else unclassified_label
@@ -728,9 +805,8 @@ def main() -> None:
     )
     excluded = [entry.label for entry, _tier in ranked if entry_is_noisy(entry)]
     code_entries = [(entry, tier) for entry, tier in ranked if not entry_is_noisy(entry)]
-    chunks = collect_diff_chunks(root, merge_base, code_entries)
-    stat = _git(["diff", "--stat", "-M", merge_base, "HEAD"], root)
-    log = _git(["log", "--oneline", f"{merge_base}..HEAD"], root)
+    stat = _git(["--attr-source=HEAD", "diff", "--stat", "-M", merge_base, "HEAD", "--"], root)
+    log = _git(["log", "--oneline", f"{merge_base}..HEAD", "--"], root)
     out_path = _resolve_output(cwd, options.out) if options.out is not None else None
     changed: set[str] = set()
     for entry in entries:

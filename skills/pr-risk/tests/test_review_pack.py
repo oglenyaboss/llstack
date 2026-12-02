@@ -714,3 +714,158 @@ def test_grep_parses_colon_paths_and_unicode_filenames(tmp_path: Path) -> None:
     assert "app:call.py:1: unicode_helper()" in impact
     assert "src/è.py:" not in impact
     assert "docs/notes-è.md:1:" in section(pack, 6)
+
+
+def test_r1_local_gitattributes_cannot_hide_committed_source_hunks(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/a.py", "COMMITTED_MARKER = 1\n", "committed source")
+    (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "COMMITTED_MARKER = 1" in section(result.stdout, 4)
+
+
+def test_r2_automatic_inputs_come_from_committed_head_blobs(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(
+        repo,
+        "docs/agents/recurring-findings.md",
+        "COMMITTED_NOTE\n",
+        "committed recurring findings",
+    )
+    commit_file(repo, "src/a.py", "VALUE = 1\n", "committed source")
+    (repo / ".github" / "risk-tiers.yml").write_text('low: ["src/**"]\n', encoding="utf-8")
+    (repo / "docs" / "agents" / "recurring-findings.md").write_text(
+        "LOCAL_NOTE\n", encoding="utf-8"
+    )
+
+    result = run_cli(["--base", "main"], repo)
+    assert result.returncode == 0, result.stderr
+    pack = result.stdout
+    assert "Tier: high" in section(pack, 1)
+    assert "Tier: low" not in pack
+    assert "COMMITTED_NOTE" in section(pack, 3)
+    assert "LOCAL_NOTE" not in pack
+
+
+def test_r2_symlinked_default_tier_table_is_ignored(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    outside = tmp_path / "outside-tiers.yml"
+    outside.write_text('high: ["src/**"]\n', encoding="utf-8")
+    (repo / ".github").mkdir()
+    (repo / ".github" / "risk-tiers.yml").symlink_to(outside)
+    git(repo, "add", "--", ".github/risk-tiers.yml")
+    git(repo, "commit", "-q", "-m", "link tiers")
+    commit_file(repo, "src/a.py", "VALUE = 1\n", "source")
+
+    result = run_cli(["--base", "HEAD~1"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "unclassified" in section(result.stdout, 1)
+
+
+def test_r3_file_to_directory_rename_patch_has_no_siblings_or_lockfile(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "docs/guide", "old guide\n", "guide file")
+    git(repo, "checkout", "-q", "-b", "f")
+    git(repo, "rm", "-q", "docs/guide")
+    commit_file(repo, "docs/guide/README.md", "# guide\n", "moved guide")
+    commit_file(repo, "docs/guide/notes.md", "note\n", "new notes")
+    commit_file(repo, "docs/guide/package-lock.json", "{}", "new lockfile")
+    out = tmp_path / "pack.md"
+
+    result = run_cli(["--base", "main", "--max-diff-lines=1", "--out", str(out)], repo)
+    assert result.returncode == 0, result.stderr
+    patch = out.with_suffix(".diff.patch")
+    patch_bytes = patch.read_bytes()
+    assert patch_bytes.count(b"diff --git a/docs/guide/notes.md") == 1
+    assert b"package-lock.json" not in patch_bytes
+    applied = subprocess.run(
+        ["git", "apply", "-R", "--check", str(patch)],
+        cwd=repo,
+        capture_output=True,
+        encoding="utf-8",
+        env=GIT_ENV,
+        check=False,
+    )
+    assert applied.returncode == 0, applied.stderr
+
+
+def test_r3_typechange_headers_are_one_chunk(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "target", "target\n", "target")
+    commit_file(repo, "x", "regular content\n", "regular file")
+    git(repo, "checkout", "-q", "-b", "f")
+    git(repo, "rm", "-q", "x")
+    (repo / "x").symlink_to("target")
+    git(repo, "add", "--", "x")
+    git(repo, "commit", "-q", "-m", "typechange")
+    out = tmp_path / "pack.md"
+
+    result = run_cli(["--base", "main", "--max-diff-lines=1", "--out", str(out)], repo)
+    assert result.returncode == 0, result.stderr
+    sec4 = section(out.read_text(encoding="utf-8"), 4)
+    index_lines = [line for line in sec4.splitlines() if line.startswith("- `")]
+    assert len(index_lines) == 1
+    patch = out.with_suffix(".diff.patch").read_bytes()
+    assert patch.count(b"diff --git a/x b/x") == 2
+    assert b"deleted file mode 100644" in patch
+    assert b"new file mode 120000" in patch
+
+
+def test_r4_literal_pathspecs_environment_still_produces_the_diff(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/a.py", "VALUE = 1\n", "source")
+
+    result = run_cli(["--base", "main"], repo, extra={"GIT_LITERAL_PATHSPECS": "1"})
+    assert result.returncode == 0, result.stderr
+    assert "diff --git a/src/a.py b/src/a.py" in section(result.stdout, 4)
+
+
+def test_r5_clean_rename_stays_high_in_the_review_pack(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "src/high.py", "VALUE = 1\n", "high source")
+    git(repo, "checkout", "-q", "-b", "f")
+    (repo / "docs").mkdir()
+    git(repo, "mv", "src/high.py", "docs/low.py")
+    git(repo, "commit", "-q", "-m", "rename to docs")
+
+    result = run_cli(["--base", "main"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "Tier: high" in section(result.stdout, 1)
+
+
+def test_r6_newline_in_caller_filename_is_parsed_and_escaped(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "call\ner.py", "newline_symbol()\n", "caller")
+    git(repo, "checkout", "-q", "-b", "f")
+    commit_file(repo, "src/def\nined.py", "def newline_symbol():\n    return 1\n", "definition")
+
+    result = run_cli(["--base", "main"], repo)
+    assert result.returncode == 0, result.stderr
+    pack = result.stdout
+    impact = section(pack, 5)
+    assert "`newline_symbol` — 1 external usages" in impact
+    assert r"call\ner.py:1: newline_symbol()" in impact
+    assert r"src/def\nined.py:" not in impact
+    assert r"src/def\nined.py" in section(pack, 1)
+    assert r"src/def\nined.py" in section(pack, 4)
+    for number in (1, 4, 5, 6):
+        assert "call\ner.py" not in section(pack, number)
+        assert "src/def\nined.py" not in section(pack, number)
+
+
+def test_r7_untracked_head_file_does_not_break_pack_generation(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/a.py", "VALUE = 1\n", "source")
+    (repo / "HEAD").write_text("not a revision\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main"], repo)
+    assert result.returncode == 0, result.stderr
+    pack = result.stdout
+    assert "src/a.py" in section(pack, 1)
+    assert "diff --git a/src/a.py b/src/a.py" in section(pack, 4)

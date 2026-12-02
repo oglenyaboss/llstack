@@ -454,3 +454,23 @@ def test_cli_default_table_classifies_high(tmp_path: Path) -> None:
     result = run_cli(["--base", "main"], repo)
     assert result.returncode == 0, result.stderr
     assert result.stdout == "high\nhigh: core/y.txt\n"
+
+
+def test_r5_clean_rename_from_high_to_low_is_classified_high(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(
+        repo,
+        ".github/risk-tiers.yml",
+        'high:\n  - "src/**"\nlow:\n  - "docs/**"\n',
+        "tiers",
+    )
+    commit_file(repo, "src/high.py", "VALUE = 1\n", "high source")
+    git(repo, "checkout", "-q", "-b", "f")
+    (repo / "docs").mkdir()
+    git(repo, "mv", "src/high.py", "docs/low.py")
+    git(repo, "commit", "-q", "-m", "rename to docs")
+
+    result = run_cli(["--base", "main"], repo)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split("\n")[0] == "high"
+    assert "high: src/high.py" in result.stdout
