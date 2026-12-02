@@ -34,4 +34,4 @@ flowchart TD
 
 - Seam: `<end-to-end flow across the sub-issues>`
 - `<concrete input or scenario>` → `<expected observable outcome>`
-- Rollout shape: `<per-subtask PRs into epic/<name> or main, OR single assembled epic branch (<= 3-5K LOC)>`
+- Rollout shape: `<per-subtask PRs into epic/<name> or main, OR single assembled epic branch (small indivisible epic <= 3-5K LOC)>`
