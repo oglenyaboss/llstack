@@ -207,6 +207,7 @@ class HerdrClient(Protocol):
         *,
         direction: str,
         cwd: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]: ...
@@ -258,6 +259,7 @@ class HerdrClient(Protocol):
         *,
         cwd: str,
         label: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]: ...
@@ -389,10 +391,13 @@ class SubprocessHerdr:
         *,
         direction: str,
         cwd: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         args = ["pane", "split", "--pane", anchor, "--direction", direction, "--cwd", cwd]
+        for key, value in sorted((env or {}).items()):
+            args += ["--env", f"{key}={value}"]
         if no_focus:
             args.append("--no-focus")
         return self.run(*args, timeout=timeout)
@@ -471,10 +476,13 @@ class SubprocessHerdr:
         *,
         cwd: str,
         label: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         args = ["tab", "create", "--workspace", workspace, "--cwd", cwd, "--label", label]
+        for key, value in sorted((env or {}).items()):
+            args += ["--env", f"{key}={value}"]
         if no_focus:
             args.append("--no-focus")
         return self.run(*args, timeout=timeout)

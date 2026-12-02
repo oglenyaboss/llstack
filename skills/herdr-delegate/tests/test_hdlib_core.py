@@ -900,7 +900,7 @@ def test_herdr_client_builds_arguments(fake_herdr: Path) -> None:
     client.agent_rename("p1", "w1-abcd")
     client.pane_get("p1")
     client.pane_process_info("p1")
-    client.pane_split("p1", direction="right", cwd="/tmp")
+    client.pane_split("p1", direction="right", cwd="/tmp", env={"B": "2", "A": "1"})
     client.pane_list("w1")
     client.pane_read("p1")
     client.pane_run("p1", "cmd")
@@ -910,7 +910,7 @@ def test_herdr_client_builds_arguments(fake_herdr: Path) -> None:
     client.pane_report_agent("p1", source="s", agent="zcode", state="idle")
     client.pane_release_agent("p1", source="s", agent="zcode")
     client.pane_close("p1")
-    client.tab_create("w1", cwd="/tmp", label="agents x")
+    client.tab_create("w1", cwd="/tmp", label="agents x", env={"B": "2", "A": "1"})
     client.tab_get("t1")
     client.workspace_list()
     assert recorded_calls(fake_herdr) == [
@@ -936,7 +936,21 @@ def test_herdr_client_builds_arguments(fake_herdr: Path) -> None:
         ["agent", "rename", "p1", "w1-abcd"],
         ["pane", "get", "p1"],
         ["pane", "process-info", "--pane", "p1"],
-        ["pane", "split", "--pane", "p1", "--direction", "right", "--cwd", "/tmp", "--no-focus"],
+        [
+            "pane",
+            "split",
+            "--pane",
+            "p1",
+            "--direction",
+            "right",
+            "--cwd",
+            "/tmp",
+            "--env",
+            "A=1",
+            "--env",
+            "B=2",
+            "--no-focus",
+        ],
         ["pane", "list", "--workspace", "w1"],
         ["pane", "read", "p1", "--source", "visible"],
         ["pane", "run", "p1", "cmd"],
@@ -955,6 +969,10 @@ def test_herdr_client_builds_arguments(fake_herdr: Path) -> None:
             "/tmp",
             "--label",
             "agents x",
+            "--env",
+            "A=1",
+            "--env",
+            "B=2",
             "--no-focus",
         ],
         ["tab", "get", "t1"],

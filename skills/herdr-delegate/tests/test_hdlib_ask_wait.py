@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -280,6 +280,7 @@ class FakeHerdr:
         *,
         cwd: str,
         label: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -309,6 +310,7 @@ class FakeHerdr:
         *,
         direction: str,
         cwd: str,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:

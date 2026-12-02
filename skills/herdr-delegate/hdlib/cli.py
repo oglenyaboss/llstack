@@ -7,7 +7,7 @@ from typing import NoReturn
 
 from . import env as hd_env
 from . import inspect as inspector
-from . import spawn
+from . import spawn, wt
 from .errors import HdError
 from .herdr import HerdrClient, SubprocessHerdr
 from .zcode import ZCodeExecutor
@@ -16,7 +16,7 @@ from .zcode_iface import ZCodeAdapter
 USAGE = (
     "\n".join(
         [
-            "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR] [--model M]"
+            "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR | --wt NAME] [--model M]"
             " [--thinking T] [--session FILE]",
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
             "hd wait [--any] <name...> [--timeout MS]",
@@ -27,6 +27,10 @@ USAGE = (
             "hd stop <name>",
             "hd resume <name> [--cwd DIR] [--model M] [--thinking T]",
             "hd note <name> <text>",
+            "hd wt create <name> [--base REF] [--branch BRANCH] [--path DIR] [--no-setup]",
+            "hd wt setup <name>",
+            "hd wt ls",
+            "hd wt rm <name> [options]",
             "",
             "slots: config $HD_CONFIG or ~/.config/hd/config.json; built in:"
             " sidekick worker scout reviewer researcher",
@@ -37,7 +41,7 @@ USAGE = (
 
 CommandHandler = Callable[[Sequence[str], HerdrClient, ZCodeAdapter], str]
 
-SPAWN_FLAGS = ("--agent", "--cwd", "--model", "--thinking", "--session")
+SPAWN_FLAGS = ("--agent", "--cwd", "--wt", "--model", "--thinking", "--session")
 RESUME_FLAGS = ("--cwd", "--model", "--thinking")
 
 
@@ -75,6 +79,7 @@ def _spawn(arguments: Sequence[str], *, client: HerdrClient, zcode: ZCodeAdapter
         zcode=zcode,
         agent=options.get("agent"),
         cwd=options.get("cwd"),
+        worktree=options.get("wt"),
         model=options.get("model"),
         thinking=options.get("thinking"),
         session=options.get("session"),
@@ -118,6 +123,44 @@ def dispatch(
         usage()
     command = argv[0]
     arguments = argv[1:]
+    if command == "wt":
+        if not arguments:
+            usage()
+        sub, rest = arguments[0], arguments[1:]
+        if sub == "ls" and not rest:
+            return wt.cmd_ls(client=client)
+        if sub == "create" and rest and rest[0] and not rest[0].startswith("--"):
+            flags = list(rest[1:])
+            no_setup = "--no-setup" in flags
+            if flags.count("--no-setup") > 1:
+                usage()
+            if no_setup:
+                flags.remove("--no-setup")
+            if any(value.startswith("--") for value in flags[1::2]):
+                usage()
+            options = _flags(flags, ("--base", "--branch", "--path"))
+            return wt.cmd_create(
+                rest[0],
+                base=options.get("base"),
+                branch=options.get("branch"),
+                path=options.get("path"),
+                no_setup=no_setup,
+            )
+        if sub == "setup" and len(rest) == 1 and rest[0] and not rest[0].startswith("--"):
+            return wt.cmd_setup(rest[0])
+        if sub == "rm" and rest and rest[0] and not rest[0].startswith("--"):
+            flags = list(rest[1:])
+            if any(flag not in ("--force", "--delete-branch") for flag in flags) or len(
+                set(flags)
+            ) != len(flags):
+                usage()
+            return wt.cmd_rm(
+                rest[0],
+                force="--force" in flags,
+                delete_branch="--delete-branch" in flags,
+                client=client,
+            )
+        usage()
     if command == "spawn":
         return _spawn(arguments, client=client, zcode=zcode)
     if command == "ask":

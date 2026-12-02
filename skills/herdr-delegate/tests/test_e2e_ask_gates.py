@@ -1547,6 +1547,71 @@ def commit_old_version(env: HdEnv) -> None:
 # --- test_ask.sh: red gate ------------------------------------------------
 
 
+def test_unmanaged_worktree_check_environment(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1", "worker")
+    done_hook(hd_env)
+    log = hd_env.root / "unmanaged-env.json"
+    code = f"import json,os; open({str(log)!r},'w').write(json.dumps(dict(os.environ)))"
+    result = hd_env.hd(
+        "ask",
+        "w1",
+        f"Do the work.\n\nCheck: `python3 -c {code!r}`",
+        env={"MY_SENTINEL": "keep", "HD_WORKTREE_SLOT": "99", "HD_MAIN_ROOT": "stale"},
+    )
+    assert result.returncode == 0, result.output
+    recorded = json.loads(log.read_text())
+    assert recorded["MY_SENTINEL"] == "keep"
+    assert not any(key == "HD_MAIN_ROOT" or key.startswith("HD_WORKTREE_") for key in recorded)
+
+
+def test_worktree_check_and_red_environment(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    old = Path(created.output.strip())
+    root = hd_env.root / "moved"
+    assert hd_env.git("worktree", "move", str(old), str(root)).returncode == 0
+    subdir = root / "subdir"
+    subdir.mkdir()
+    spawned = hd_env.hd("spawn", "w1", "worker", "--cwd", str(subdir))
+    assert spawned.returncode == 0, spawned.output
+    log = hd_env.root / "check-env.log"
+    expected = {
+        "MY_SENTINEL": "keep",
+        "HD_MAIN_ROOT": str(hd_env.repo.resolve()),
+        "HD_WORKTREE_PATH": str(root),
+        "HD_WORKTREE_NAME": "feat-a",
+        "HD_WORKTREE_BRANCH": "feat-a",
+        "HD_WORKTREE_SLOT": "1",
+    }
+    command = "python3 -c " + repr(
+        "import json,os; "
+        + f"open({str(log)!r},'a').write(json.dumps(dict(os.environ))+'\\n'); "
+        + "raise SystemExit(not os.path.exists('../src/impl.txt'))"
+    )
+    hd_env.hook(
+        "on-prompt",
+        f"root = Path({str(root)!r})\n"
+        "(root / 'src/impl.txt').write_text('hello')\n"
+        "(root / 'tests').mkdir(exist_ok=True)\n"
+        "(root / 'tests/test_new.py').write_text('test')\n"
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "turn(session, 'STATUS: done')\n",
+    )
+    result = hd_env.hd(
+        "ask",
+        "w1",
+        f"Do the work.\n\nCheck: `{command}`\nRed: `{command} && true`",
+        env={"MY_SENTINEL": "keep", "HD_WORKTREE_SLOT": "99", "HD_IN_FINISH": "1"},
+    )
+    assert result.returncode == 0, result.output
+    assert "--- red:" in result.output, result.output
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(records) >= 2, result.output
+    for record in records:
+        assert all(record.get(key) == value for key, value in expected.items())
+        assert "HD_IN_FINISH" not in record
+
+
 def test_ask_red_added(hd_env: HdEnv) -> None:
     """run_case ask_red_added (test_ask.sh)."""
     spawn(hd_env, "w1")

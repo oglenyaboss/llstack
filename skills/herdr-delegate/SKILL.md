@@ -49,6 +49,16 @@ Complex logic goes to a worker when Traps and Acceptance cover its edge cases; y
 
 The assigned brief remains the completion criterion while waiting. Elapsed time and other agents finishing are not reasons to shorten it or request an early report. Intervene on a concrete error, a request for a decision, observed work outside the brief, a stalled or ballooning context (e.g., `ctx` approaching or past 200k on `STATUS: still_working` — inspect with `hd peek`, then stop and hand off a narrower brief to a fresh agent if it is looping), or a user instruction. A timeout calls for checking `ctx`, `elapsed`, and progress before continuing the wait.
 
+## Worktrees
+
+Use `hd wt create <name>` to create a managed worktree, `hd wt setup <name>` to retry setup, `hd wt ls` to list checkouts, and `hd wt rm <name>` to remove one. Start an agent there with `hd spawn <name> worker --wt <worktree-name>`. Managed agents and their checks receive `HD_MAIN_ROOT` and `HD_WORKTREE_PATH`, `HD_WORKTREE_NAME`, `HD_WORKTREE_BRANCH`, and `HD_WORKTREE_SLOT`.
+
+The optional `.llstack/wt-setup` and `.llstack/wt-teardown` hooks run the selected worktree's code with your permissions; use them only with trusted branches. Update them when dependencies, environment, code generation, or test services change. `hd wt create --no-setup` skips setup. Forced removal after teardown failure can leave external resources behind.
+
+If an interrupted create left an unmarked registered checkout, setup and removal refuse it. Inspect the reported canonical checkout; only if you verify it is the intended checkout, remove it with `git worktree remove <path>` without force, then run `hd wt rm <name> --force` to clear the provisional slot.
+
+Ordinary unmanaged worktrees remain supported: create them with `git worktree add` or `herdr worktree create`, then use `hd spawn <name> worker --cwd <dir>`.
+
 ## Briefs in hd
 
 The first `@file` or structured brief of a `worker` is checked before it is sent: all nine sections — `Goal:`, `Context:`, `Decisions:`, `Requirements:`, `Removes:`, `Traps:`, `Acceptance:`, `Scope:`, `Check:` — start their own line; `Removes:` and `Traps:` have content (`nothing` and `none — <reason>` when there is nothing to report); `Scope:` carries at least one backticked path; `Acceptance:` has a non-empty `Seam:` line and one `input → expected` line per distinct `R[0-9]+` in `Requirements:` (at least one); `Check:` runs a real verification command, not `true`, `:`, a standalone `git diff --check`, or `--listTests`. A rejection prints every violation and sends nothing; fix the brief per [../brief/SKILL.md](../brief/SKILL.md). Non-code errands go to a `scout` or `sidekick`. Follow-up asks are not checked. Read-only roles (`scout`, `reviewer`, `researcher`) cannot carry a `^Check:` line: `hd ask` rejects it on every ask before prompting.
