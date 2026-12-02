@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -483,3 +484,323 @@ def test_zcode_live_pane_blocks_removal(hd_env: HdEnv) -> None:
     assert hd_env.hd("stop", "w1").returncode == 0
     removed = hd_env.hd("wt", "rm", "feat-a")
     assert removed.returncode == 0, removed.output
+
+
+def test_setup_hook_env_and_clean_stdout(hd_env: HdEnv) -> None:
+    import subprocess
+
+    hook = hd_env.repo / ".llstack" / "wt-setup"
+    hook.parent.mkdir()
+    hook.write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$HD_MAIN_ROOT" "$HD_WORKTREE_PATH" '
+        '"$HD_WORKTREE_NAME" "$HD_WORKTREE_BRANCH" "$HD_WORKTREE_SLOT" '
+        '"$SENTINEL" > marker\necho noisy\n'
+    )
+    hook.chmod(0o755)
+    assert hd_env.git("add", ".llstack").returncode == 0
+    assert (
+        hd_env.git(
+            "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "hook"
+        ).returncode
+        == 0
+    )
+    result = subprocess.run(
+        [str(hd_env.hd_path), "wt", "create", "feat-a"],
+        cwd=hd_env.repo,
+        env=hd_env.child_env({"SENTINEL": "present"}),
+        capture_output=True,
+        text=True,
+    )
+    path = hd_env.home / ".herdr" / "worktrees" / hd_env.repo.name / "feat-a"
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(path.resolve()) + "\n"
+    assert "noisy" in result.stderr
+    assert (path / "marker").read_text().splitlines() == [
+        str(hd_env.repo.resolve()),
+        str(path.resolve()),
+        "feat-a",
+        "feat-a",
+        "1",
+        "present",
+    ]
+
+
+def commit_hook(hd_env: HdEnv, name: str, body: str, executable: bool = True) -> None:
+    hook = hd_env.repo / ".llstack" / name
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\n" + body + "\n")
+    hook.chmod(0o755 if executable else 0o644)
+    assert hd_env.git("add", ".llstack").returncode == 0
+    result = hd_env.git(
+        "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "hook"
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_setup_failure_recovery_and_branch(hd_env: HdEnv) -> None:
+    commit_hook(hd_env, "wt-setup", "exit 1")
+    failed = hd_env.hd("wt", "create", "feat-a")
+    assert (
+        failed.returncode == 1
+        and "hd wt setup feat-a" in failed.output
+        and "hd wt rm feat-a --force" in failed.output
+    )
+    entry = registry(hd_env, "feat-a")
+    path = Path(entry["path"])
+    assert path.is_dir() and entry["status"] == "setup_failed" and entry["slot"] == 1
+    assert hd_env.hd("wt", "create", "feat-b", "--no-setup").returncode == 0
+    assert registry(hd_env, "feat-b")["slot"] == 2
+    hook = path / ".llstack" / "wt-setup"
+    hook.write_text("#!/bin/sh\necho $HD_WORKTREE_SLOT:$HD_WORKTREE_BRANCH > marker\n")
+    assert hd_env.git("switch", "-c", "other", cwd=path).returncode == 0
+    setup = hd_env.hd("wt", "setup", "feat-a")
+    assert setup.returncode == 0, setup.output
+    assert (path / "marker").read_text().strip() == "1:other"
+    assert registry(hd_env, "feat-a")["status"] == "ready"
+    assert hd_env.hd("wt", "setup", "missing").returncode == 1
+
+
+def test_nonexecutable_setup_and_no_setup(hd_env: HdEnv) -> None:
+    commit_hook(hd_env, "wt-setup", "exit 0", executable=False)
+    result = hd_env.hd("wt", "create", "feat-a")
+    assert result.returncode == 1 and "chmod +x" in result.output
+    assert registry(hd_env, "feat-a")["status"] == "setup_failed"
+    result = hd_env.hd("wt", "create", "feat-b", "--no-setup")
+    assert result.returncode == 0 and registry(hd_env, "feat-b")["status"] == "ready"
+
+
+def test_branch_local_hook(hd_env: HdEnv) -> None:
+    commit_hook(hd_env, "wt-setup", "echo main-v1 > marker")
+    assert hd_env.git("switch", "-c", "feat-branch").returncode == 0
+    hook = hd_env.repo / ".llstack" / "wt-setup"
+    hook.write_text("#!/bin/sh\necho branch-v2 > marker\n")
+    assert hd_env.git("add", ".llstack").returncode == 0
+    assert (
+        hd_env.git(
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "branch hook",
+        ).returncode
+        == 0
+    )
+    assert hd_env.git("switch", "-").returncode == 0
+    result = hd_env.hd("wt", "create", "wt-b", "--branch", "feat-branch")
+    assert result.returncode == 0, result.output
+    assert (Path(result.output.strip()) / "marker").read_text().strip() == "branch-v2"
+
+
+def test_teardown_failure_force_and_slot_reuse(hd_env: HdEnv) -> None:
+    commit_hook(hd_env, "wt-teardown", "exit 1")
+    created = hd_env.hd("wt", "create", "feat-a")
+    path = Path(created.output.strip())
+    failed = hd_env.hd("wt", "rm", "feat-a")
+    assert failed.returncode == 1 and path.is_dir()
+    assert registry(hd_env, "feat-a")["status"] == "ready"
+    assert registry(hd_env, "feat-a")["slot"] == 1
+    assert hd_env.git("show-ref", "--verify", "refs/heads/feat-a").returncode == 0
+    forced = hd_env.hd("wt", "rm", "feat-a", "--force")
+    assert (
+        forced.returncode == 0
+        and "WARNING" in forced.output
+        and "external resources" in forced.output
+    )
+    assert not path.exists()
+    assert hd_env.hd("wt", "create", "feat-b").returncode == 0
+    assert registry(hd_env, "feat-b")["slot"] == 1
+
+
+def test_teardown_locked_retry_once(hd_env: HdEnv) -> None:
+    counter = hd_env.root / "counter"
+    commit_hook(hd_env, "wt-teardown", f"echo ran >> '{counter}'")
+    created = hd_env.hd("wt", "create", "feat-a")
+    path = Path(created.output.strip())
+    assert hd_env.git("worktree", "lock", str(path)).returncode == 0
+    assert hd_env.hd("wt", "rm", "feat-a", "--force").returncode == 1
+    assert registry(hd_env, "feat-a")["teardown_done"] is True
+    assert hd_env.git("worktree", "unlock", str(path)).returncode == 0
+    assert hd_env.hd("wt", "rm", "feat-a", "--force").returncode == 0
+    assert counter.read_text().splitlines() == ["ran"]
+
+
+def test_teardown_environment(hd_env: HdEnv) -> None:
+    marker = hd_env.root / "teardown-env"
+    commit_hook(
+        hd_env,
+        "wt-teardown",
+        "test -d \"$HD_WORKTREE_PATH\" || exit 1\nprintf '%s\\n' "
+        '"$HD_MAIN_ROOT" "$HD_WORKTREE_PATH" "$HD_WORKTREE_NAME" '
+        f'"$HD_WORKTREE_BRANCH" "$HD_WORKTREE_SLOT" > \'{marker}\'',
+    )
+    created = hd_env.hd("wt", "create", "feat-a")
+    path = Path(created.output.strip())
+    assert hd_env.hd("wt", "rm", "feat-a").returncode == 0
+    assert marker.read_text().splitlines() == [
+        str(hd_env.repo.resolve()),
+        str(path),
+        "feat-a",
+        "feat-a",
+        "1",
+    ]
+    assert not path.exists()
+
+
+def test_killed_supervisor_orphan_recovery(hd_env: HdEnv) -> None:
+    import signal
+    import subprocess
+
+    started = hd_env.root / "hook-started"
+    commit_hook(hd_env, "wt-setup", f"sleep 300 &\necho started > '{started}'\nwait")
+    supervisor = subprocess.Popen(
+        [str(hd_env.hd_path), "wt", "create", "feat-a"],
+        cwd=hd_env.repo,
+        env=hd_env.child_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    metadata = hd_env.repo / ".git" / "hd-wt" / "feat-a.json"
+    try:
+        deadline = time.monotonic() + 10
+        entry: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if metadata.exists():
+                entry = json.loads(metadata.read_text())
+                if entry.get("hook_identity") and started.exists():
+                    break
+            time.sleep(0.02)
+        assert entry.get("hook_identity") and started.exists()
+        pgid = entry["hook_pgid"]
+        supervisor.kill()
+        supervisor.wait(timeout=5)
+        refused = hd_env.hd("wt", "rm", "feat-a")
+        assert refused.returncode == 1
+        removed = hd_env.hd("wt", "rm", "feat-a", "--force")
+        assert removed.returncode == 0, removed.output
+        assert not Path(entry["path"]).exists()
+        from hdlib.wt import _group_alive
+
+        assert not _group_alive(pgid)
+        entry = {}
+    finally:
+        if supervisor.poll() is None:
+            supervisor.kill()
+            supervisor.wait()
+        if entry.get("hook_pgid"):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(entry["hook_pgid"], signal.SIGKILL)
+
+
+def test_setup_recovers_killed_create(hd_env: HdEnv) -> None:
+    import signal
+    import subprocess
+
+    started = hd_env.root / "hook-started"
+    commit_hook(hd_env, "wt-setup", f"sleep 300 &\necho started > '{started}'\nwait")
+    supervisor = subprocess.Popen(
+        [str(hd_env.hd_path), "wt", "create", "feat-a"],
+        cwd=hd_env.repo,
+        env=hd_env.child_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    metadata = hd_env.repo / ".git" / "hd-wt" / "feat-a.json"
+    entry: dict[str, Any] = {}
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if metadata.exists():
+                entry = json.loads(metadata.read_text())
+                if entry.get("hook_identity") and started.exists():
+                    break
+            time.sleep(0.02)
+        assert entry.get("hook_identity") and started.exists()
+        supervisor.kill()
+        supervisor.wait(timeout=5)
+        hook = Path(entry["path"]) / ".llstack" / "wt-setup"
+        hook.write_text("#!/bin/sh\necho $HD_WORKTREE_SLOT > marker\n")
+        result = hd_env.hd("wt", "setup", "feat-a")
+        assert result.returncode == 0, result.output
+        assert (Path(entry["path"]) / "marker").read_text().strip() == "1"
+        assert registry(hd_env, "feat-a")["status"] == "ready"
+        from hdlib.wt import _group_alive
+
+        assert not _group_alive(entry["hook_pgid"])
+        entry = {}
+    finally:
+        if supervisor.poll() is None:
+            supervisor.kill()
+            supervisor.wait()
+        if entry.get("hook_pgid"):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(entry["hook_pgid"], signal.SIGKILL)
+
+
+def test_executable_no_setup_skips_hook(hd_env: HdEnv) -> None:
+    commit_hook(hd_env, "wt-setup", "touch marker")
+    result = hd_env.hd("wt", "create", "feat-a", "--no-setup")
+    assert result.returncode == 0
+    assert not (Path(result.output.strip()) / "marker").exists()
+    assert registry(hd_env, "feat-a")["status"] == "ready"
+
+
+def test_nonexecutable_teardown(hd_env: HdEnv) -> None:
+    commit_hook(hd_env, "wt-teardown", "exit 0", executable=False)
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0
+    result = hd_env.hd("wt", "rm", "feat-a")
+    assert result.returncode == 1 and "chmod +x" in result.output
+    assert registry(hd_env, "feat-a")["status"] == "ready"
+    result = hd_env.hd("wt", "rm", "feat-a", "--force")
+    assert result.returncode == 0 and "WARNING" in result.output
+
+
+def test_recovery_refuses_unattributed_process(hd_env: HdEnv) -> None:
+    import subprocess
+
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0
+    process = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    metadata = hd_env.repo / ".git" / "hd-wt" / "feat-a.json"
+    try:
+        entry = json.loads(metadata.read_text())
+        entry["status"] = "creating"
+        entry["hook_pgid"] = process.pid
+        entry["hook_identity"] = ["not-the-boot", "not-the-start"]
+        metadata.write_text(json.dumps(entry))
+        result = hd_env.hd("wt", "rm", "feat-a", "--force")
+        assert result.returncode == 1 and "cannot safely identify" in result.output
+        assert process.poll() is None
+        assert Path(entry["path"]).is_dir()
+    finally:
+        process.kill()
+        process.wait()
+
+
+def test_setup_state_recovery_and_removing_refusal(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0
+    metadata = hd_env.repo / ".git" / "hd-wt" / "feat-a.json"
+    entry = json.loads(metadata.read_text())
+    entry["status"] = "creating"
+    metadata.write_text(json.dumps(entry))
+    assert hd_env.hd("wt", "setup", "feat-a").returncode == 0
+    assert registry(hd_env, "feat-a")["status"] == "ready"
+    entry = registry(hd_env, "feat-a")
+    entry["status"] = "removing"
+    metadata.write_text(json.dumps(entry))
+    assert hd_env.hd("wt", "setup", "feat-a").returncode == 1
+    assert registry(hd_env, "feat-a")["status"] == "removing"
+
+
+def test_teardown_uses_current_branch(hd_env: HdEnv) -> None:
+    marker = hd_env.root / "branch"
+    commit_hook(hd_env, "wt-teardown", f'echo "$HD_WORKTREE_BRANCH" > "{marker}"')
+    created = hd_env.hd("wt", "create", "feat-a")
+    path = Path(created.output.strip())
+    assert hd_env.git("switch", "-c", "other", cwd=path).returncode == 0
+    result = hd_env.hd("wt", "rm", "feat-a")
+    assert result.returncode == 0, result.output
+    assert marker.read_text().strip() == "other"

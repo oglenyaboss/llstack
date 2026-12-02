@@ -1372,6 +1372,8 @@ def test_cli_usage_without_a_command(
         " sidekick worker scout reviewer researcher"
     )
     assert "hd wt create" in cli.USAGE
+    assert "--no-setup" in cli.USAGE
+    assert "hd wt setup" in cli.USAGE
     assert "hd wt ls" in cli.USAGE
     assert "hd wt rm" in cli.USAGE
     assert cli.USAGE.endswith("\n")

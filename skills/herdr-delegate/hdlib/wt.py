@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
+import sys
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +20,7 @@ from .herdr import HerdrClient, _git
 from .locks import FileLock
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+HOOK_TIMEOUT_S = 600
 
 
 def validate_name(name: str) -> None:
@@ -66,8 +71,236 @@ def current_branch(directory: str | Path) -> str:
 
 
 def worktree_env(directory: str | Path = ".") -> dict[str, str]:
-    main, common = main_root_and_common_dir(directory)
-    return {"HD_MAIN_ROOT": str(main), "HD_GIT_COMMON_DIR": str(common)}
+    found = resolve_worktree(directory)
+    if found is None:
+        return {}
+    _, entry = found
+    if entry["status"] != "ready" or _identity(_git_dir(directory)) != entry["id"]:
+        return {}
+    main, _ = main_root_and_common_dir(directory)
+    return hook_env(main, entry)
+
+
+def hook_env(main: Path, entry: dict[str, Any]) -> dict[str, str]:
+    path = os.path.realpath(entry["path"])
+    branch = git(path, "symbolic-ref", "--short", "-q", "HEAD")
+    return {
+        "HD_MAIN_ROOT": str(main),
+        "HD_WORKTREE_PATH": path,
+        "HD_WORKTREE_NAME": entry["name"],
+        "HD_WORKTREE_BRANCH": branch.stdout.strip() if branch.returncode == 0 else "",
+        "HD_WORKTREE_SLOT": str(entry["slot"]),
+    }
+
+
+def _process_info(pid: int) -> tuple[str, int, int, str] | None:
+    try:
+        stat = (Path("/proc") / str(pid) / "stat").read_text()
+        fields = stat[stat.rfind(")") + 2 :].split()
+        return fields[0], int(fields[2]), int(fields[3]), fields[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _proc_available() -> bool:
+    return Path("/proc/sys/kernel/random/boot_id").is_file()
+
+
+def _ps(*args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["ps", *args],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _hook_identity(pid: int) -> list[str] | None:
+    try:
+        if os.getpgid(pid) != pid or os.getsid(pid) != pid:
+            return None
+    except OSError:
+        return None
+    if _proc_available():
+        info = _process_info(pid)
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            return None
+        if not info or info[1:3] != (pid, pid) or not boot:
+            return None
+        return [boot, info[3]]
+    output = _ps("-p", str(pid), "-o", "lstart=")
+    if output is None:
+        return None
+    start = " ".join(output.split())
+    if not re.fullmatch(
+        r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+        r"(?:[1-9]|[12][0-9]|3[01]) (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] [0-9]{4}",
+        start,
+    ):
+        return None
+    weekday, month, day, _, year = start.split()
+    try:
+        observed = date(
+            int(year),
+            (
+                ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            ).index(month)
+            + 1,
+            int(day),
+        )
+    except ValueError:
+        return None
+    if ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][observed.weekday()] != weekday:
+        return None
+    try:
+        if os.getpgid(pid) != pid or os.getsid(pid) != pid:
+            return None
+    except OSError:
+        return None
+    return ["ps", start]
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    found = False
+    if _proc_available():
+        try:
+            for item in Path("/proc").iterdir():
+                if item.name.isdigit():
+                    info = _process_info(int(item.name))
+                    if info and info[1] == pgid:
+                        found = True
+                        if info[0] != "Z":
+                            return True
+        except OSError:
+            return True
+    else:
+        output = _ps("-A", "-o", "pgid=", "-o", "stat=")
+        if output is None:
+            return True
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) != 2 or not fields[0].isdigit() or not fields[1]:
+                return True
+            if int(fields[0]) == pgid:
+                found = True
+                if not fields[1].startswith("Z"):
+                    return True
+    return not found
+
+
+def _wait_group(pgid: int) -> None:
+    deadline = time.monotonic() + 5
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            raise HdError("hook process group did not terminate")
+        time.sleep(0.02)
+
+
+def recover_hook(common: Path, entry: dict[str, Any], *, terminate: bool) -> None:
+    pgid = entry.get("hook_pgid")
+    if pgid is None:
+        return
+    if (
+        not isinstance(pgid, int)
+        or isinstance(pgid, bool)
+        or pgid <= 1
+        or pgid > 2147483647
+        or pgid == os.getpgrp()
+    ):
+        raise HdError("unsafe recorded hook process group; manual recovery required")
+    if _group_alive(pgid):
+        if not terminate:
+            raise HdError("hook process group is still alive; use --force recovery")
+        identity = _hook_identity(pgid)
+        if not identity or entry.get("hook_identity") != identity:
+            raise HdError("cannot safely identify hook process group; manual recovery required")
+        os.killpg(pgid, signal.SIGKILL)
+        _wait_group(pgid)
+    entry.pop("hook_pgid", None)
+    entry.pop("hook_identity", None)
+    save_entry(common, entry)
+
+
+def run_hook(main: Path, common: Path, entry: dict[str, Any], kind: str) -> None:
+    hook = Path(entry["path"]) / ".llstack" / f"wt-{kind}"
+    if not hook.is_file():
+        return
+    if not os.access(hook, os.X_OK):
+        raise HdError(f"{hook} is not executable; chmod +x {hook}")
+    read_fd, write_fd = os.pipe()
+    try:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import os,sys; fd=int(sys.argv[1]); "
+                "go=os.read(fd,1); os.close(fd); "
+                "go == b'1' and os.execv(sys.argv[2], sys.argv[2:])",
+                str(read_fd),
+                str(hook),
+            ],
+            cwd=entry["path"],
+            env={**os.environ, **hook_env(main, entry)},
+            stdout=sys.stderr,
+            stderr=sys.stderr,
+            start_new_session=True,
+            pass_fds=(read_fd,),
+        )
+    except OSError as error:
+        os.close(write_fd)
+        raise HdError(f"cannot start {hook}: {error}") from error
+    finally:
+        os.close(read_fd)
+    group_clean = True
+    try:
+        entry["hook_pgid"] = process.pid
+        entry["hook_identity"] = _hook_identity(process.pid)
+        if entry["hook_identity"] is None:
+            raise HdError("cannot safely identify hook process group; hook not started")
+        save_entry(common, entry)
+        os.write(write_fd, b"1")
+        os.close(write_fd)
+        write_fd = -1
+        try:
+            code = process.wait(timeout=HOOK_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            group_clean = False
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            _wait_group(process.pid)
+            group_clean = True
+            raise HdError(f"{hook} timed out after {HOOK_TIMEOUT_S}s") from None
+        if code:
+            raise HdError(f"{hook} failed (exit {code})")
+    except BaseException:
+        if process.poll() is None:
+            group_clean = False
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            _wait_group(process.pid)
+            group_clean = True
+        raise
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        if group_clean:
+            entry.pop("hook_pgid", None)
+            entry.pop("hook_identity", None)
+            save_entry(common, entry)
 
 
 def registry_lock(common: Path) -> FileLock:
@@ -193,7 +426,9 @@ def reconcile(
     return retained
 
 
-def cmd_create(name: str, *, base: str | None, branch: str | None, path: str | None) -> str:
+def cmd_create(
+    name: str, *, base: str | None, branch: str | None, path: str | None, no_setup: bool = False
+) -> str:
     validate_name(name)
     main, common = main_root_and_common_dir()
     target = os.path.realpath(
@@ -266,9 +501,53 @@ def cmd_create(name: str, *, base: str | None, branch: str | None, path: str | N
         if gd is None:
             raise HdError(f"cannot resolve git directory for {target}")
         (Path(gd) / "hd-wt-id").write_text(entry["id"] + "\n", encoding="utf-8")
-        entry["git_dir"], entry["status"] = gd, "ready"
+        entry["git_dir"] = gd
+        save_entry(common, entry)
+        try:
+            if not no_setup:
+                run_hook(main, common, entry, "setup")
+        except HdError as error:
+            entry["status"] = "setup_failed"
+            save_entry(common, entry)
+            raise HdError(f"{error}; run hd wt setup {name} or hd wt rm {name} --force") from error
+        entry["status"] = "ready"
         save_entry(common, entry)
         return target
+    finally:
+        lock.release()
+
+
+def cmd_setup(name: str) -> str:
+    main, common = main_root_and_common_dir()
+    lock = entry_lock(common, name)
+    lock.acquire()
+    try:
+        entry = load_entry(common, name)
+        if entry is None:
+            raise HdError(f"unknown worktree {name}")
+        if entry["status"] not in ("ready", "setup_failed", "creating"):
+            raise HdError(f"worktree {name} cannot be set up while removing")
+        match = _active(worktrees(main)).get(entry["id"])
+        if not match:
+            raise HdError(f"worktree {name} identity mismatch")
+        if entry["path"] != match[0]:
+            entry["previous_paths"] = list(
+                dict.fromkeys([*entry.get("previous_paths", []), entry["path"]])
+            )
+        entry["path"], entry["git_dir"] = match
+        recover_hook(common, entry, terminate=True)
+        entry["status"] = "creating"
+        entry.pop("teardown_done", None)
+        save_entry(common, entry)
+        try:
+            run_hook(main, common, entry, "setup")
+        except HdError:
+            entry["status"] = "setup_failed"
+            save_entry(common, entry)
+            raise
+        entry["status"] = "ready"
+        save_entry(common, entry)
+        return ""
     finally:
         lock.release()
 
@@ -438,9 +717,29 @@ def cmd_rm(name: str, *, force: bool, delete_branch: bool, client: HerdrClient) 
                 and git(main, "merge-base", "--is-ancestor", branch_ref, "HEAD").returncode != 0
             ):
                 raise HdError(f"branch {branch} is not merged into main HEAD")
+        recover_hook(common, entry, terminate=force)
         if match:
+            previous_status = entry["status"]
             entry["status"] = "removing"
             save_entry(common, entry)
+            if entry.get("teardown_done") is not True:
+                try:
+                    run_hook(main, common, entry, "teardown")
+                except HdError as error:
+                    if "hook_pgid" in entry:
+                        raise
+                    if not force:
+                        entry["status"] = previous_status
+                        save_entry(common, entry)
+                        raise
+                    print(
+                        f"WARNING: teardown failed: {error}; external resources for slot "
+                        f"{entry['slot']} may remain",
+                        file=sys.stderr,
+                    )
+                else:
+                    entry["teardown_done"] = True
+                    save_entry(common, entry)
             checked(main, "worktree", "remove", *(["--force"] if force else []), path)
         registry = registry_lock(common)
         registry.acquire()
