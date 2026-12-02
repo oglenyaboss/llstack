@@ -215,7 +215,7 @@ def glob_to_regex(glob: str) -> re.Pattern[str]:
 
 def changed_files(base: str, cwd: Path) -> list[str]:
     merge_base = _git(["merge-base", "HEAD", base], cwd).strip()
-    output = _git(["diff", "--name-only", "-z", merge_base], cwd)
+    output = _git(["diff", "--name-only", "-z", "--no-renames", merge_base, "--"], cwd)
     return [name for name in output.split("\0") if name]
 
 

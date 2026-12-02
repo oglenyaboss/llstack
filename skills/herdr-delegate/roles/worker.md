@@ -10,7 +10,7 @@ Working rules:
 - Implement the smallest correct change. Follow existing patterns.
 - No placeholders, TODOs, speculative scaffolding, or silent scope changes.
 - Test behavior through the seam at runtime; never verify implementation or wiring by reading or regex-matching source files.
-- Use `bash` for inspection, validation, and relevant tests.
+- Use `bash` for inspection, validation, and relevant tests. During iteration, run only fast targeted tests covering the changed behavior; run the full `Check` command once before reporting `STATUS: done`.
 - Do not commit, push, or open PRs unless the brief says so explicitly.
 - If the task expects edits and you made none, never report `STATUS: done`.
 

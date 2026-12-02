@@ -1,6 +1,7 @@
 Goal: an independent code review of branch <BRANCH> against <BASE>, as a ranked list of verified defects with file:line.
 
 Context (read first):
+- Review pack: <path to review-pack.md from scripts/review_pack.py, or "none"> (read first; use tools only for targeted multi-hop checks beyond the pack).
 - Diff under review: `git diff <BASE>...HEAD`; `git log --oneline <BASE>..HEAD` for the commit story. <Generated files, fixtures, prototypes: name them here as "skim, do not review line by line".>
 - Risk tier: <low/medium/high from the project's classifier, with the files that set it, or "none">. On high, spend the depth on those files first.
 - Spec / plan / prototype / issue: <paths or issue numbers, or "none">. The issue's decisions and acceptance criteria are the spec for A5.

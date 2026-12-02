@@ -12,11 +12,14 @@ Order by the repo's priority labels, then by age. Do not start with whatever is 
 
 ### 2. Re-check the facts
 
-Open the issue and check its claims at the current base commit, not the commit recorded at readiness. Base moves; a fact checked last week may be false now.
+For a `ready-for-agent` issue, verify that it carries a recorded, resolvable `BASE_SHA` (`git rev-parse --verify <BASE_SHA>^{commit}` succeeds) before using the diff shortcut:
 
-- All facts hold: continue, carrying the issue's brief sections (`Goal` through `Check`) directly into the worker brief instead of re-deriving them (adjusting `Context`, `Scope`, or `Check` only if base moved or the issue splits into sequential briefs).
-- A fact fails and the ask is unchanged: correct the body with a comment and continue.
-- A fact fails and changes the work, or the body needs a choice it does not contain: comment with the question, set `needs-info`, next issue.
+- `BASE_SHA` is recorded and resolvable, and either `HEAD == BASE_SHA` or `git diff --name-only <BASE_SHA>..HEAD -- <paths from Scope and Context>` exits 0 with empty output: facts still hold — skip recon scouts and carry the issue's brief sections (`Goal` through `Check`) directly into the worker brief.
+- `BASE_SHA` is recorded and resolvable, and the diff touches paths named in `Scope` or `Context`: re-check only the affected facts at the current base commit (read the diff directly for 1–2 files, or run a `Depth: quick` scout).
+- `BASE_SHA` is missing or unresolvable (or the diff command fails): do not treat empty output as untouched; re-check the issue's facts against the current base commit (read directly for 1–2 files, or run a `Depth: quick` scout).
+  - All facts still hold: carry the brief sections into the worker brief (adjusting `Context`, `Scope`, or `Check` only if base moved or the issue splits into sequential briefs).
+  - A fact fails and the ask is unchanged: correct the body with a comment and continue.
+  - A fact fails and changes the work, or the body needs a choice it does not contain: comment with the question, set `needs-info`, next issue.
 
 Improvising here is how a batch of small changes becomes one surprising PR.
 
