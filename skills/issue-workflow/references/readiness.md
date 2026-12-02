@@ -84,7 +84,7 @@ Estimate the risk tier by matching the paths the change will touch against `.git
 
 The estimate at readiness is the expected tier. The diff decides the actual tier at PR time, and the review policy decides whether the escalation blocks the merge. An agent may raise a tier. Lowering one belongs to the policy, not to the issue author.
 
-Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked ready.
+Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked ready. When splitting an epic into more than two child issues, group shared contracts and hotspot files into a serial Wave 0 ticket, keep parallel Wave 1..K leaves disjoint in `Scope` and semantics, assign an explicit seam owner for cross-module convergence, and record the resulting Mermaid DAG in the parent container per [../templates/epic-container.md](../templates/epic-container.md).
 
 ### Apply
 

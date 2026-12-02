@@ -51,7 +51,7 @@ The assigned brief remains the completion criterion while waiting. Elapsed time 
 
 ## Worktrees
 
-Use `hd wt create <name>` to create a managed worktree, `hd wt setup <name>` to retry setup, `hd wt ls` to list checkouts, and `hd wt rm <name>` to remove one. Start an agent there with `hd spawn <name> worker --wt <worktree-name>`. Managed agents and their checks receive `HD_MAIN_ROOT` and `HD_WORKTREE_PATH`, `HD_WORKTREE_NAME`, `HD_WORKTREE_BRANCH`, and `HD_WORKTREE_SLOT`.
+Use `hd wt create <name>` to create a managed worktree, `hd wt setup <name>` to retry setup, `hd wt ls` to list checkouts, and `hd wt rm <name>` to remove one. Start an agent there with `hd spawn <name> worker --wt <worktree-name>`. Managed agents and their checks receive `HD_MAIN_ROOT` and `HD_WORKTREE_PATH`, `HD_WORKTREE_NAME`, `HD_WORKTREE_BRANCH`, and `HD_WORKTREE_SLOT`. For opt-in multi-issue parallel waves (`N = 2–3` disjoint `ready-for-agent` issues + mixed `hd wait --any` across workers and reviewers), follow [../issue-workflow/references/parallel-waves.md](../issue-workflow/references/parallel-waves.md).
 
 The optional `.llstack/wt-setup` and `.llstack/wt-teardown` hooks run the selected worktree's code with your permissions; use them only with trusted branches. Update them when dependencies, environment, code generation, or test services change. `hd wt create --no-setup` skips setup. Forced removal after teardown failure can leave external resources behind.
 

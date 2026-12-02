@@ -38,6 +38,8 @@ A batch is every ready issue outside an epic, carried by one PR.
 - Review goes commit by commit: each commit against its issue, then the seams between commits in the whole diff.
 - An issue that fails review leaves the batch: revert its commit or rebuild the branch without it, and apply `rework`. The rest go on.
 
+- Opt-in parallel wave mode for strictly disjoint `ready-for-agent` issues (`N = 2–3` worktrees + pipelined review): see [parallel-waves.md](parallel-waves.md). When not opted in, execute one issue or batch serially.
+
 Claim each issue with an assignee before starting. Release the claim if you stop.
 
 ### 4. Implement and check
@@ -75,7 +77,7 @@ The decision owner checks the behavior where they use it and comments with what 
 
 ### 9. Keep one batch in review
 
-While a batch is in review, do not start the next one. Two batches in review means two sets of evidence to hold in mind and two diffs to reconcile when the first one changes.
+While a batch is in review, do not start the next one. Two batches in review means two sets of evidence to hold in mind and two diffs to reconcile when the first one changes. This serial limit applies to default single-checkout batches; opt-in parallel wave runs pipeline per-worktree review across strictly disjoint scopes per [parallel-waves.md](parallel-waves.md).
 
 ## The completion ladder
 
