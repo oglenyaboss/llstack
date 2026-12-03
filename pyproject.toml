@@ -27,6 +27,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 python_version = "3.9"
 strict = true
 files = [
+    "scripts",
     "tests",
     "skills/pr-risk/scripts",
     "skills/pr-risk/tests",

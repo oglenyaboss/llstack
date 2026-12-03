@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "journal_stats.py"
+
+
+def _load_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("journal_stats", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["journal_stats"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+MOD = _load_module()
+
+FIXTURE_LINES = [
+    json.dumps(
+        {
+            "event": "ask",
+            "ts": "2026-11-09T10:00:00+05:00",
+            "role": "worker",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "status": "STATUS: done",
+            "autofix": 0,
+            "scope": ["a"],
+            "outside_scope": [],
+        }
+    ),
+    json.dumps(
+        {
+            "event": "ask",
+            "ts": "2026-11-20T10:00:00+05:00",
+            "role": "worker",
+            "model": "openai-codex/gpt-6.2-astra",
+            "status": "СТАТУС: готово",
+            "autofix": "1",
+            "scope": ["a"],
+            "outside_scope": ["b"],
+        }
+    ),
+    json.dumps(
+        {
+            "event": "ask",
+            "ts": "2026-11-21T10:00:00+05:00",
+            "role": "reviewer",
+            "model": "gpt-6.2-sol",
+            "status": "STATUS: needs_decision",
+            "autofix": None,
+        }
+    ),
+    json.dumps(
+        {
+            "event": "ask",
+            "ts": "2026-12-03T16:15:20+0500",
+            "role": "scout",
+            "model": "opencode-go/hy4-flash",
+            "status": "СТАТУС: нужно решение",
+        }
+    ),
+    json.dumps({"event": "note", "ts": "2026-12-04T10:00:00+05:00", "text": "ignored"}),
+    json.dumps(
+        {
+            "event": "ask",
+            "ts": "2026-11-15T10:00:00+05:00",
+            "role": "sidekick",
+            "model": "pi default",
+            "status": "",
+            "autofix": 0,
+        }
+    ),
+]
+
+EXPECTED_BLOCK = (
+    "`hd` writes one line per task to a local journal. From 9 November to 3 December 2026:\n"
+    "\n"
+    "- **5** delegated tasks: 2 to workers, 1 to scouts, 1 to reviewers, "
+    "1 to the sidekick, 0 to researchers.\n"
+    "- **60%** ran on cheap models. The rest ran on strong models: "
+    "1 worker tasks and 1 reviews.\n"
+    '- **1** times a worker said "done" and a gate disagreed, so `hd` sent the task back. '
+    "That is 33% of the 3 tasks since auto-return shipped.\n"
+    "- **2** times a worker stopped and asked for a decision instead of guessing.\n"
+    "- In **1** of 2 tasks with a Scope, `hd` flagged files changed outside it. "
+    "Some were my own parallel edits: `hd` sees what changed, not who changed it.\n"
+)
+
+
+def test_render_fixture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("\n".join(FIXTURE_LINES) + "\n", encoding="utf-8")
+    rc = MOD.main(["--journal", str(journal)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out == EXPECTED_BLOCK
+    assert captured.err == ""
+
+
+def test_render_cross_year_dates() -> None:
+    records = [
+        {"event": "ask", "ts": "2026-12-30T10:00:00+05:00", "role": "worker"},
+        {"event": "ask", "ts": "2027-01-02T10:00:00+05:00", "role": "worker"},
+    ]
+    out = MOD.render(MOD.summarize(records))
+    first_line = out.splitlines()[0]
+    assert first_line.endswith("From 30 December 2026 to 2 January 2027:")
+
+
+def test_replace_block_in_readme(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("\n".join(FIXTURE_LINES) + "\n", encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "# T\n\nintro\n<!-- journal-stats:start -->\nold\n<!-- journal-stats:end -->\ntail\n",
+        encoding="utf-8",
+    )
+    rc = MOD.main(["--journal", str(journal), "--readme", str(readme)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    assert readme.read_text(encoding="utf-8") == (
+        "# T\n\nintro\n<!-- journal-stats:start -->\n"
+        + EXPECTED_BLOCK
+        + "<!-- journal-stats:end -->\ntail\n"
+    )
+
+
+def test_missing_markers_exits_2_without_changing_readme(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("\n".join(FIXTURE_LINES) + "\n", encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text("# T\nno markers\n", encoding="utf-8")
+    rc = MOD.main(["--journal", str(journal), "--readme", str(readme)])
+    assert rc == 2
+    assert readme.read_text(encoding="utf-8") == "# T\nno markers\n"
+    assert capsys.readouterr().err != ""
+
+
+def test_invalid_json_line_skipped_and_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("\n".join([*FIXTURE_LINES, "not json"]) + "\n", encoding="utf-8")
+    rc = MOD.main(["--journal", str(journal)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out == EXPECTED_BLOCK
+    assert "journal_stats: skipped 1 invalid lines" in captured.err
