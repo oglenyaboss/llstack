@@ -5,17 +5,17 @@ Opt-in execution protocol for running strictly disjoint `ready-for-agent` issues
 ## Boundary and admission rules
 
 - **1 issue = 1 worker:** parallelize only **between** `ready-for-agent` issues, never by splitting a single issue across two workers on the fly.
-- **Disjoint ownership:** two issues may enter the same wave only when they have no `blocked_by` relationship, no literal file overlap in `Scope`, and no shared hotspot (`index.ts`, router/registry, DB schema/migrations, lockfiles) or hidden semantic coupling.
-- **Concurrency cap:** run **`N = 2–3`** concurrent writers (hard max **4**). Do not parallelize `xs` edits or tightly coupled layers — stay serial when coordination and rebase overhead exceed the work.
+- **Disjoint ownership:** two issues may enter the same wave only when they have no `blocked_by` relationship, no literal file overlap in `Scope`, and no shared hotspot (`index.ts`, router/registry, `pyproject.toml`, DB schema/migrations, lockfiles) or hidden semantic coupling.
+- **Concurrency cap:** run **`N = 2–3`** concurrent writers (hard max **4**). Do not parallelize `xs` edits, heavily asymmetric pairs (e.g., a 2-minute doc edit alongside a 20-minute implementation), or tightly coupled layers — stay serial when coordination and rebase overhead exceed the work.
 - **Native graph wins:** GitHub `blocked_by` dependencies (`issue_dependencies_summary.blocked_by == 0`) determine what is startable for independent PRs; on an assembled `epic/<name>` branch whose children ship together in one PR, an open intra-epic blocker is satisfied once its verified commit is integrated onto `epic/<name>`. The epic's Mermaid DAG and wave table in [../templates/epic-container.md](../templates/epic-container.md) document and visualize those edges.
 
 ## Wave anatomy (planned at Readiness)
 
 Multi-subtask epics (>2 children) are decomposed at Readiness; when any child is Medium or High (or the owner asks), audit the whole set in one batch via `skeptic` ([spec-review.md](spec-review.md)) — skip `skeptic` for all-Low epics unless requested:
 
-1. **Wave 0 (Foundation / Contract, serial):** shared types, schemas, interfaces, migrations, registries, and seam test skeletons land first so parallel leaves build on a fixed contract.
+1. **Wave 0 (Foundation / Contract, serial):** shared types, schemas, interfaces, migrations, test/linter path registration (`pyproject.toml`, etc.), registries, and seam test skeletons land first so parallel leaves build on a fixed contract.
 2. **Wave 1..K (Disjoint Leaves, parallel):** independent `s`/`m` issues blocked only on Wave 0 (not on each other), each owning distinct files.
-3. **Seam Owner (serial convergence):** one explicit final issue (or the epic's integration PR) exercises cross-module runtime seams end-to-end, catching coupling breaks that pass each leaf's isolated unit tests.
+3. **Seam Owner (serial convergence):** one explicit final issue (or the epic's integration PR) exercises cross-module runtime seams end-to-end — including at least one negative or boundary runtime test on stateful seams — catching coupling breaks that pass each leaf's isolated unit tests.
 
 ## Event-driven loop (`hd wt` + `hd wait --any`)
 

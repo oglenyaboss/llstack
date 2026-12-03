@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -80,6 +81,48 @@ def _provider_error(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     if _kind(name) == "zcode":
         return zcode.provider_error(name)
     return reply.provider_error(_session_entries(name, client), _kind(name))
+
+
+def _provider_errors(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> list[str]:
+    kind = _kind(name)
+    if kind == "zcode":
+        return []
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        return []
+    return reply.provider_errors(_session_entries(name, client), kind)
+
+
+def _reply_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
+    kind = _kind(name)
+    if kind == "zcode":
+        reader = getattr(zcode, "reply_ts", None)
+        replied = reader(name) if callable(reader) else None
+        return replied if isinstance(replied, int) else int(time.time())
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        return int(time.time())
+    replied = reply.reply_ts(_session_entries(name, client), kind)
+    return replied if replied is not None else int(time.time())
+
+
+def _error_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
+    kind = _kind(name)
+    if kind == "zcode":
+        return int(time.time())
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        return int(time.time())
+    failed = reply.error_ts(_session_entries(name, client), kind)
+    return failed if failed is not None else int(time.time())
+
+
+def _close_turn_model_time(name: str, ended: int) -> None:
+    turn_start = state.read_turn_start(name)
+    if turn_start is None:
+        return
+    state.write_model_s(name, state.read_model_s(name) + max(0, ended - turn_start))
+    state.remove(name, "turn-start")
 
 
 def _ctx(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
@@ -312,6 +355,13 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             state.remove(name, "review-id")
         state.write_ask_start(name, int(time.time()))
         state.remove(name, "ask-end")
+        state.remove(name, "submit-ts")
+        state.remove(name, "turn-start")
+        state.remove(name, "reply-ts")
+        state.remove(name, "model-s")
+        state.remove(name, "gates-s")
+        state.remove(name, "provider-errors")
+        state.remove(name, "archived-provider-errors")
         state.touch_brief_validated(name)
 
     out = directory / f"{name}-{seq:02d}.md"
@@ -338,6 +388,9 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         offset = Path(session).read_bytes().count(b"\n")
     state.write_mark(name, session, offset)
 
+    submitted = int(time.time())
+    state.write_submit_ts(name, submitted)
+    state.write_turn_start(name, submitted)
     message = _ask_message(brief, str(out))
     code, result = _dispatch_prompt(
         name,
@@ -661,7 +714,22 @@ def settle_ask(
                 skip = _fallback_refusal(name)
                 if not skip:
                     message = _fallback_message(name)
+                    if kind == "zcode":
+                        archived_errors = [reply.sanitize_provider_error(error)]
+                    else:
+                        archived_errors = [
+                            reply.sanitize_provider_error(item)
+                            for item in _provider_errors(name, client, zcode)
+                        ]
+                    failed_at = _error_ts(name, client, zcode)
                     line = _fallback_switch(name, error, client=client, zcode=zcode)
+                    if kind == "zcode":
+                        tried_errors = state.read_tried_errors(name)
+                        if tried_errors:
+                            archived_errors = [reply.sanitize_provider_error(tried_errors[-1])]
+                    state.append_archived_provider_errors(name, archived_errors)
+                    _close_turn_model_time(name, failed_at)
+                    state.write_turn_start(name, int(time.time()))
                     result = _answer_turn(
                         name,
                         message,
@@ -682,6 +750,10 @@ def settle_ask(
                 lines.append(skip)
             return Settlement("\n".join(lines), True)
         state.touch_retried(name)
+        _close_turn_model_time(name, _error_ts(name, client, zcode))
+        if kind == "zcode":
+            state.append_archived_provider_errors(name, [reply.sanitize_provider_error(error)])
+        state.write_turn_start(name, int(time.time()))
         return _answer_turn(
             name,
             "Previous turn died on a provider error"
@@ -693,6 +765,16 @@ def settle_ask(
             client=client,
             zcode=zcode,
         )
+    archived_errors = state.read_archived_provider_errors(name)
+    if text:
+        replied = _reply_ts(name, client, zcode)
+        state.write_reply_ts(name, replied)
+        _close_turn_model_time(name, replied)
+    session_errors = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+    state.write_provider_errors(
+        name,
+        [*archived_errors, *[reply.sanitize_provider_error(item) for item in session_errors]],
+    )
 
     cwd = state.read_cwd(name)
     role = state.read_role(name)
@@ -707,6 +789,7 @@ def settle_ask(
         if key != "HD_MAIN_ROOT" and not key.startswith("HD_WORKTREE_")
     }
     check_env.update(wt.worktree_env(cwd))
+    gate_start = int(time.time())
     if check:
         check_rc_value, check_out = verify.run_check(
             check, cwd=cwd, run_dir=directory, name=name, env=check_env
@@ -792,6 +875,9 @@ def settle_ask(
                 f"--- red: Check passes with the implementation reverted: {' '.join(red_files)}"
             )
 
+    gate_end = int(time.time())
+    state.write_gates_s(name, state.read_gates_s(name) + max(0, gate_end - gate_start))
+
     rounds = state.read_autofix(name)
     check_exit = state.read(name, "check-exit")
     outside_text = state.read(name, "outside")
@@ -857,6 +943,8 @@ def settle_ask(
             needs_decision_claims=needs_decision_claims,
         )
         output = f"--- autofix {rounds}/{AUTOFIX_LIMIT}: {reason}\n{message}"
+        state.remove(name, "reply-ts")
+        state.write_turn_start(name, int(time.time()))
         code, dispatch_output = _dispatch_prompt(
             name, message, timeout, "autofix", False, client=client, zcode=zcode
         )
@@ -916,7 +1004,24 @@ def settle_ask(
             " (likely wrong ref, path prefix, or cwd)"
         )
     parts.append(inspect.print_result(name, client=client, zcode=zcode))
-    for block in (check_block, red_block, scope_block, claims_block, concurrent_block):
+    timing_block = ""
+    submit_ts = state.read_submit_ts(name)
+    reply_ts_value = state.read_reply_ts(name)
+    if submit_ts is not None and reply_ts_value is not None:
+        timing_block = (
+            f"--- timing: model={state.read_model_s(name)}s gates={state.read_gates_s(name)}s"
+        )
+        prov_errors = state.read_provider_errors(name)
+        if prov_errors:
+            timing_block += f" provider_errors={len(prov_errors)}"
+    for block in (
+        check_block,
+        red_block,
+        scope_block,
+        claims_block,
+        concurrent_block,
+        timing_block,
+    ):
         if block:
             parts.append(block)
     verify.raise_if_cancelled()
@@ -927,6 +1032,7 @@ def settle_ask(
         run_root=environment.run_root(),
         reply=text,
         ctx=_ctx(name, client, zcode),
+        now=datetime.fromtimestamp(gate_end).astimezone(),
     )
     return Settlement("\n".join(parts), True)
 

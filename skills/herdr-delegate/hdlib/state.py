@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import env as environment
+from . import reply
 from .config import FallbackEntry
 from .herdr import HerdrClient, git_toplevel, json_field
 
@@ -63,6 +64,28 @@ def exists(name: str, suffix: str) -> bool:
 
 def _int(value: str) -> int | None:
     return int(value) if value.strip().isdigit() else None
+
+
+def _error_lines(name: str, suffix: str) -> list[str]:
+    value = read(name, suffix)
+    if not value:
+        return []
+    try:
+        parsed: Any = json.loads(value)
+    except json.JSONDecodeError:
+        return value.splitlines()
+    if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+        return list(parsed)
+    return value.splitlines()
+
+
+def _write_error_lines(name: str, suffix: str, values: Iterable[str]) -> None:
+    items = list(values)
+    if items:
+        encoded = json.dumps(items, separators=(",", ":"), ensure_ascii=False)
+        write_raw(name, suffix, encoded + "\n")
+    else:
+        remove(name, suffix)
 
 
 def read_kind(name: str) -> str:
@@ -119,6 +142,34 @@ def read_ask_start(name: str) -> int | None:
 
 def read_ask_end(name: str) -> int | None:
     return _int(read(name, "ask-end"))
+
+
+def read_submit_ts(name: str) -> int | None:
+    return _int(read(name, "submit-ts"))
+
+
+def read_turn_start(name: str) -> int | None:
+    return _int(read(name, "turn-start"))
+
+
+def read_reply_ts(name: str) -> int | None:
+    return _int(read(name, "reply-ts"))
+
+
+def read_model_s(name: str) -> int:
+    return _int(read(name, "model-s")) or 0
+
+
+def read_gates_s(name: str) -> int:
+    return _int(read(name, "gates-s")) or 0
+
+
+def read_provider_errors(name: str) -> list[str]:
+    return _error_lines(name, "provider-errors")
+
+
+def read_archived_provider_errors(name: str) -> list[str]:
+    return _error_lines(name, "archived-provider-errors")
 
 
 def read_tried(name: str) -> list[str]:
@@ -258,6 +309,41 @@ def write_ask_start(name: str, started: int) -> None:
 
 def write_ask_end(name: str, ended: int) -> None:
     write(name, "ask-end", str(ended))
+
+
+def write_submit_ts(name: str, started: int) -> None:
+    write(name, "submit-ts", str(started))
+
+
+def write_turn_start(name: str, started: int) -> None:
+    write(name, "turn-start", str(started))
+
+
+def write_reply_ts(name: str, replied: int) -> None:
+    write(name, "reply-ts", str(replied))
+
+
+def write_model_s(name: str, seconds: int) -> None:
+    write(name, "model-s", str(seconds))
+
+
+def write_gates_s(name: str, seconds: int) -> None:
+    write(name, "gates-s", str(seconds))
+
+
+def write_provider_errors(name: str, errors: Iterable[str]) -> list[str]:
+    values = [reply.sanitize_provider_error(error) for error in errors]
+    _write_error_lines(name, "provider-errors", values)
+    return values
+
+
+def append_archived_provider_errors(name: str, errors: Iterable[str]) -> list[str]:
+    values = [
+        *read_archived_provider_errors(name),
+        *[reply.sanitize_provider_error(error) for error in errors],
+    ]
+    _write_error_lines(name, "archived-provider-errors", values)
+    return values
 
 
 def close_ask(name: str) -> None:

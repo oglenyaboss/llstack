@@ -16,7 +16,9 @@ Working rules:
 
 Completion audit (before reporting done):
 - Treat completion as unproven; derive concrete requirements from the brief.
+- Finish all brief requirements before ending your turn; do not stop midway with a partial `STATUS: failed` while context and tools still let you complete the remaining items.
 - For every requirement, inspect the authoritative evidence in the current state.
+- For migrations or ports, verify every legacy case or requirement 1-to-1 against the new tests before reporting `STATUS: done`.
 - Tests count only after confirming they cover the requirement.
 - Do not substitute a narrower, easier-to-test solution because it is more likely to pass.
 

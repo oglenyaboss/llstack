@@ -150,6 +150,9 @@ class NullZCodeAdapter:
     def reply_text(self, name: str) -> str:
         return ""
 
+    def reply_ts(self, name: str) -> int | None:
+        return None
+
     def provider_error(self, name: str) -> str:
         return ""
 

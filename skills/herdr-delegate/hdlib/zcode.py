@@ -276,6 +276,17 @@ def _stop_text(events: Path, session: str, turn: str) -> str:
     return text if isinstance(text, str) else ""
 
 
+def _stop_timestamp(events: Path, session: str, turn: str) -> int | None:
+    stamp: int | None = None
+    for record in _records(events):
+        if record.get("hookEventName") != "Stop":
+            continue
+        if record.get("sessionId") != session or record.get("turnId") != turn:
+            continue
+        stamp = reply.parse_timestamp(record.get("timestamp"))
+    return stamp
+
+
 def _log_outcome(log_dir: Path, session: str, turn: str) -> str:
     cancelled = False
     failed = False
@@ -585,6 +596,18 @@ class ZCodeExecutor:
         if not session or not turn:
             return ""
         return _stop_text(events, session, turn)
+
+    def reply_ts(self, name: str) -> int | None:
+        directive = _state_dir(name)
+        if _read(directive / "settled") != "completed":
+            return None
+        events = directive / "events.jsonl"
+        if not (directive / "turn").is_file() or not events.is_file():
+            return None
+        session, _, turn = _read(directive / "turn").partition(" ")
+        if not session or not turn:
+            return None
+        return _stop_timestamp(events, session, turn)
 
     def provider_error(self, name: str) -> str:
         if _read(_state_dir(name) / "settled") != "failed":

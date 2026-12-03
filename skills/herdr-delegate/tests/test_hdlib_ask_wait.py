@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ import hdlib.brief as briefs
 import hdlib.cli as cli
 import hdlib.env as hd_env
 import hdlib.gates as gates
+import hdlib.herdr as herdr
 import hdlib.locks as locks
 import hdlib.spawn as spawn
 import hdlib.state as state
@@ -337,6 +339,17 @@ def client_of(fake: FakeHerdr) -> HerdrClient:
     return cast(HerdrClient, fake)
 
 
+class Clock:
+    def __init__(self, now: int) -> None:
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        _ = seconds
+
+
 def pi_reply(text: str, tokens: int = 1000) -> dict[str, Any]:
     return {
         "type": "message",
@@ -346,6 +359,16 @@ def pi_reply(text: str, tokens: int = 1000) -> dict[str, Any]:
             "usage": {"input": tokens, "cacheRead": 0, "cacheWrite": 0},
         },
     }
+
+
+def timestamped_reply(text: str, timestamp: int | str) -> dict[str, Any]:
+    record = pi_reply(text)
+    record["timestamp"] = timestamp
+    return record
+
+
+def iso_ts(seconds: int) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def pi_error(message: str) -> dict[str, Any]:
@@ -417,6 +440,31 @@ def test_cmd_ask_no_wait_writes_state_and_leaves_the_ask_open(
     assert timeout_ms == 5000
     assert fake.prompt_untils[0] == ("working", "blocked")
     assert f"OUTPUT_FILE: {out}" in message
+
+
+def test_cmd_ask_clears_timing_and_provider_error_state(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    state.write_reply_ts("w1", 123)
+    state.write_submit_ts("w1", 123)
+    state.write_turn_start("w1", 123)
+    state.write_model_s("w1", 123)
+    state.write_gates_s("w1", 123)
+    state.write_provider_errors("w1", ["stale"])
+    state.append_archived_provider_errors("w1", ["stale"])
+    state.write_ask_end("w1", 123)
+    state.write_tried_errors("w1", ["stale"])
+    output = make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert output == "asked w1"
+    assert state.read_ask_start("w1") is not None
+    assert state.read_submit_ts("w1") is not None
+    assert state.read_turn_start("w1") is not None
+    assert state.read_model_s("w1") == 0
+    assert state.read_gates_s("w1") == 0
+    assert not state.exists("w1", "reply-ts")
+    assert not state.exists("w1", "provider-errors")
+    assert not state.exists("w1", "archived-provider-errors")
+    assert not state.exists("w1", "ask-end")
+    assert state.read_tried_errors("w1") == []
 
 
 def test_cmd_ask_synchronous_passes_wait_without_until(paths: Paths, fake: FakeHerdr) -> None:
@@ -921,13 +969,17 @@ def test_finish_retries_once_then_switches_to_the_fallback_model(
     out.write_text("partial\n", encoding="utf-8")
     (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
     state.write_out("w1", str(out))
-    write_session(session, pi_error("overloaded"))
+    write_session(session, pi_error("earlier 503"), pi_reply("continuing"), pi_error("overloaded"))
 
     def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
         if index == 1:
-            write_session(session, pi_error("overloaded"))
+            write_session(
+                session, pi_error("earlier 503"), pi_reply("continuing"), pi_error("overloaded")
+            )
         else:
-            write_session(session, pi_reply("fallback done\nSTATUS: done"))
+            fresh = session.with_name("fresh.jsonl")
+            write_session(fresh, pi_reply("fallback done\nSTATUS: done"))
+            fake.agents[hd_env.target("w1")].session = fresh
         return completed()
 
     fake.prompt_handler = respond
@@ -944,6 +996,7 @@ def test_finish_retries_once_then_switches_to_the_fallback_model(
         "prov/m1",
         "prov/m2",
     ]
+    assert events[-1]["provider_errors"] == ["earlier 503", "overloaded"]
 
 
 def _fallback_zcode_state(paths: Paths) -> tuple[Path, Path]:
@@ -1130,6 +1183,42 @@ class FakeZCode:
         return self.log_dirs.get(name, "")
 
 
+class RetryingZCode(FakeZCode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tags: list[str] = []
+
+    def provider_error(self, name: str) -> str:
+        return "z-overloaded" if self.settled.get(name) == "failed" else ""
+
+    def dispatch_prompt(
+        self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
+    ) -> str:
+        self.tags.append(tag)
+        self.settled[name] = "completed"
+        self.replies[name] = "STATUS: done"
+        return "completed"
+
+
+def test_settle_ask_preserves_zcode_error_across_retry(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_zcode_agent(paths, fake, "z1")
+    state.write_ask_start("z1", 100)
+    state.write_submit_ts("z1", 100)
+    state.write_turn_start("z1", 100)
+    zcode = RetryingZCode()
+    zcode.settled["z1"] = "failed"
+    adapter = cast(ZCodeAdapter, zcode)
+    monkeypatch.setattr(ask, "time", Clock(105))
+    output = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
+    assert "STATUS: done" in output
+    assert zcode.tags == ["retry"]
+    event = journal_events(paths)[-1]
+    assert event["provider_errors"] == ["z-overloaded"]
+    assert state.read_archived_provider_errors("z1") == ["z-overloaded"]
+
+
 def test_settle_ask_retries_an_empty_reply(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1148,6 +1237,284 @@ def test_settle_ask_retries_an_empty_reply(
     assert result.settled
     assert result.output.startswith("done\nSTATUS: done\nctx=")
     assert "STATUS: no_reply" not in result.output
+
+
+def test_settle_ask_records_recovered_errors_and_timing(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_error("overloaded"), pi_reply("STATUS: done"))
+    state.write_ask_start("w1", 1700000000)
+    state.write_submit_ts("w1", 1700000000)
+    state.write_turn_start("w1", 1700000000)
+    monkeypatch.setattr(ask, "time", Clock(1700000060))
+    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    assert result.settled
+    assert "--- timing: model=60s gates=0s provider_errors=1" in result.output
+    assert state.read_reply_ts("w1") == 1700000060
+    assert state.read_provider_errors("w1") == ["overloaded"]
+    event = journal_events(paths)[-1]
+    assert event["submit_ts"] == 1700000000
+    assert event["reply_ts"] == 1700000060
+    assert event["gate_end_ts"] == 1700000060
+    assert event["provider_errors"] == ["overloaded"]
+    assert event["ts"] == datetime.fromtimestamp(1700000060).astimezone().strftime(
+        "%Y-%m-%dT%H:%M:%S%z"
+    )
+
+
+def test_settle_ask_redacts_credentials_in_recovered_provider_errors(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(
+        session,
+        pi_error("401: Invalid x-api-key: fake-review-key"),
+        timestamped_reply("STATUS: done", iso_ts(105)),
+    )
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    monkeypatch.setattr(ask, "time", Clock(160))
+    safe = "401: Invalid x-api-key: [REDACTED]"
+    result = finish_agent(paths, fake)
+    assert "provider_errors=1" in result
+    assert state.read_provider_errors("w1") == [safe]
+    event = journal_events(paths)[-1]
+    assert event["provider_errors"] == [safe]
+    assert "fake-review-key" not in state.path("w1", "provider-errors").read_text(encoding="utf-8")
+    assert "fake-review-key" not in (paths.run_root / "journal.jsonl").read_text(encoding="utf-8")
+
+
+def test_settle_ask_preserves_multiline_provider_error_boundaries(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    error = "429 Too Many Requests\nRetry-After: 30"
+    write_session(session, pi_error(error), timestamped_reply("STATUS: done", iso_ts(105)))
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    monkeypatch.setattr(ask, "time", Clock(160))
+    result = finish_agent(paths, fake)
+    assert "provider_errors=1" in result
+    assert state.read_provider_errors("w1") == [error]
+    assert journal_events(paths)[-1]["provider_errors"] == [error]
+
+
+def test_cmd_ask_records_submit_at_dispatch_after_the_snapshot(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    clock = Clock(100)
+    monkeypatch.setattr(ask, "time", clock)
+    original = herdr.snapshot_tree
+
+    def snapshot(*args: Any, **kwargs: Any) -> str:
+        clock.now += 30
+        return original(*args, **kwargs)
+
+    dispatched_at: list[int] = []
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        dispatched_at.append(clock.now)
+        clock.now += 5
+        write_session(session, timestamped_reply("STATUS: done", iso_ts(135)))
+        return completed()
+
+    monkeypatch.setattr(herdr, "snapshot_tree", snapshot)
+    fake.prompt_handler = respond
+    make_ask_call(paths, fake, "w1", "Q")
+    assert state.read_ask_start("w1") == 100
+    assert state.read_submit_ts("w1") == 130
+    assert state.read_turn_start("w1") is None
+    assert dispatched_at == [130]
+
+
+def test_settle_ask_uses_session_reply_time_instead_of_wait_time(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, timestamped_reply("STATUS: done", iso_ts(105)))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    monkeypatch.setattr(ask, "time", Clock(160))
+    result = finish_agent(paths, fake)
+    assert "--- timing: model=5s gates=0s" in result
+    assert state.read_reply_ts("w1") == 105
+    assert state.read_model_s("w1") == 5
+    assert state.read_gates_s("w1") == 0
+    event = journal_events(paths)[-1]
+    assert event["submit_ts"] == 100
+    assert event["reply_ts"] == 105
+    assert event["gate_end_ts"] == 160
+
+
+def test_settle_ask_accumulates_model_and_gate_time_across_autofix(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, timestamped_reply("STATUS: done", iso_ts(105)))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    state.write_check("w1", "test -f fixed")
+    clock = Clock(105)
+    monkeypatch.setattr(ask, "time", clock)
+    original = verify.run_check
+
+    def run_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        clock.now += 30
+        return original(*args, **kwargs)
+
+    def fix(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        (paths.repo / "fixed").touch()
+        clock.now += 5
+        write_session(session, timestamped_reply("STATUS: done", iso_ts(140)))
+        return completed()
+
+    monkeypatch.setattr(verify, "run_check", run_check)
+    fake.prompt_handler = fix
+    result = finish_agent(paths, fake)
+    assert "--- autofix 1/2" in result
+    assert "--- timing: model=10s gates=60s" in result
+    assert state.read_model_s("w1") == 10
+    assert state.read_gates_s("w1") == 60
+    assert state.read_turn_start("w1") is None
+
+
+def test_settle_ask_retry_excludes_idle_wait_before_redispatch(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    err = pi_error("overloaded")
+    err["timestamp"] = iso_ts(105)
+    write_session(session, err)
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    clock = Clock(160)
+    monkeypatch.setattr(ask, "time", clock)
+
+    def retry_reply(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        clock.now = 165
+        write_session(session, err, timestamped_reply("STATUS: done", iso_ts(165)))
+        return completed()
+
+    fake.prompt_handler = retry_reply
+    result = finish_agent(paths, fake)
+    assert "--- timing: model=10s gates=0s provider_errors=1" in result
+    assert state.read_model_s("w1") == 10
+
+
+def test_settle_ask_model_time_is_idempotent_after_interrupted_gates(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, timestamped_reply("STATUS: done", iso_ts(105)))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    state.write_check("w1", "true")
+    monkeypatch.setattr(ask, "time", Clock(105))
+    calls = 0
+
+    def interrupted_once(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise KeyboardInterrupt
+        return 0, ""
+
+    monkeypatch.setattr(verify, "run_check", interrupted_once)
+    with pytest.raises(KeyboardInterrupt):
+        ask.finish("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    result = finish_agent(paths, fake)
+    assert "--- timing: model=5s gates=0s" in result
+    assert state.read_model_s("w1") == 5
+
+
+def test_settle_ask_does_not_duplicate_archived_errors_when_fallback_brief_missing(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hdlib.config import FallbackEntry
+
+    session = setup_agent(paths, fake)
+    state.write_fallback(
+        "w1",
+        [FallbackEntry(harness="pi", model="prov/m2", thinking="max")],
+    )
+    state.touch_retried("w1")
+    out_file = paths.run_dir / "w1-01.md"
+    brief_file = paths.run_dir / "w1-01.brief"
+    state.write_out("w1", str(out_file))
+    write_session(session, pi_error("first"), pi_error("second"))
+    with pytest.raises(HdError, match="cannot read"):
+        ask.finish("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    assert state.read_archived_provider_errors("w1") == []
+
+    brief_file.write_text("do it\n", encoding="utf-8")
+    new_session = paths.run_dir / "session-fallback.jsonl"
+
+    def spawn_fallback(name: str, slot: str, **kwargs: Any) -> str:
+        state.write_model(name, "prov/m2")
+        fake.agents[hd_env.target(name)].session = new_session
+        return "spawned"
+
+    def succeed(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(new_session, timestamped_reply("STATUS: done", iso_ts(110)))
+        return completed()
+
+    monkeypatch.setattr(spawn, "cmd_spawn", spawn_fallback)
+    fake.prompt_handler = succeed
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    monkeypatch.setattr(ask, "time", Clock(110))
+    result = finish_agent(paths, fake)
+    assert "STATUS: done" in result
+    assert journal_events(paths)[-1]["provider_errors"] == ["first", "second"]
+
+
+def test_settle_ask_uses_zcode_stop_timestamp_on_late_wait(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hdlib.zcode import ZCodeExecutor
+
+    setup_zcode_agent(paths, fake, "z1")
+    zdir = paths.run_dir / "z1.zcode"
+    zdir.mkdir(parents=True, exist_ok=True)
+    (zdir / "settled").write_text("completed\n", encoding="utf-8")
+    (zdir / "turn").write_text("s1 t1\n", encoding="utf-8")
+    stop_event = {
+        "hookEventName": "Stop",
+        "sessionId": "s1",
+        "turnId": "t1",
+        "responseText": "STATUS: done",
+        "timestamp": iso_ts(105),
+    }
+    (zdir / "events.jsonl").write_text(json.dumps(stop_event) + "\n", encoding="utf-8")
+    state.write_ask_start("z1", 100)
+    state.write_submit_ts("z1", 100)
+    state.write_turn_start("z1", 100)
+    monkeypatch.setattr(ask, "time", Clock(160))
+    executor = ZCodeExecutor(client=client_of(fake))
+    result = ask.finish("z1", 600000, client=client_of(fake), zcode=executor)
+    assert "--- timing: model=5s gates=0s" in result
+    assert journal_events(paths)[-1]["reply_ts"] == 105
+
+
+def test_settle_ask_leaves_no_reply_unstamped(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    session.write_text("", encoding="utf-8")
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    monkeypatch.setattr(ask, "time", Clock(160))
+    result = finish_agent(paths, fake)
+    assert result.startswith("STATUS: no_reply")
+    assert "--- timing:" not in result
+    assert state.read_reply_ts("w1") is None
+    assert journal_events(paths)[-1]["reply_ts"] is None
 
 
 def test_settle_ask_handles_zcode_terminal_states(paths: Paths, fake: FakeHerdr) -> None:

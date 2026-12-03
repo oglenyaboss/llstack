@@ -53,6 +53,24 @@ def _red_exit(run_dir: Path, name: str) -> int | None:
     return int(value) if INTEGER.fullmatch(value) else None
 
 
+def _int_field(run_dir: Path, name: str, suffix: str) -> int | None:
+    value = _read(run_dir, name, suffix)
+    return int(value) if value.strip().isdigit() else None
+
+
+def _error_lines(run_dir: Path, name: str, suffix: str) -> list[str]:
+    value = _read(run_dir, name, suffix)
+    if not value:
+        return []
+    try:
+        parsed: Any = json.loads(value)
+    except json.JSONDecodeError:
+        return value.splitlines()
+    if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+        return list(parsed)
+    return value.splitlines()
+
+
 def _claims(claims: Claims | Mapping[str, int] | None) -> dict[str, int] | None:
     if claims is None:
         return None
@@ -92,9 +110,10 @@ def journal_ask(
     agent = _read(directory, name, "agent", "pi") or "pi"
     model = _read(directory, name, "model", f"{agent} default") or f"{agent} default"
     autofix = _read(directory, name, "autofix")
+    moment = datetime.now().astimezone() if now is None else now
     event: dict[str, Any] = {
         "event": "ask",
-        "ts": _timestamp(now),
+        "ts": _timestamp(moment),
         "project": _project(cwd),
         "name": name,
         "role": role,
@@ -117,6 +136,10 @@ def journal_ask(
         "payload": out,
         "claims": _claims(claims),
         "red_exit": _red_exit(directory, name),
+        "submit_ts": _int_field(directory, name, "submit-ts"),
+        "reply_ts": _int_field(directory, name, "reply-ts"),
+        "gate_end_ts": int(moment.timestamp()),
+        "provider_errors": _error_lines(directory, name, "provider-errors"),
     }
     _append(root / "journal.jsonl", event)
     return event
