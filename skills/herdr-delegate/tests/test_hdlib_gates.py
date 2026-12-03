@@ -233,6 +233,38 @@ def test_provider_error_pi_and_codex() -> None:
     assert reply.provider_error([], "zcode", zcode_error_fn=lambda entries: "zboom") == "zboom"
 
 
+def test_provider_errors_collects_recoverable_errors_in_order() -> None:
+    pi = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "overloaded",
+            },
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+            },
+        },
+    ]
+    assert reply.provider_errors(pi, "pi") == ["overloaded"]
+    assert reply.provider_error(pi, "pi") == ""
+    without_message = [{"type": "message", "message": {"role": "assistant", "stopReason": "error"}}]
+    assert reply.provider_errors(without_message, "pi") == ["unknown error"]
+    codex = [
+        {"type": "event_msg", "payload": {"type": "error", "message": "rate limit"}},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "ok"}},
+    ]
+    assert reply.provider_errors(codex, "codex") == ["rate limit"]
+    assert reply.provider_error(codex, "codex") == ""
+    assert reply.provider_errors([], "zcode", zcode_error_fn=lambda e: "zboom") == ["zboom"]
+    assert reply.provider_errors([], "zcode") == []
+
+
 def test_brief_validate_worker_acceptance_and_check() -> None:
     brief.validate_worker_brief(VALID_BRIEF, brief.extract_check(VALID_BRIEF))
     missing = VALID_BRIEF.replace("Traps:\n- none — fixture\n", "")
@@ -1141,6 +1173,30 @@ def test_journal_ask_worker_has_null_claims(tmp_path: Path) -> None:
     line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert line == event
     assert line["red_exit"] is None
+
+
+def test_journal_ask_records_timing_and_provider_errors(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    (run_dir / "w1.ask-start").write_text("1700000000\n", encoding="utf-8")
+    (run_dir / "w1.reply-ts").write_text("1700000045\n", encoding="utf-8")
+    (run_dir / "w1.provider-errors").write_text("overloaded\n", encoding="utf-8")
+    now = datetime.fromtimestamp(1700000060, tz=timezone.utc)
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
+    assert event["submit_ts"] == 1700000000
+    assert event["reply_ts"] == 1700000045
+    assert event["gate_end_ts"] == 1700000060
+    assert event["provider_errors"] == ["overloaded"]
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line == event
+
+    for suffix in ("ask-start", "reply-ts", "provider-errors"):
+        (run_dir / f"w1.{suffix}").unlink()
+    absent = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
+    assert absent["submit_ts"] is None
+    assert absent["reply_ts"] is None
+    assert absent["gate_end_ts"] == 1700000060
+    assert absent["provider_errors"] == []
 
 
 def test_journal_ask_scout_claims_and_red_exit(tmp_path: Path) -> None:

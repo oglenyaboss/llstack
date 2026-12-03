@@ -44,7 +44,7 @@ Claim each issue with an assignee before starting. Release the claim if you stop
 
 ### 4. Implement and check
 
-Run the repo's `check` command before every push. When the worker's `Check` and `red` gate already cover the issue's acceptance cases, do not spawn an extra standalone verifier agent to re-run the same suite. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
+Run the repo's `check` command before every push. When the worker's `Check` and `red` gate already cover the issue's acceptance cases, do not spawn an extra standalone verifier agent to re-run the same suite. For migrations or ports, require a 1-to-1 mapping of legacy cases to new tests before accepting `done`; when a change crosses a stateful seam between issues, include at least one negative or cross-boundary runtime integration test. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
 
 A UI screenshot is evidence for a UI change. Before showing a UI change to the owner, compare the rendered result against the approved mockup or prototype (or target screens) and run a short 2–3 item visual/interaction check (layout and overflow, empty/error/loading states, primary user path). When a backend-only change touches a path the policy expects a screenshot for, the human owner may approve an explicit N/A in the PR. It is an approval, not a silent omission, and it is recorded.
 

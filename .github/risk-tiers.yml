@@ -1,9 +1,11 @@
 high:
   - "skills/herdr-delegate/hd"
   - "skills/herdr-delegate/hdlib/**"
+  - "skills/herdr-delegate/tests/**"
   - "skills/herdr-delegate/zcode*"
   - "skills/herdr-delegate/on-compact*"
   - "skills/pr-risk/scripts/**"
+  - "skills/pr-risk/tests/**"
   - ".github/workflows/**"
   - ".github/risk-tiers.yml"
   - "pyproject.toml"

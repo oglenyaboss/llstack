@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -417,6 +418,21 @@ def test_cmd_ask_no_wait_writes_state_and_leaves_the_ask_open(
     assert timeout_ms == 5000
     assert fake.prompt_untils[0] == ("working", "blocked")
     assert f"OUTPUT_FILE: {out}" in message
+
+
+def test_cmd_ask_clears_timing_and_provider_error_state(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    state.write_reply_ts("w1", 123)
+    state.write_provider_errors("w1", ["stale"])
+    state.write_ask_end("w1", 123)
+    state.write_tried_errors("w1", ["stale"])
+    output = make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert output == "asked w1"
+    assert state.read_ask_start("w1") is not None
+    assert not state.exists("w1", "reply-ts")
+    assert not state.exists("w1", "provider-errors")
+    assert not state.exists("w1", "ask-end")
+    assert state.read_tried_errors("w1") == []
 
 
 def test_cmd_ask_synchronous_passes_wait_without_until(paths: Paths, fake: FakeHerdr) -> None:
@@ -1148,6 +1164,38 @@ def test_settle_ask_retries_an_empty_reply(
     assert result.settled
     assert result.output.startswith("done\nSTATUS: done\nctx=")
     assert "STATUS: no_reply" not in result.output
+
+
+def test_settle_ask_records_recovered_errors_and_timing(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_error("overloaded"), pi_reply("STATUS: done"))
+    state.write_ask_start("w1", 1700000000)
+
+    class Clock:
+        @staticmethod
+        def time() -> float:
+            return 1700000060
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            _ = seconds
+
+    monkeypatch.setattr(ask, "time", Clock())
+    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    assert result.settled
+    assert "--- timing: model=60s gates=0s provider_errors=1" in result.output
+    assert state.read_reply_ts("w1") == 1700000060
+    assert state.read_provider_errors("w1") == ["overloaded"]
+    event = journal_events(paths)[-1]
+    assert event["submit_ts"] == 1700000000
+    assert event["reply_ts"] == 1700000060
+    assert event["gate_end_ts"] == 1700000060
+    assert event["provider_errors"] == ["overloaded"]
+    assert event["ts"] == datetime.fromtimestamp(1700000060).astimezone().strftime(
+        "%Y-%m-%dT%H:%M:%S%z"
+    )
 
 
 def test_settle_ask_handles_zcode_terminal_states(paths: Paths, fake: FakeHerdr) -> None:

@@ -167,3 +167,35 @@ def provider_error(
         return ""
     error = body.get("errorMessage")
     return error if isinstance(error, str) else "unknown error"
+
+
+def provider_errors(
+    entries: Sequence[Entry],
+    kind: str = "pi",
+    *,
+    zcode_error_fn: ZcodeError | None = None,
+) -> list[str]:
+    if kind == "zcode":
+        error = zcode_error_fn(entries) if zcode_error_fn is not None else ""
+        return [error] if error else []
+    errors: list[str] = []
+    for record in _entries(entries):
+        if kind == "codex":
+            if record.get("type") != "event_msg":
+                continue
+            payload = record.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "error":
+                continue
+            message = payload.get("message")
+            errors.append(message if isinstance(message, str) else "unknown error")
+            continue
+        if record.get("type") != "message":
+            continue
+        body = record.get("message")
+        if not isinstance(body, dict) or body.get("role") != "assistant":
+            continue
+        if body.get("stopReason") != "error":
+            continue
+        detail = body.get("errorMessage")
+        errors.append(detail if isinstance(detail, str) else "unknown error")
+    return errors

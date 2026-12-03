@@ -541,6 +541,19 @@ def test_state_removals_clear_stale_state(hd_paths: HdPaths) -> None:
     assert not state.path("w1", "concurrent").exists()
 
 
+def test_state_reply_timing_and_provider_errors_round_trip(hd_paths: HdPaths) -> None:
+    assert state.read_reply_ts("w1") is None
+    assert state.read_provider_errors("w1") == []
+    state.write_reply_ts("w1", 1000)
+    assert state.read_reply_ts("w1") == 1000
+    assert state.write_provider_errors("w1", ["overloaded"]) == ["overloaded"]
+    assert state.read_provider_errors("w1") == ["overloaded"]
+    assert state.path("w1", "provider-errors").read_bytes() == b"overloaded\n"
+    assert state.write_provider_errors("w1", []) == []
+    assert state.read_provider_errors("w1") == []
+    assert not state.path("w1", "provider-errors").exists()
+
+
 def test_state_mark_round_trip(hd_paths: HdPaths) -> None:
     state.write_mark("w1", "/sessions/s.jsonl", 7)
     assert state.read_mark("w1") == ("/sessions/s.jsonl", 7)

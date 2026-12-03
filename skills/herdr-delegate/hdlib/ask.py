@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -80,6 +81,16 @@ def _provider_error(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     if _kind(name) == "zcode":
         return zcode.provider_error(name)
     return reply.provider_error(_session_entries(name, client), _kind(name))
+
+
+def _provider_errors(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> list[str]:
+    kind = _kind(name)
+    if kind == "zcode":
+        return []
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        return []
+    return reply.provider_errors(_session_entries(name, client), kind)
 
 
 def _ctx(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
@@ -312,6 +323,8 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             state.remove(name, "review-id")
         state.write_ask_start(name, int(time.time()))
         state.remove(name, "ask-end")
+        state.remove(name, "reply-ts")
+        state.remove(name, "provider-errors")
         state.touch_brief_validated(name)
 
     out = directory / f"{name}-{seq:02d}.md"
@@ -693,6 +706,9 @@ def settle_ask(
             client=client,
             zcode=zcode,
         )
+    state.write_reply_ts(name, int(time.time()))
+    session_errors = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+    state.write_provider_errors(name, session_errors)
 
     cwd = state.read_cwd(name)
     role = state.read_role(name)
@@ -916,7 +932,25 @@ def settle_ask(
             " (likely wrong ref, path prefix, or cwd)"
         )
     parts.append(inspect.print_result(name, client=client, zcode=zcode))
-    for block in (check_block, red_block, scope_block, claims_block, concurrent_block):
+    gate_end = int(time.time())
+    timing_block = ""
+    submit_ts = state.read_ask_start(name)
+    replied = state.read_reply_ts(name)
+    if submit_ts is not None and replied is not None:
+        timing_block = (
+            f"--- timing: model={max(0, replied - submit_ts)}s gates={max(0, gate_end - replied)}s"
+        )
+        prov_errors = state.read_provider_errors(name)
+        if prov_errors:
+            timing_block += f" provider_errors={len(prov_errors)}"
+    for block in (
+        check_block,
+        red_block,
+        scope_block,
+        claims_block,
+        concurrent_block,
+        timing_block,
+    ):
         if block:
             parts.append(block)
     verify.raise_if_cancelled()
@@ -927,6 +961,7 @@ def settle_ask(
         run_root=environment.run_root(),
         reply=text,
         ctx=_ctx(name, client, zcode),
+        now=datetime.fromtimestamp(gate_end).astimezone(),
     )
     return Settlement("\n".join(parts), True)
 

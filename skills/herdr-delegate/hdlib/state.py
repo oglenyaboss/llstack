@@ -121,6 +121,14 @@ def read_ask_end(name: str) -> int | None:
     return _int(read(name, "ask-end"))
 
 
+def read_reply_ts(name: str) -> int | None:
+    return _int(read(name, "reply-ts"))
+
+
+def read_provider_errors(name: str) -> list[str]:
+    return read_lines(name, "provider-errors")
+
+
 def read_tried(name: str) -> list[str]:
     return read_lines(name, "tried")
 
@@ -258,6 +266,19 @@ def write_ask_start(name: str, started: int) -> None:
 
 def write_ask_end(name: str, ended: int) -> None:
     write(name, "ask-end", str(ended))
+
+
+def write_reply_ts(name: str, replied: int) -> None:
+    write(name, "reply-ts", str(replied))
+
+
+def write_provider_errors(name: str, errors: Iterable[str]) -> list[str]:
+    values = list(errors)
+    if values:
+        write_lines(name, "provider-errors", values)
+    else:
+        remove(name, "provider-errors")
+    return values
 
 
 def close_ask(name: str) -> None:
