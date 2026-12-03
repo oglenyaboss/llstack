@@ -265,6 +265,93 @@ def test_provider_errors_collects_recoverable_errors_in_order() -> None:
     assert reply.provider_errors([], "zcode") == []
 
 
+def test_sanitize_provider_error_redacts_credentials() -> None:
+    assert (
+        reply.sanitize_provider_error("401: Invalid x-api-key: fake-review-key")
+        == "401: Invalid x-api-key: [REDACTED]"
+    )
+    assert reply.sanitize_provider_error("Authorization: tok123") == "Authorization: [REDACTED]"
+    assert reply.sanitize_provider_error("Bearer tok123") == "Bearer [REDACTED]"
+    assert reply.sanitize_provider_error("password='hunter2'") == "password=[REDACTED]"
+    assert reply.sanitize_provider_error("key sk-1234567890") == "key [REDACTED]"
+    assert "secret-jwt" not in reply.sanitize_provider_error(
+        "401: Authorization: Bearer secret-jwt"
+    )
+    assert (
+        reply.sanitize_provider_error("https://user:pass@example.com")
+        == "https://[REDACTED]@example.com"
+    )
+
+
+def test_reply_ts_reads_session_completion_timestamps() -> None:
+    pi = [
+        {
+            "type": "message",
+            "timestamp": "2026-01-01T00:01:45Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "old"}]},
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "new"}],
+                "timestamp": "1970-01-01T00:01:46Z",
+            },
+        },
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "x",
+                "timestamp": 999000,
+            },
+        },
+    ]
+    assert reply.reply_ts(pi) == 106
+    codex = [
+        {
+            "type": "event_msg",
+            "timestamp": "2026-01-01T00:01:47Z",
+            "payload": {"type": "task_complete", "last_agent_message": "done"},
+        }
+    ]
+    assert reply.reply_ts(codex, "codex") == int(
+        datetime(2026, 1, 1, 0, 1, 47, tzinfo=timezone.utc).timestamp()
+    )
+    numeric_ms = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+                "timestamp": 1700000005123,
+            },
+        }
+    ]
+    assert reply.reply_ts(numeric_ms) == 1700000005
+    seconds = [
+        {
+            "type": "message",
+            "timestamp": 105,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+        }
+    ]
+    assert reply.reply_ts(seconds) == 105
+    assert reply.reply_ts([{"type": "message", "message": {"role": "assistant"}}]) is None
+    boolean = [
+        {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+                "timestamp": True,
+            },
+        }
+    ]
+    assert reply.reply_ts(boolean) is None
+
+
 def test_brief_validate_worker_acceptance_and_check() -> None:
     brief.validate_worker_brief(VALID_BRIEF, brief.extract_check(VALID_BRIEF))
     missing = VALID_BRIEF.replace("Traps:\n- none — fixture\n", "")
@@ -1178,25 +1265,33 @@ def test_journal_ask_worker_has_null_claims(tmp_path: Path) -> None:
 def test_journal_ask_records_timing_and_provider_errors(tmp_path: Path) -> None:
     run_root = tmp_path / "root"
     run_dir = _journal_state(run_root / "p0", "w1")
-    (run_dir / "w1.ask-start").write_text("1700000000\n", encoding="utf-8")
+    (run_dir / "w1.ask-start").write_text("1700000001\n", encoding="utf-8")
+    (run_dir / "w1.submit-ts").write_text("1700000000\n", encoding="utf-8")
     (run_dir / "w1.reply-ts").write_text("1700000045\n", encoding="utf-8")
-    (run_dir / "w1.provider-errors").write_text("overloaded\n", encoding="utf-8")
+    errors = ["429 Too Many Requests\nRetry-After: 30"]
+    (run_dir / "w1.provider-errors").write_text(
+        json.dumps(errors, separators=(",", ":"), ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     now = datetime.fromtimestamp(1700000060, tz=timezone.utc)
     event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
     assert event["submit_ts"] == 1700000000
     assert event["reply_ts"] == 1700000045
     assert event["gate_end_ts"] == 1700000060
-    assert event["provider_errors"] == ["overloaded"]
+    assert event["provider_errors"] == errors
     line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert line == event
 
-    for suffix in ("ask-start", "reply-ts", "provider-errors"):
+    for suffix in ("ask-start", "submit-ts", "reply-ts", "provider-errors"):
         (run_dir / f"w1.{suffix}").unlink()
     absent = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
     assert absent["submit_ts"] is None
     assert absent["reply_ts"] is None
     assert absent["gate_end_ts"] == 1700000060
     assert absent["provider_errors"] == []
+
+    (run_dir / "w1.provider-errors").write_text("legacy\ntwo\n", encoding="utf-8")
+    legacy = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
+    assert legacy["provider_errors"] == ["legacy", "two"]
 
 
 def test_journal_ask_scout_claims_and_red_exit(tmp_path: Path) -> None:

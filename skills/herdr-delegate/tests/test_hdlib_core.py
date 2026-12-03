@@ -546,12 +546,50 @@ def test_state_reply_timing_and_provider_errors_round_trip(hd_paths: HdPaths) ->
     assert state.read_provider_errors("w1") == []
     state.write_reply_ts("w1", 1000)
     assert state.read_reply_ts("w1") == 1000
-    assert state.write_provider_errors("w1", ["overloaded"]) == ["overloaded"]
-    assert state.read_provider_errors("w1") == ["overloaded"]
-    assert state.path("w1", "provider-errors").read_bytes() == b"overloaded\n"
+    errors = ["429 Too Many Requests\nRetry-After: 30", "401: x-api-key: fake-review-key"]
+    assert state.write_provider_errors("w1", errors) == [
+        "429 Too Many Requests\nRetry-After: 30",
+        "401: x-api-key: [REDACTED]",
+    ]
+    assert state.read_provider_errors("w1") == [
+        "429 Too Many Requests\nRetry-After: 30",
+        "401: x-api-key: [REDACTED]",
+    ]
+    assert state.path("w1", "provider-errors").read_text(encoding="utf-8") == (
+        json.dumps(
+            ["429 Too Many Requests\nRetry-After: 30", "401: x-api-key: [REDACTED]"],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    state.write_raw("w1", "provider-errors", "legacy\ntwo\n")
+    assert state.read_provider_errors("w1") == ["legacy", "two"]
     assert state.write_provider_errors("w1", []) == []
     assert state.read_provider_errors("w1") == []
     assert not state.path("w1", "provider-errors").exists()
+
+
+def test_state_phase_timing_and_archived_errors(hd_paths: HdPaths) -> None:
+    assert state.read_submit_ts("w1") is None
+    assert state.read_turn_start("w1") is None
+    assert state.read_model_s("w1") == 0
+    assert state.read_gates_s("w1") == 0
+    assert state.read_archived_provider_errors("w1") == []
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 105)
+    state.write_model_s("w1", 5)
+    state.write_gates_s("w1", 30)
+    assert state.read_submit_ts("w1") == 100
+    assert state.read_turn_start("w1") == 105
+    assert state.read_model_s("w1") == 5
+    assert state.read_gates_s("w1") == 30
+    assert state.append_archived_provider_errors("w1", ["Bearer tok123"]) == ["Bearer [REDACTED]"]
+    assert state.append_archived_provider_errors("w1", ["overloaded"]) == [
+        "Bearer [REDACTED]",
+        "overloaded",
+    ]
+    assert state.read_archived_provider_errors("w1") == ["Bearer [REDACTED]", "overloaded"]
 
 
 def test_state_mark_round_trip(hd_paths: HdPaths) -> None:

@@ -58,6 +58,19 @@ def _int_field(run_dir: Path, name: str, suffix: str) -> int | None:
     return int(value) if value.strip().isdigit() else None
 
 
+def _error_lines(run_dir: Path, name: str, suffix: str) -> list[str]:
+    value = _read(run_dir, name, suffix)
+    if not value:
+        return []
+    try:
+        parsed: Any = json.loads(value)
+    except json.JSONDecodeError:
+        return value.splitlines()
+    if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+        return list(parsed)
+    return value.splitlines()
+
+
 def _claims(claims: Claims | Mapping[str, int] | None) -> dict[str, int] | None:
     if claims is None:
         return None
@@ -123,10 +136,10 @@ def journal_ask(
         "payload": out,
         "claims": _claims(claims),
         "red_exit": _red_exit(directory, name),
-        "submit_ts": _int_field(directory, name, "ask-start"),
+        "submit_ts": _int_field(directory, name, "submit-ts"),
         "reply_ts": _int_field(directory, name, "reply-ts"),
         "gate_end_ts": int(moment.timestamp()),
-        "provider_errors": _lines(directory, name, "provider-errors"),
+        "provider_errors": _error_lines(directory, name, "provider-errors"),
     }
     _append(root / "journal.jsonl", event)
     return event
