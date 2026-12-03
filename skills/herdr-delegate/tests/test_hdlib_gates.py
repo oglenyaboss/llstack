@@ -281,6 +281,12 @@ def test_sanitize_provider_error_redacts_credentials() -> None:
         reply.sanitize_provider_error("https://user:pass@example.com")
         == "https://[REDACTED]@example.com"
     )
+    quoted_and_url = reply.sanitize_provider_error(
+        '401: {"x-api-key": "fake-review-key"}; connecting to https://fake-review-token@example.com'
+    )
+    assert "fake-review-key" not in quoted_and_url
+    assert "fake-review-token" not in quoted_and_url
+    assert "https://[REDACTED]@example.com" in quoted_and_url
 
 
 def test_reply_ts_reads_session_completion_timestamps() -> None:
@@ -339,6 +345,19 @@ def test_reply_ts_reads_session_completion_timestamps() -> None:
     ]
     assert reply.reply_ts(seconds) == 105
     assert reply.reply_ts([{"type": "message", "message": {"role": "assistant"}}]) is None
+    stale_progress = [
+        {
+            "type": "message",
+            "timestamp": "1970-01-01T00:01:43Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "working"}]},
+        },
+        {
+            "type": "message",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "STATUS: done"}]},
+        },
+    ]
+    assert reply.reply_ts(stale_progress) is None
+    assert reply.error_ts(pi) == 999000
     boolean = [
         {
             "type": "message",

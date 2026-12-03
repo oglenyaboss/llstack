@@ -96,12 +96,33 @@ def _provider_errors(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> lis
 def _reply_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
     kind = _kind(name)
     if kind == "zcode":
-        return int(time.time())
+        reader = getattr(zcode, "reply_ts", None)
+        replied = reader(name) if callable(reader) else None
+        return replied if isinstance(replied, int) else int(time.time())
     session = state.agent_session(name, client)
     if not session or not Path(session).is_file():
         return int(time.time())
     replied = reply.reply_ts(_session_entries(name, client), kind)
     return replied if replied is not None else int(time.time())
+
+
+def _error_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
+    kind = _kind(name)
+    if kind == "zcode":
+        return int(time.time())
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        return int(time.time())
+    failed = reply.error_ts(_session_entries(name, client), kind)
+    return failed if failed is not None else int(time.time())
+
+
+def _close_turn_model_time(name: str, ended: int) -> None:
+    turn_start = state.read_turn_start(name)
+    if turn_start is None:
+        return
+    state.write_model_s(name, state.read_model_s(name) + max(0, ended - turn_start))
+    state.remove(name, "turn-start")
 
 
 def _ctx(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
@@ -692,6 +713,7 @@ def settle_ask(
             if _fallback_ready(name):
                 skip = _fallback_refusal(name)
                 if not skip:
+                    message = _fallback_message(name)
                     if kind == "zcode":
                         archived_errors = [reply.sanitize_provider_error(error)]
                     else:
@@ -699,9 +721,15 @@ def settle_ask(
                             reply.sanitize_provider_error(item)
                             for item in _provider_errors(name, client, zcode)
                         ]
-                    state.append_archived_provider_errors(name, archived_errors)
-                    message = _fallback_message(name)
+                    failed_at = _error_ts(name, client, zcode)
                     line = _fallback_switch(name, error, client=client, zcode=zcode)
+                    if kind == "zcode":
+                        tried_errors = state.read_tried_errors(name)
+                        if tried_errors:
+                            archived_errors = [reply.sanitize_provider_error(tried_errors[-1])]
+                    state.append_archived_provider_errors(name, archived_errors)
+                    _close_turn_model_time(name, failed_at)
+                    state.write_turn_start(name, int(time.time()))
                     result = _answer_turn(
                         name,
                         message,
@@ -722,8 +750,10 @@ def settle_ask(
                 lines.append(skip)
             return Settlement("\n".join(lines), True)
         state.touch_retried(name)
+        _close_turn_model_time(name, _error_ts(name, client, zcode))
         if kind == "zcode":
             state.append_archived_provider_errors(name, [reply.sanitize_provider_error(error)])
+        state.write_turn_start(name, int(time.time()))
         return _answer_turn(
             name,
             "Previous turn died on a provider error"
@@ -739,11 +769,7 @@ def settle_ask(
     if text:
         replied = _reply_ts(name, client, zcode)
         state.write_reply_ts(name, replied)
-        turn_start = state.read_turn_start(name)
-        if turn_start is None:
-            turn_start = state.read_submit_ts(name)
-        if turn_start is not None:
-            state.write_model_s(name, state.read_model_s(name) + max(0, replied - turn_start))
+        _close_turn_model_time(name, replied)
     session_errors = [] if kind == "zcode" else _provider_errors(name, client, zcode)
     state.write_provider_errors(
         name,

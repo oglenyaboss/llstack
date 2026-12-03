@@ -20,14 +20,14 @@ DIGITS = re.compile(r"[0-9]+")
 CREDENTIAL_ASSIGNMENT = re.compile(
     r"(?i)\b(authorization|proxy-authorization|x-api-key|api[-_]?key|access[-_]?token|"
     r"refresh[-_]?token|id[-_]?token|client[-_]?secret|secret|password|token)\b"
-    "(\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+)"
+    "[\"']?(\\s*[:=]\\s*)(?!\\[REDACTED\\])(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]\n]+)"
 )
-AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+")
 API_TOKEN = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
     r"AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b"
 )
-URL_CREDENTIALS = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+URL_CREDENTIALS = re.compile(r"://(?!\[REDACTED\]@)[^/\s@]+@")
 
 
 def session_mark_read(mark_file: str | Path) -> tuple[str, int]:
@@ -220,7 +220,7 @@ def sanitize_provider_error(text: str) -> str:
     return URL_CREDENTIALS.sub("://[REDACTED]@", value)
 
 
-def _timestamp_value(value: Any) -> int | None:
+def parse_timestamp(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, str):
@@ -232,6 +232,31 @@ def _timestamp_value(value: Any) -> int | None:
         return int(moment.timestamp())
     if isinstance(value, (int, float)):
         return int(value // 1000) if value >= 10**11 else int(value)
+    return None
+
+
+def error_ts(entries: Sequence[Entry], kind: str = "pi") -> int | None:
+    if kind == "zcode":
+        return None
+    for record in reversed(_entries(entries)):
+        if kind == "codex":
+            if record.get("type") != "event_msg":
+                continue
+            payload = record.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "error":
+                continue
+            return parse_timestamp(record.get("timestamp"))
+        if record.get("type") != "message":
+            continue
+        body = record.get("message")
+        if not isinstance(body, dict) or body.get("role") != "assistant":
+            continue
+        if body.get("stopReason") != "error":
+            continue
+        resolved = parse_timestamp(record.get("timestamp"))
+        if resolved is None:
+            resolved = parse_timestamp(body.get("timestamp"))
+        return resolved
     return None
 
 
@@ -247,7 +272,7 @@ def reply_ts(entries: Sequence[Entry], kind: str = "pi") -> int | None:
                 continue
             if not isinstance(payload.get("last_agent_message"), str):
                 continue
-            return _timestamp_value(record.get("timestamp"))
+            return parse_timestamp(record.get("timestamp"))
         if record.get("type") != "message":
             continue
         body = record.get("message")
@@ -261,11 +286,10 @@ def reply_ts(entries: Sequence[Entry], kind: str = "pi") -> int | None:
                     text = item.get("text")
                     if isinstance(text, str):
                         parts.append(text)
-        if not "".join(parts):
+        if not "\n".join(parts):
             continue
-        resolved = _timestamp_value(record.get("timestamp"))
+        resolved = parse_timestamp(record.get("timestamp"))
         if resolved is None:
-            resolved = _timestamp_value(body.get("timestamp"))
-        if resolved is not None:
-            return resolved
+            resolved = parse_timestamp(body.get("timestamp"))
+        return resolved
     return None
