@@ -12,7 +12,7 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 
 ## Merge gates
 
-**Live production boundary (applies to every tier and to release PRs):** merging into a branch that auto-deploys to live production always requires explicit owner confirmation on the exact commit and an established first-hour monitoring procedure for High changes. If `Auto-deploy to live prod` is omitted from the project's `Workflow` section, do not assume `no` — verify the repo's deploy/CI config once or ask the owner and record `yes` or `no` in `Workflow`.
+**Live production boundary (applies to every tier and to release PRs):** merging into a branch that auto-deploys to live production always requires explicit owner confirmation on the exact commit and an established first-hour monitoring procedure for High changes. If the PR's actual target branch is not covered by `Auto-deploy to live prod` in `Workflow`, do not assume `no` — verify the repo's deploy/CI config once or ask the owner and record `yes` or `no` in `Workflow` before allowing autonomous merge.
 
 | gate | Low | Medium | High |
 | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 | review | none | one reviewer | one strong reviewer; a second reviewer from a different model family is opt-in (when the owner asks or a change spans several services; never a duplicate of an existing reviewer) |
 | evidence in the PR | none | test output, or a screenshot | test output, a screenshot, and how to roll back |
 | e2e before merge | none | none | the affected specs, run locally with the project's e2e command (when `E2E for High changes` is `not set up`, record that in the PR and run one stand verification against the live local/preview stand after review fixes before owner acceptance) |
-| the owner | nothing; the lead merges (unless live auto-deploy target) | autonomous merge in `execution-loop` or pre-approved runs into `epic/*` or a known non-auto-deploying branch; otherwise "ok" on the evidence | autonomous merge into `epic/*` or a known non-auto-deploying branch once checks and strong review pass (owner accepts on the verified stand before deploy); explicit "ok" on the exact commit when merging into a live auto-deploying branch or when requested |
+| the owner | nothing; the lead merges (unless live auto-deploy target) | autonomous merge in `execution-loop` or pre-approved runs into a known non-auto-deploying branch; otherwise "ok" on the evidence | autonomous merge into a known non-auto-deploying branch once checks and strong review pass (owner accepts on the verified stand before deploy); explicit "ok" on the exact commit when merging into a live auto-deploying branch or when requested |
 | first hour after deploy | none | none | errors and the product's failure signals (failed jobs, deliveries, queue backlogs), watched and reported after a live production deploy (deferred when merging without a live deploy) |
 
 ## Rules that hold across tiers
@@ -52,7 +52,7 @@ The policy text is generic; the `Workflow` section of the project's agent instru
 | Check before push | the pre-push gate, and the test output in the evidence |
 | E2E for High changes | the e2e command for the affected specs |
 | First hour after a High deploy | what to watch during the first hour after a live production deploy |
-| Auto-deploy to live prod | `yes` or `no` for the base branch; if omitted, verify the deploy/CI config once or ask the owner and record it before allowing autonomous merge |
+| Auto-deploy to live prod | `yes` or `no` for the base branch (and any other deploying branches); if the PR's actual target branch is not covered, verify deploy/CI config once or ask the owner before allowing autonomous merge |
 | Reviewers | the Medium/High reviewer, an optional second reviewer from a different model family, and the strong/skeptic slot |
 | `.github/risk-tiers.yml` | the tier table |
 
