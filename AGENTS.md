@@ -9,6 +9,7 @@
 - Check before push: `just check`
 - E2E for High changes: `just check`
 - First hour after a High deploy: not set up
+- Auto-deploy to live prod: no
 - Reviewers: review-a (openai-codex/gpt-6.2-astra); strong: skeptic (openai-codex/gpt-6.2-astra)
 - GitHub Project: none
 

@@ -166,9 +166,9 @@ medium: skills/herdr-delegate/tests/test_hdlib_gates.py
 | Review | none | one reviewer | one strong reviewer |
 | Evidence in the PR | none | test output or a screenshot | test output, a screenshot and a rollback |
 | e2e before merge | none | none | the affected specs |
-| The owner | nothing, the lead merges | "ok" on the evidence | reads the risky diff, "ok" on the exact commit |
+| The owner | nothing, the lead merges | autonomous in `execution-loop` / pre-approved runs, else "ok" on evidence | autonomous after strong review, stand acceptance before deploy |
 
-The tier can go up, never down. The risk table itself is High, so a change to it cannot lower its own tier. Reviewers get a budgeted review pack instead of the whole repo.
+Merging into a branch that auto-deploys to live production requires explicit owner confirmation on the exact commit for every tier; see [review-policy.md](skills/pr-risk/references/review-policy.md). The tier can go up, never down. The risk table itself is High, so a change to it cannot lower its own tier. Reviewers get a budgeted review pack instead of the whole repo.
 
 ## Close: four events, not one
 
