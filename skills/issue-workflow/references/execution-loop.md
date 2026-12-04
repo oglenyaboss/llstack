@@ -34,7 +34,7 @@ A batch is every ready issue outside an epic, carried by one PR.
 - Independent epic subtasks land as their own compact PRs — into the default branch when safe, or into `epic/<name>` when the feature ships together — each passing the review gate for its tier. After a subtask PR merges into `epic/<name>`, record what landed on its sub-issue and close the sub-issue so dependent intra-epic subtasks unblock in the frontier, keeping the parent epic open for final integration and owner acceptance (reopen or file a `rework` follow-up if final acceptance finds a defect).
 - Use a single assembled epic branch with one review round only for small, indivisible epics (roughly up to 3–5K LOC total): all child commits → one review round → fixes → at most one High re-review of the fix diff → one e2e run for High → the owner's approval. There is no third or fourth review round.
 - On a small assembled epic branch, the worker's `Check` plus the lead's diff review accepts each intermediate subtask; heavy e2e for an epic runs once on the final integration PR, not per subtask.
-- Order for a batch: all commits → review → fixes → e2e → the owner's approval. The approval covers one commit, so nothing changes after it.
+- Order for a batch: all commits → review → fixes → affected e2e (when set up) → merge (or owner's commit approval when merging into a branch that auto-deploys to live production). When an explicit commit approval is required, nothing changes after it.
 - Review goes commit by commit: each commit against its issue, then the seams between commits in the whole diff.
 - An issue that fails review leaves the batch: revert its commit or rebuild the branch without it, and apply `rework`. The rest go on.
 
@@ -46,14 +46,16 @@ Claim each issue with an assignee before starting. Release the claim if you stop
 
 Run the repo's `check` command before every push. When the worker's `Check` and `red` gate already cover the issue's acceptance cases, do not spawn an extra standalone verifier agent to re-run the same suite. For migrations or ports, require a 1-to-1 mapping of legacy cases to new tests before accepting `done`; when a change crosses a stateful seam between issues, include at least one negative or cross-boundary runtime integration test. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
 
-A UI screenshot is evidence for a UI change. Before showing a UI change to the owner, compare the rendered result against the approved mockup or prototype (or target screens) and run a short 2–3 item visual/interaction check (layout and overflow, empty/error/loading states, primary user path). When a backend-only change touches a path the policy expects a screenshot for, the human owner may approve an explicit N/A in the PR. It is an approval, not a silent omission, and it is recorded.
+A UI screenshot is evidence for a UI change. Before showing a UI change to the owner, compare the rendered result against the approved mockup or prototype (or target screens) and run a short 2–3 item visual/interaction check (layout and overflow, empty/error/loading states, primary user path). For a backend-only change with no UI files, record `Screenshot: N/A (backend-only)` in the PR body without stopping for separate approval.
+
+For a UI feature, a High change without automated e2e, or the final assembled epic/batch before owner acceptance, run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand the verified stand and a short report to the owner for final acceptance and deploy confirmation. Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
 
 ### 5. Open the PR
 
 - Title names the outcome, not the file.
 - Body carries: what changed, the risk tier and the paths that set it, the evidence the policy asks for, the issues it touches, and a rollback line for high risk.
 - Link issues with `Refs #N`. Use `Closes #N` only when the Workflow section records auto-close on merge as a deliberate choice.
-- Keep one review round. On high risk, fixes get a second review of the fix diff, by one reviewer. That re-review is the last: the lead checks pinpoint follow-ups and escalates unresolved blockers to the owner. New commits after an approval need a new approval; an approval covers the commit it was given on.
+- Keep one review round. On high risk, fixes get a second review of the fix diff, by one reviewer. That re-review is the last: the lead checks pinpoint follow-ups and escalates unresolved blockers to the owner. When an explicit owner commit approval is required (live auto-deploy target or owner-gated merge), new commits after that approval need a new approval.
 
 ### 6. Pass the gate
 
