@@ -166,7 +166,7 @@ medium: skills/herdr-delegate/tests/test_hdlib_gates.py
 | Review | none | one reviewer | one strong reviewer |
 | Evidence in the PR | none | test output or a screenshot | test output, a screenshot and a rollback |
 | e2e before merge | none | none | the affected specs |
-| The owner | nothing, the lead merges | "ok" on the evidence | reads the risky diff, "ok" on the exact commit |
+| The owner | nothing, the lead merges | autonomous in execution-loop (non-prod target), else "ok" on evidence | autonomous into `epic/*` or non-prod branch after strong review, stand acceptance before deploy; "ok" on exact commit for live auto-deploy |
 
 The tier can go up, never down. The risk table itself is High, so a change to it cannot lower its own tier. Reviewers get a budgeted review pack instead of the whole repo.
 

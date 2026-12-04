@@ -32,7 +32,7 @@ A batch is every ready issue outside an epic, carried by one PR.
 - No size limit. The owner trims the batch when its hot spots will not fit one reading.
 - The batch's risk tier is the highest tier among its issues. The gate for that tier runs once, for the whole batch.
 - Independent epic subtasks land as their own compact PRs — into the default branch when safe, or into `epic/<name>` when the feature ships together — each passing the review gate for its tier. After a subtask PR merges into `epic/<name>`, record what landed on its sub-issue and close the sub-issue so dependent intra-epic subtasks unblock in the frontier, keeping the parent epic open for final integration and owner acceptance (reopen or file a `rework` follow-up if final acceptance finds a defect).
-- Use a single assembled epic branch with one review round only for small, indivisible epics (roughly up to 3–5K LOC total): all child commits → one review round → fixes → at most one High re-review of the fix diff → one e2e run for High → the owner's approval. There is no third or fourth review round.
+- Use a single assembled epic branch with one review round only for small, indivisible epics (roughly up to 3–5K LOC total): all child commits → one review round → fixes → at most one High re-review of the fix diff → one e2e run for High (when set up) → merge into a known non-auto-deploying target (or owner's commit approval when merging into a live auto-deploying branch), with stand verification and owner acceptance before deploy. There is no third or fourth review round.
 - On a small assembled epic branch, the worker's `Check` plus the lead's diff review accepts each intermediate subtask; heavy e2e for an epic runs once on the final integration PR, not per subtask.
 - Order for a batch: all commits → review → fixes → affected e2e (when set up) → merge (or owner's commit approval when merging into a branch that auto-deploys to live production). When an explicit commit approval is required, nothing changes after it.
 - Review goes commit by commit: each commit against its issue, then the seams between commits in the whole diff.
@@ -48,8 +48,6 @@ Run the repo's `check` command before every push. When the worker's `Check` and 
 
 A UI screenshot is evidence for a UI change. Before showing a UI change to the owner, compare the rendered result against the approved mockup or prototype (or target screens) and run a short 2–3 item visual/interaction check (layout and overflow, empty/error/loading states, primary user path). For a backend-only change with no UI files, record `Screenshot: N/A (backend-only)` in the PR body without stopping for separate approval.
 
-For a UI feature, a High change without automated e2e, or the final assembled epic/batch before owner acceptance, run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand the verified stand and a short report to the owner for final acceptance and deploy confirmation. Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
-
 ### 5. Open the PR
 
 - Title names the outcome, not the file.
@@ -57,13 +55,15 @@ For a UI feature, a High change without automated e2e, or the final assembled ep
 - Link issues with `Refs #N`. Use `Closes #N` only when the Workflow section records auto-close on merge as a deliberate choice.
 - Keep one review round. On high risk, fixes get a second review of the fix diff, by one reviewer. That re-review is the last: the lead checks pinpoint follow-ups and escalates unresolved blockers to the owner. When an explicit owner commit approval is required (live auto-deploy target or owner-gated merge), new commits after that approval need a new approval.
 
-### 6. Pass the gate
+### 6. Pass the gate and verify the stand
 
 The gate depends on the risk tier and is defined in the `pr-risk` skill, `skills/pr-risk/references/review-policy.md`. This skill does not restate it.
 
 If the diff's tier is above the expected tier from the issue, stop before review and say so. A jump in tier usually means the change drifted outside its scope.
 
 Never lower a tier to pass a gate. Raise it and take the slower path.
+
+After review fixes land on the final assembled revision — for a UI feature, a High change without automated e2e, or the final assembled epic/batch — run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand that verified stand and a short report to the owner for final acceptance and deploy confirmation. Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
 
 ### 7. Deploy and watch
 

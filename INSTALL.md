@@ -102,12 +102,13 @@ Only when `issue-workflow` or `pr-risk` was chosen and the user wants the curren
    - Check before push: `<command>`
    - E2E for High changes: `<command>` | not set up
    - First hour after a High deploy: <what to watch> | not set up
+   - Auto-deploy to live prod: yes | no
    - Worktree hooks: `.llstack/wt-setup`, `.llstack/wt-teardown` (update when deps, env, codegen, or test services change) | not set up
    - Reviewers: <model A> (review-a), optional <model B> (another family); strong: <model C> (skeptic)
    - GitHub Project: <owner>/<number> | none
    ```
 
-   A command goes in only when you have seen the repo or its CI run it; anything else is `not set up`, and a High merge then waits for the owner.
+   A command goes in only when you have seen the repo or its CI run it; anything else is `not set up`, and `skills/pr-risk/references/review-policy.md` governs how missing slots and live auto-deploy targets are handled.
 
 Done when `.github/risk-tiers.yml` exists, every role has a label, and the Workflow section has a value or `not set up` on every line.
 

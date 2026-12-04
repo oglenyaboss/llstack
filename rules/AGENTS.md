@@ -49,8 +49,9 @@ These rules are global. More specific project instructions and the user's curren
 
 ## Git and safety
 
-- Deploy, publish, release, run live-DB migrations, perform destructive actions, or merge into a branch that auto-deploys to live production only on explicit user confirmation.
-- When the user hands off a `ready-for-agent` task/batch/epic or says to execute ("do it", "go", "ship it", "finish up to X"), commit, push your branch, open the PR, run review, and merge into `epic/*` or non-auto-deploying `main`/`develop` once checks and review pass. Stop only for the hard boundaries above, unresolved High review blockers, scope/tier drift, or missing info/access.
+- Deploy, publish, release, run live-DB migrations, perform destructive actions, or merge into a branch that auto-deploys to live production only on explicit user confirmation. When a target branch's live auto-deploy status is unknown, check the repo's deploy/CI config once or ask the user instead of assuming it is safe.
+- When the user names a specific end state ("finish up to opening the PR", "push and stop"), execute every technical step up to that exact point and stop there.
+- When the user hands off a `ready-for-agent` task/batch/epic or gives an open-ended execution request ("do it", "go", "ship it"), commit, push your branch, open the PR, run review, and merge into `epic/*` or a known non-auto-deploying `main`/`develop` once checks and review pass. Stop only for the hard boundaries above, unresolved High review blockers, scope/tier drift, or missing info/access.
 - Stage files by name; `git add -A` is off limits.
 - Before a destructive action, pin down its exact target and get confirmation unless the user explicitly assigned it.
 - Keep secrets, tokens and personal data out of output, logs and the files you create. When the user supplies a temporary session token (such as `BW_SESSION`) for the current task, use it without printing it to chat or logs, leave the vault state alone, and remind the user at the end to lock or rotate it.

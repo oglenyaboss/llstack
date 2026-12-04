@@ -45,7 +45,8 @@ The pack bundles six fixed sections from the committed `<base>...HEAD` snapshot 
 - You may raise the tier, never lower it. Policy changes require explicit approval based on recorded rework evidence, not an exception for an inconvenient PR.
 - A tier above the issue's expected risk stops work before review. Tell the owner; the change may have left its scope.
 - Follow the policy's gate table and rules for review rounds, evidence, PR separation, hotfixes, release PRs and findings.
-- When the Workflow section marks e2e or post-deploy as `not set up` (or the repo is pre-launch / merging without deploy), record that explicitly in the PR body and do not block merge; post-deploy monitoring applies to an actual live production deploy.
+- When `E2E for High changes` is configured, run the affected specs before merge even on pre-launch or non-deploying branches. When it is `not set up`, record that in the PR body and run one stand verification against the live local/preview stand after review fixes before owner acceptance instead of blocking merge.
+- When `First hour after a High deploy` is `not set up`, record that in the PR body and do not block a merge that does not deploy to live production; establish what to watch before an actual live deploy (including merging into a branch with `Auto-deploy to live prod: yes`).
 - Store recurring findings in the project's `docs/agents/recurring-findings.md`. Review briefs point at that file when it exists.
 
 ## Adopt it in a project

@@ -12,14 +12,16 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 
 ## Merge gates
 
+**Live production boundary (applies to every tier and to release PRs):** merging into a branch that auto-deploys to live production always requires explicit owner confirmation on the exact commit and an established first-hour monitoring procedure for High changes. If `Auto-deploy to live prod` is omitted from the project's `Workflow` section, do not assume `no` — verify the repo's deploy/CI config once or ask the owner and record `yes` or `no` in `Workflow`.
+
 | gate | Low | Medium | High |
 | --- | --- | --- | --- |
 | pre-push | yes | yes | yes |
 | review | none | one reviewer | one strong reviewer; a second reviewer from a different model family is opt-in (when the owner asks or a change spans several services; never a duplicate of an existing reviewer) |
 | evidence in the PR | none | test output, or a screenshot | test output, a screenshot, and how to roll back |
-| e2e before merge | none | none | the affected specs, run locally with the project's e2e command |
-| the owner | nothing; the lead merges | autonomous merge in `execution-loop` or pre-approved runs; otherwise "ok" on the evidence | autonomous merge into `epic/*` or a non-auto-deploying branch once checks and strong review pass (owner accepts on the assembled stand before deploy); explicit "ok" on the exact commit when merging into a branch that auto-deploys to live production or when requested |
-| first hour after deploy | none | none | errors and the product's failure signals (failed jobs, deliveries, queue backlogs), watched and reported after a live production deploy (does not block merge when pre-launch or no deploy occurs) |
+| e2e before merge | none | none | the affected specs, run locally with the project's e2e command (when `E2E for High changes` is `not set up`, record that in the PR and run one stand verification against the live local/preview stand after review fixes before owner acceptance) |
+| the owner | nothing; the lead merges (unless live auto-deploy target) | autonomous merge in `execution-loop` or pre-approved runs into `epic/*` or a known non-auto-deploying branch; otherwise "ok" on the evidence | autonomous merge into `epic/*` or a known non-auto-deploying branch once checks and strong review pass (owner accepts on the verified stand before deploy); explicit "ok" on the exact commit when merging into a live auto-deploying branch or when requested |
+| first hour after deploy | none | none | errors and the product's failure signals (failed jobs, deliveries, queue backlogs), watched and reported after a live production deploy (deferred when merging without a live deploy) |
 
 ## Rules that hold across tiers
 
@@ -31,8 +33,8 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 - A change whose tier is above the risk its issue expected stops before review: the lead tells the owner, because the change probably left its scope.
 - A High change goes in its own PR. Low and Medium tickets may share one.
 - A hotfix into the default branch is always High.
-- The release PR (release branch into the default branch) merges on green CI. A hotfix opened while a release PR is open lands as a sync PR first, then the release PR runs again.
-- A slot that does not apply is recorded explicitly in the PR body rather than omitted silently. For a backend-only High change with no UI files, record `Screenshot: N/A (backend-only)` in the PR body without stopping for separate approval. When `E2E for High changes` or `First hour after a High deploy` is marked `not set up` (or the repo is pre-launch / merging without deploying), record that in the PR body and do not block merge waiting for a procedure.
+- The release PR (release branch into the default branch) merges on green CI unless the target branch auto-deploys to live production, which still requires explicit owner confirmation. A hotfix opened while a release PR is open lands as a sync PR first, then the release PR runs again.
+- A slot that does not apply is recorded explicitly in the PR body rather than omitted silently. For a backend-only High change with no UI files, record `Screenshot: N/A (backend-only)` in the PR body without stopping for separate approval. When `E2E for High changes` is `not set up`, record that in the PR body and use a targeted stand verification after review fixes instead of blocking merge for a new command. When `First hour after a High deploy` is `not set up`, defer it only for merges that do not deploy to live production; an actual live deploy (including merging into a live auto-deploying branch) still requires establishing what to watch first.
 - Findings of this PR close in this PR: a fix, or a reply with the reason. A finding outside the PR's scope becomes an issue only when it is high or medium with a concrete scenario. Low findings, and bugs that predate the PR, get one line in the PR description: known, not fixing.
 
 ## Recurring findings
@@ -50,7 +52,7 @@ The policy text is generic; the `Workflow` section of the project's agent instru
 | Check before push | the pre-push gate, and the test output in the evidence |
 | E2E for High changes | the e2e command for the affected specs |
 | First hour after a High deploy | what to watch during the first hour after a live production deploy |
-| Auto-deploy to live prod | optional (`yes` / `no`, default `no`); when `yes`, merging a High PR into the base branch requires explicit owner "ok" on the exact commit |
+| Auto-deploy to live prod | `yes` or `no` for the base branch; if omitted, verify the deploy/CI config once or ask the owner and record it before allowing autonomous merge |
 | Reviewers | the Medium/High reviewer, an optional second reviewer from a different model family, and the strong/skeptic slot |
 | `.github/risk-tiers.yml` | the tier table |
 
