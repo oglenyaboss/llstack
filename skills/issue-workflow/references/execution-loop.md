@@ -74,6 +74,7 @@ A merge is not a deploy. After the deploy, high-risk changes get the first-hour 
 The decision owner checks the behavior where they use it and comments with what they checked. That comment is the acceptance record.
 
 - No issue closes before this, by default.
+- When the decision owner explicitly delegated autonomous execution and acceptance for the run or batch, the lead posts the acceptance comment with the concrete verification evidence (commands, stand checks, exact SHA) and closes the issue right after merge; reopen or file a `rework` follow-up if the owner later spots a defect.
 - If the repo enabled auto-close on merge, the issue closes early. Record acceptance anyway, and treat an acceptance that never arrives as an open question, not as done.
 - When acceptance finds a defect, apply `rework`, reopen or file a follow-up, and run the rework pass.
 

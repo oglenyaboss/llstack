@@ -225,7 +225,8 @@ def run_check(
 _SCOPE_SCRIPT = r"""
 while IFS= read -r -d '' path; do
     for pattern; do
-        if [[ "$path" == $pattern || ( "$pattern" == */ && "$path" == "$pattern"* ) ]]; then
+        if [[ "$path" == "$pattern" || "$path" == $pattern ]] ||
+            [[ "$pattern" == */ && "$path" == "$pattern"* ]]; then
             continue 2
         fi
     done

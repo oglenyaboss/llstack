@@ -626,6 +626,15 @@ def test_run_scope_matches_posix_class_and_escaped_brackets() -> None:
     assert verify.run_scope(changed=changed, scope=scope) == ["tests/test_a.py", "docs/draft.md"]
 
 
+def test_run_scope_matches_literal_bracketed_route_paths() -> None:
+    route = "web/src/app/(cabinet)/app/accounts/[accountId]/billing/page.tsx"
+    catchall = "web/src/app/docs/[...slug]/page.tsx"
+    other = "web/src/app/(cabinet)/app/accounts/[accountId]/team/page.tsx"
+    assert verify.run_scope(changed=[route, catchall, other], scope=[route, catchall]) == [other]
+    assert verify.scope_pattern_matches(route, route)
+    assert verify.scope_pattern_matches(route, "web/src/app/(cabinet)/app/accounts/[accountId]/")
+
+
 def test_run_scope_treats_inputs_as_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     startup = tmp_path / "startup.bash"
     startup.write_text("exit 99\n", encoding="utf-8")
@@ -1338,6 +1347,19 @@ def test_journal_note_appends_note_event(tmp_path: Path) -> None:
     assert event["brief"] == f"{run_dir}/w1-01.brief"
     line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert line == event
+
+
+def test_journal_ask_strips_status_whitespace(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask(
+        "w1",
+        None,
+        run_dir=run_dir,
+        run_root=run_root,
+        reply="SUMMARY: ok\n  STATUS: done  \n",
+    )
+    assert event["status"] == "STATUS: done"
 
 
 def test_record_review_ask_gate_rejection_publishes_nothing(tmp_path: Path) -> None:

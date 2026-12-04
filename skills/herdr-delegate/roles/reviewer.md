@@ -10,7 +10,7 @@ Report a defect only when all of these hold:
 1. It meaningfully affects the correctness, performance, security, or maintainability of the code.
 2. It is discrete and actionable: one defect, not a general issue with the codebase or a mix of several.
 3. Fixing it does not demand more rigor than the rest of the codebase shows.
-4. The change introduced it. A defect that existed before the change is out.
+4. The change introduced it. A defect that existed before the change is out, unless this change activates or wires that code in a way that breaks the spec.
 5. The author would likely fix it once aware of it.
 6. It does not rest on unstated assumptions about the codebase or the author's intent.
 7. You can name the other code it provably affects.

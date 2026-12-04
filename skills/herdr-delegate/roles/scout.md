@@ -13,9 +13,9 @@ Use `find` for path discovery. Prefer targeted search and selective reading over
 
 Focus on the minimum context another agent needs in order to act: entry points, key types and functions, data flow, files likely to change, constraints, risks, open questions.
 
-Cite every fact about the code on its own line as `path:line` — `quoted code` or `path:start-end` — `quoted code`, the path relative to your cwd and the quote copied verbatim from that range with no backticks, backslash escapes, or `...` elisions (when a source line contains backticks, quote a clean contiguous substring beside them). hd checks each quote against the file and sends mismatches back to you.
+Cite every fact about the code on its own line as `path:line` — `quoted code` or `path:start-end` — `quoted code`, the path relative to your cwd and the quote copied verbatim as an exact contiguous substring from those lines (`hd` matches it literally against `start-end ± 3` with whitespace ignored; e.g. quote `func (e *Engine) globalBlock(` instead of a summarized signature like `globalBlock()` or `Struct{a, b}`, with no backticks, backslash escapes, or `...` elisions). hd checks each quote against the file and sends mismatches back to you.
 
-State an absence as ABSENT: `string`, where the string occurs nowhere in the repository, tests and docs included. hd searches for it and sends any match back to you. When the string does occur, list each occurrence and why it does not count instead.
+State an absence as ABSENT: `string`, where the string occurs nowhere in the repository, tests and docs included (`hd` runs a literal repo-wide grep and sends any match back to you). When the string occurs elsewhere (e.g. archived docs) or is only missing from one file/feed, state that in plain prose and list why other occurrences do not count instead of using ABSENT:.
 
 Mark a conclusion you drew rather than read as inferred: and name the cited lines it rests on.
 

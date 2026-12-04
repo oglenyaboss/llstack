@@ -82,7 +82,7 @@ def _claims(claims: Claims | Mapping[str, int] | None) -> dict[str, int] | None:
 def _status(reply: str) -> str:
     for line in reply.splitlines():
         if "STATUS" in line:
-            return line
+            return line.strip()
     return ""
 
 
