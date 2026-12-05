@@ -19,7 +19,7 @@ The user has asked for a **retrospective**. You are diagnosing friction in codin
 
 4. **Diagnose (Phase 1)** using the lenses in Reference (`Project` and `Workflow & harness`):
    - **Targeted retro** (the user named a specific problem): trace its root cause from the logs with concrete evidence and proceed directly to step 5; mention any major incidental findings in one line at the end.
-   - **Open retro** (reviewing a session or batch): present a short severity-ordered list of diagnoses — each with `what happened`, concrete session `evidence`, and `root cause`, holding proposals for step 5. Stop and let the user pick which findings to address.
+   - **Open retro** (reviewing a session or batch): present a short severity-ordered list of diagnoses — each with `what happened`, concrete `evidence` (from the session or repo/config audit), and `root cause`, holding proposals for step 5. When findings are non-empty, stop and let the user pick which ones to address; otherwise skip to step 6.
 
 5. **Propose (Phase 2)**: for each confirmed finding, choose the lightest layer that prevents recurrence:
    - one-off model slip → leave as is;
@@ -46,7 +46,7 @@ Done when the agreed changes (if any) are verified and the retro-log line is app
 
 - **Navigation**: how easy was it for the agent to find the right files? Are there hidden dependencies between files? Would a **navigation pointer** make it easier? _Use when_ the session took a long time to find a piece of information.
 - **Automated checks**: are there automated checks that could catch errors the agent made? Linting, typing, tests, filesystem linters? Read the repo's own check command first (`package.json`/build-tool `lint`/`check` scripts, CI workflow), so an unwired or silently broken check is the finding, not a reinvention. A repo with no **guardrail** (no pre-commit/pre-push hook and no CI job running its check command) is itself a finding. _Use when_ the agent made a mistake an automated check could have caught, or the repo has no guardrail at all.
-- **Coding standards**: should the **reviewer agent** be given a new rule, or an existing rule removed or clarified? Classify the violation first: a **mechanical** one (fixed syntactic pattern, banned API, import shape, file-location rule) gets a deterministic check (linter rule, hook, or CI job) rather than prose. Reserve `CODING_STANDARDS.md` for genuine **judgement calls** no guardrail can replace. _Use when_ the reviewer agent failed to catch a mistake.
+- **Coding standards**: should the **reviewer agent** be given a new rule, or an existing rule removed or clarified? Classify the violation first: mechanical ones (fixed syntactic pattern, banned API, import shape, file-location rule) belong in Phase 2's deterministic check layer; reserve `CODING_STANDARDS.md` for genuine **judgement calls** no guardrail can replace. _Use when_ the reviewer agent failed to catch a mistake.
 - **Global AGENTS.md**: should steering instructions move to coding standards or automated checks instead? _Use when_ `AGENTS.md` is large in the repo or global scope.
 - **No-ops**: look for instructions in steering files that do not change behavior versus the model's default. _Use when_ steering files are large or redundant.
 - **Information access**: look for missing read-only access to runtime truth (dev/prod logs, deploy status, third-party specs). _Use when_ a crucial fact was unavailable to the agent.
