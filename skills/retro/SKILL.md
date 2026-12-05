@@ -4,7 +4,7 @@ description: "Conduct a retrospective on coding sessions, check past retro outco
 disable-model-invocation: true
 ---
 
-The user has asked for a **retrospective**. You are suggesting improvements to the coding agent's **environment** to improve future runs.
+The user has asked for a **retrospective**. You are diagnosing friction in coding sessions and suggesting minimal, durable improvements to the project, workflow, or agent harness.
 
 ## Steps
 
@@ -17,17 +17,20 @@ The user has asked for a **retrospective**. You are suggesting improvements to t
 
 3. Read the primary sources for the session the user specifies (defaulting to the current session). Inspect lead reasoning, decisions, user corrections, and brief-vs-worker fault attribution yourself from targeted slices of the session logs; delegate only mechanical repo/config audits (scripts, CI, hooks, docs inventory) to a scout.
 
-4. Look for candidates for improvement in these categories:
+4. **Diagnose (Phase 1)** using the lenses in Reference (`Project` and `Workflow & harness`):
+   - **Targeted retro** (the user named a specific problem): trace its root cause from the logs with concrete evidence and proceed directly to step 5; mention any major incidental findings in one line at the end.
+   - **Open retro** (reviewing a session or batch): present a short severity-ordered list of diagnoses — each with `what happened`, concrete session `evidence`, and `root cause`, holding proposals for step 5. Stop and let the user pick which findings to address.
 
-- **Navigation**: how easy was it for the agent to find the right files? Are there hidden dependencies between files? Would a **navigation pointer** make it easier? _Use when_ the session took a long time to find a piece of information.
-- **Automated checks**: are there automated checks that could catch errors the agent made? Linting, typing, tests, filesystem linters? Read the repo's own check command first (`package.json`/build-tool `lint`/`check` scripts, CI workflow), so an unwired or silently broken check is the finding, not a reinvention. A repo with no **guardrail** (no pre-commit/pre-push hook and no CI job running its check command) is itself a finding. _Use when_ the agent made a mistake an automated check could have caught, or the repo has no guardrail at all.
-- **Coding standards**: should the **reviewer agent** be given a new rule, or an existing rule removed or clarified? Classify the violation first: a **mechanical** one (fixed syntactic pattern, banned API, import shape, file-location rule) gets a deterministic check (linter rule, hook, or CI job) rather than prose. Reserve `CODING_STANDARDS.md` for genuine **judgement calls** no guardrail can replace. _Use when_ the reviewer agent failed to catch a mistake.
-- **Global AGENTS.md**: should steering instructions move to coding standards or automated checks instead? _Use when_ `AGENTS.md` is large in the repo or global scope.
-- **Tool economy**: did the agent make expensive tool calls, truncated bulk reads, or repeated retries that could be streamlined? _Use when_ the agent wasted turns or tokens on tooling friction.
-- **No-ops**: look for instructions in steering files that do not change behavior versus the model's default. _Use when_ steering files are large or redundant.
-- **Information access**: look for missing read-only access to runtime truth (dev/prod logs, deploy status, third-party specs). _Use when_ a crucial fact was unavailable to the agent.
+5. **Propose (Phase 2)**: for each confirmed finding, choose the lightest layer that prevents recurrence:
+   - one-off model slip → leave as is;
+   - tooling bug or redundant instruction (no-op) → fix or delete it;
+   - mechanical violation → deterministic check (linter, type check, test, hook, CI);
+   - missing orientation or runtime truth → navigation pointer or read-only access;
+   - workflow, delegation, latency, cost, or model-fit issue → adjust orchestration, brief/review loop, or model assignment;
+   - genuine judgement call → reviewer rule (`CODING_STANDARDS.md`) or on-demand skill;
+   - always-on `AGENTS.md` → last resort, reserved for invariants and pointers.
 
-5. Present the candidates to the user, ordered by severity. Separate environment/harness improvements (`llstack`) from project-specific ones.
+   Present proposals ordered by severity, separating environment/harness improvements (`llstack` or general workflow) from project-specific ones.
 
 6. After the user settles what to apply, reject, or defer, append one compact JSON line to `~/.local/share/llstack/retro-log.jsonl` (creating parent directories if needed):
 
@@ -38,6 +41,21 @@ The user has asked for a **retrospective**. You are suggesting improvements to t
 Done when the agreed changes (if any) are verified and the retro-log line is appended and valid JSON (`jq empty`).
 
 ## Reference
+
+### Lenses: Project
+
+- **Navigation**: how easy was it for the agent to find the right files? Are there hidden dependencies between files? Would a **navigation pointer** make it easier? _Use when_ the session took a long time to find a piece of information.
+- **Automated checks**: are there automated checks that could catch errors the agent made? Linting, typing, tests, filesystem linters? Read the repo's own check command first (`package.json`/build-tool `lint`/`check` scripts, CI workflow), so an unwired or silently broken check is the finding, not a reinvention. A repo with no **guardrail** (no pre-commit/pre-push hook and no CI job running its check command) is itself a finding. _Use when_ the agent made a mistake an automated check could have caught, or the repo has no guardrail at all.
+- **Coding standards**: should the **reviewer agent** be given a new rule, or an existing rule removed or clarified? Classify the violation first: a **mechanical** one (fixed syntactic pattern, banned API, import shape, file-location rule) gets a deterministic check (linter rule, hook, or CI job) rather than prose. Reserve `CODING_STANDARDS.md` for genuine **judgement calls** no guardrail can replace. _Use when_ the reviewer agent failed to catch a mistake.
+- **Global AGENTS.md**: should steering instructions move to coding standards or automated checks instead? _Use when_ `AGENTS.md` is large in the repo or global scope.
+- **No-ops**: look for instructions in steering files that do not change behavior versus the model's default. _Use when_ steering files are large or redundant.
+- **Information access**: look for missing read-only access to runtime truth (dev/prod logs, deploy status, third-party specs). _Use when_ a crucial fact was unavailable to the agent.
+
+### Lenses: Workflow & harness
+
+- **Orchestration & boundaries**: unnecessary confirmation stops, crossed boundaries (e.g. skipped review or unapproved deploys), brief/decomposition defects, serial execution where subtasks were independent, or heavy ceremony on trivial edits. _Use when_ the loop stalled, skipped a gate, or mis-scoped delegated work.
+- **Latency, cost & model fit**: wall-clock waits, long sequential read/retry/tool loops, truncated bulk reads, context bloat or compaction/pricing cliffs, full-suite checks inside tight iteration loops, or a model poorly matched to its role. _Use when_ the session burned turns, wall-clock time, or tokens without proportional progress.
+- **Tooling & environment**: bugs in harness scripts, wrappers, or hooks; missing local dependencies or config; duplicate CI/local checks. _Use when_ the toolchain itself caused friction or false failures.
 
 ### Implementation vs Review
 
