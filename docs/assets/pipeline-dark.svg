@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" width="960" height="476" role="img" aria-label="llstack pipeline: Plan, Run, Ship">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .legend { font-size: 11.5px; fill: #9198a1; }
+      .sec-num { font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; fill: #f0f6fc; }
+      .sec-sub { font-size: 11.5px; fill: #8b949e; }
+      .node-title { font-size: 13px; font-weight: 600; fill: #f0f6fc; }
+      .node-sub { font-size: 11px; fill: #9198a1; }
+      .edge-label { font-size: 10.5px; fill: #9198a1; }
+      .edge-back { font-size: 10.5px; fill: #e3b341; }
+    </style>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8b949e"/>
+    </marker>
+    <marker id="arr-back" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="476" rx="14" fill="#0d1117"/>
+
+  <!-- Legend -->
+  <g class="font legend" transform="translate(24, 24)">
+    <circle cx="6" cy="-4" r="4.5" fill="#818cf8"/>
+    <text x="16" y="0">Strong model (lead / skeptic / high review)</text>
+    <circle cx="272" cy="-4" r="4.5" fill="#3fb950"/>
+    <text x="282" y="0">Cheap model (worker)</text>
+    <circle cx="436" cy="-4" r="4.5" fill="#8b949e"/>
+    <text x="446" y="0">Automated gate (hd / risk.py)</text>
+    <circle cx="640" cy="-4" r="4.5" fill="#d29922"/>
+    <text x="650" y="0">Owner (decisions &amp; acceptance)</text>
+  </g>
+
+  <!-- 1. PLAN -->
+  <rect x="20" y="42" width="920" height="122" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="38" y="64" class="font sec-num">1. PLAN</text>
+  <text x="102" y="64" class="mono sec-sub">issue-workflow</text>
+
+  <rect x="40" y="76" width="180" height="54" rx="9" fill="#2d230d" stroke="#9e6a03" stroke-width="1.2"/>
+  <text x="130" y="99" text-anchor="middle" class="font node-title">Idea / bug</text>
+  <text x="130" y="117" text-anchor="middle" class="mono node-sub">needs-triage</text>
+
+  <line x1="220" y1="103" x2="265" y2="103" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="268" y="76" width="190" height="54" rx="9" fill="#1e1f3a" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="363" y="99" text-anchor="middle" class="font node-title">Readiness</text>
+  <text x="363" y="117" text-anchor="middle" class="font node-sub">facts at BASE_SHA + decision</text>
+
+  <line x1="458" y1="103" x2="515" y2="103" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="518" y="76" width="190" height="54" rx="9" fill="#1e1f3a" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="613" y="99" text-anchor="middle" class="font node-title">Skeptic</text>
+  <text x="613" y="117" text-anchor="middle" class="font node-sub">tries to break spec (Med/High)</text>
+
+  <line x1="708" y1="103" x2="757" y2="103" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="760" y="76" width="160" height="54" rx="9" fill="#21262d" stroke="#484f58" stroke-width="1.2"/>
+  <text x="840" y="99" text-anchor="middle" class="mono node-title">ready-for-agent</text>
+  <text x="840" y="117" text-anchor="middle" class="font node-sub">Scope · Check · epic DAG</text>
+
+  <path d="M 613 130 L 613 144 Q 613 150 607 150 L 369 150 Q 363 150 363 144 L 363 133" fill="none" stroke="#d29922" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-back)"/>
+  <rect x="436" y="140" width="104" height="17" rx="4" fill="#161b22"/>
+  <text x="488" y="152" text-anchor="middle" class="font edge-back">fix / needs-info</text>
+
+  <line x1="480" y1="164" x2="480" y2="187" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- 2. RUN -->
+  <rect x="20" y="190" width="920" height="122" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="38" y="212" class="font sec-num">2. RUN</text>
+  <text x="95" y="212" class="mono sec-sub">brief + herdr-delegate</text>
+
+  <rect x="40" y="224" width="180" height="54" rx="9" fill="#1e1f3a" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="130" y="247" text-anchor="middle" class="font node-title">Brief</text>
+  <text x="130" y="265" text-anchor="middle" class="font node-sub">Scope · Traps · Check</text>
+
+  <line x1="220" y1="251" x2="265" y2="251" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="268" y="224" width="190" height="54" rx="9" fill="#12261e" stroke="#2ea043" stroke-width="1.2"/>
+  <text x="363" y="247" text-anchor="middle" class="font node-title">Worker</text>
+  <text x="363" y="265" text-anchor="middle" class="font node-sub">cheap model</text>
+
+  <line x1="458" y1="251" x2="515" y2="251" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="488" y="243" text-anchor="middle" class="font edge-label">says done</text>
+
+  <rect x="518" y="224" width="190" height="54" rx="9" fill="#21262d" stroke="#484f58" stroke-width="1.2"/>
+  <text x="613" y="247" text-anchor="middle" class="mono node-title">hd gates</text>
+  <text x="613" y="265" text-anchor="middle" class="mono node-sub">check · red · scope</text>
+
+  <line x1="708" y1="251" x2="757" y2="251" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+  <text x="734" y="243" text-anchor="middle" class="font edge-label">passed</text>
+
+  <rect x="760" y="224" width="160" height="54" rx="9" fill="#1e1f3a" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="840" y="247" text-anchor="middle" class="font node-title">Lead reads diff</text>
+  <text x="840" y="265" text-anchor="middle" class="mono node-sub">hd diff</text>
+
+  <path d="M 613 278 L 613 292 Q 613 298 607 298 L 369 298 Q 363 298 363 292 L 363 281" fill="none" stroke="#d29922" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-back)"/>
+  <rect x="408" y="288" width="160" height="17" rx="4" fill="#161b22"/>
+  <text x="488" y="300" text-anchor="middle" class="font edge-back">failed: auto-return (up to 2x)</text>
+
+  <line x1="480" y1="312" x2="480" y2="335" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- 3. SHIP -->
+  <rect x="20" y="338" width="920" height="122" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="38" y="360" class="font sec-num">3. SHIP</text>
+  <text x="98" y="360" class="mono sec-sub">pr-risk</text>
+
+  <rect x="40" y="372" width="180" height="54" rx="9" fill="#21262d" stroke="#484f58" stroke-width="1.2"/>
+  <text x="130" y="395" text-anchor="middle" class="mono node-title">risk.py</text>
+  <text x="130" y="413" text-anchor="middle" class="font node-sub">low · medium · high</text>
+
+  <line x1="220" y1="399" x2="265" y2="399" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="268" y="372" width="190" height="54" rx="9" fill="#1e1f3a" stroke="#6366f1" stroke-width="1.2"/>
+  <text x="363" y="395" text-anchor="middle" class="font node-title">Reviewer</text>
+  <text x="363" y="413" text-anchor="middle" class="font node-sub">Med / strong model for High</text>
+
+  <line x1="458" y1="399" x2="515" y2="399" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="518" y="372" width="190" height="54" rx="9" fill="#21262d" stroke="#484f58" stroke-width="1.2"/>
+  <text x="613" y="395" text-anchor="middle" class="font node-title">Merge &amp; deploy</text>
+  <text x="613" y="413" text-anchor="middle" class="font node-sub">tier gates + evidence</text>
+
+  <line x1="708" y1="399" x2="757" y2="399" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arr)"/>
+
+  <rect x="760" y="372" width="160" height="54" rx="9" fill="#2d230d" stroke="#9e6a03" stroke-width="1.2"/>
+  <text x="840" y="395" text-anchor="middle" class="font node-title">Owner accepts</text>
+  <text x="840" y="413" text-anchor="middle" class="font node-sub">only this closes issue</text>
+
+  <path d="M 840 426 L 840 440 Q 840 446 834 446 L 62 446" fill="none" stroke="#d29922" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-back)"/>
+  <rect x="330" y="436" width="290" height="17" rx="4" fill="#161b22"/>
+  <text x="475" y="448" text-anchor="middle" class="font edge-back">rework: add a new check at the leaking layer</text>
+</svg>

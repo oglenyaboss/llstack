@@ -7,9 +7,11 @@
  ╚══════╝╚══════╝╚══════╝   ╚═╝   ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝
 ```
 
-**How I take work from an idea to accepted code with coding agents.** A strong model plans and verifies, cheap models write the code, and every step checks the previous one before it moves on.
+**How I raise the level of abstraction when coding with agents.** I own the specs, product decisions, acceptance and retrospectives. A strong model leads and verifies, cheap models write the code, and every step checks the previous one before it moves on.
 
-This is my personal setup, not a product. It is a set of skills and a small CLI that I use every day on my own projects. Take all of it, or steal one idea.
+This started from a budget and rate-limit problem. I work on several projects at once and burn a lot of tokens, so running a frontier model on every edit eats through subscription limits fast. Sending implementation work to cheap models keeps the strong model for planning, review and hard calls. That exposed the real problem: cheap models guess, skip edge cases, and report "done" when tests do not even exercise the change. Everything here grew out of catching those failures automatically while keeping control in my hands.
+
+This is a personal shelf of practices, not a hands-off "software factory" or a product. Each part works on its own: only `herdr-delegate` needs [Herdr](https://herdr.dev), and the rest works in pi, Claude Code or Codex as is. Take all of it, or steal one idea.
 
 ## The idea
 
@@ -27,46 +29,25 @@ So every step in llstack treats the output of the step before it as a claim and 
 
 And when something still slips through, the question is which step should have caught it.
 
+## In numbers
+
+<!-- journal-stats:start -->
+`hd` writes one line per task to a local journal. From 9 November to 6 December 2026:
+
+- **1478** delegated tasks: 747 to workers, 296 to scouts, 197 to reviewers, 143 to the sidekick, 95 to researchers.
+- **78%** ran on cheap models. The rest ran on strong models: 137 worker tasks and 163 reviews.
+- **140** times a worker said "done" and a gate disagreed, so `hd` sent the task back. That is 12% of the 1121 tasks since auto-return shipped.
+- **129** times a worker stopped and asked for a decision instead of guessing.
+- In **60** of 630 tasks with a Scope, `hd` flagged files changed outside it. Some were my own parallel edits: `hd` sees what changed, not who changed it.
+<!-- journal-stats:end -->
+
 ## Architecture
 
-```mermaid
-flowchart TD
-    idea(["Idea or bug"]) --> capture["Capture<br/>needs-triage"]
-
-    subgraph plan ["Plan: issue-workflow"]
-        capture --> triage{"Owner decision<br/>needed?"}
-        triage -->|"yes"| info["needs-info<br/>question to the owner"]
-        info -->|"answer quoted verbatim"| ready
-        triage -->|"no"| ready["Readiness<br/>facts checked at BASE_SHA<br/>Acceptance, Scope, Check"]
-        ready --> skeptic{"Skeptic<br/>Medium and High"}
-        skeptic -->|"High findings"| ready
-        skeptic -->|"passes"| rfa["ready-for-agent"]
-        rfa --> epic{"Epic?"}
-        epic -->|"yes"| dag["Split into a DAG<br/>Wave 0 → parallel leaves → seam"]
-        epic -->|"no"| frontier
-        dag --> frontier["Frontier<br/>ready and unblocked"]
-    end
-
-    subgraph run ["Run: brief + herdr-delegate"]
-        frontier --> brief["Brief<br/>every choice already made"]
-        brief --> worker["Worker<br/>cheap model"]
-        worker -->|"says done"| gates{"hd gates<br/>check · red · scope"}
-        gates -->|"failed: auto-return"| worker
-        gates -->|"passed"| lead["Lead reads the diff"]
-        lead -->|"fix"| worker
-    end
-
-    subgraph ship ["Ship: pr-risk"]
-        lead --> tier{"Risk tier<br/>from the diff"}
-        tier -->|"low"| merge["Merge"]
-        tier -->|"medium / high"| review["Reviewer<br/>strong model for high"]
-        review --> merge
-        merge --> accept(["Owner accepts"])
-    end
-
-    accept -.->|"rework"| layer["Which step<br/>should have caught it?"]
-    layer -.->|"new check"| ready
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/pipeline-light.svg">
+  <img alt="llstack pipeline: Plan, Run, Ship" src="docs/assets/pipeline-light.svg">
+</picture>
 
 ## Plan: an issue is a claim
 
@@ -102,16 +83,13 @@ When the code under an issue's Scope has not changed since its `BASE_SHA`, the f
 
 ### Epics become a graph
 
-An epic with more than two children is split into waves, and its container issue keeps the graph as Mermaid next to the native GitHub `blocked_by` links:
+An epic with more than two children is split into waves, and its container issue keeps the graph next to the native GitHub `blocked_by` links:
 
-```mermaid
-flowchart LR
-    W0["Wave 0<br/>shared contract, schema,<br/>hotspots (serial)"] --> A["Leaf A<br/>worktree 1"]
-    W0 --> B["Leaf B<br/>worktree 2"]
-    W0 --> C["Leaf C<br/>worktree 3"]
-    A --> S["Seam owner<br/>end-to-end tests (serial)"]
-    B --> S
-    C --> S
+```text
+Wave 0 (serial): shared contract, schema, hotspots
+  ├── Leaf A (worktree 1) ──┐
+  ├── Leaf B (worktree 2) ──┼──▶ Seam owner (serial, end-to-end tests)
+  └── Leaf C (worktree 3) ──┘
 ```
 
 Wave 0 lands the shared types and touchy files first, so the leaves build on a fixed contract. Leaves in one wave never share a file in Scope, and each runs in its own `hd` worktree. One last issue owns the seams and tests them end to end. The skeptic checks the graph too: overlapping Scope, a missing seam owner, drift between the diagram and `blocked_by`.
@@ -137,18 +115,6 @@ ok   example.com/app/internal/upload  0.412s
 ```
 
 `red` means the new tests fail with the implementation reverted, so they test something. `scope` means the worker stayed inside the files the brief named. If a gate fails while the worker claims done, `hd` sends the task back on its own, up to two rounds. Only then does the lead read `hd diff`.
-
-### From my journal
-
-<!-- journal-stats:start -->
-`hd` writes one line per task to a local journal. From 9 November to 3 December 2026:
-
-- **1239** delegated tasks: 632 to workers, 267 to scouts, 137 to reviewers, 116 to the sidekick, 87 to researchers.
-- **79%** ran on cheap models. The rest ran on strong models: 124 worker tasks and 106 reviews.
-- **113** times a worker said "done" and a gate disagreed, so `hd` sent the task back. That is 13% of the 882 tasks since auto-return shipped.
-- **109** times a worker stopped and asked for a decision instead of guessing.
-- In **56** of 517 tasks with a Scope, `hd` flagged files changed outside it. Some were my own parallel edits: `hd` sees what changed, not who changed it.
-<!-- journal-stats:end -->
 
 ## Ship: review as deep as the risk
 
@@ -193,10 +159,12 @@ Only the last one closes an issue. Anything redone after merge gets a `rework` l
 | [unslop](skills/unslop/SKILL.md) | Removes AI writing tells from outward-facing prose | any agent |
 | [github-projects-api](skills/github-projects-api/SKILL.md) | GitHub Projects v2 through `gh`, with the API limits I ran into | any agent |
 | [rules/AGENTS.md](rules/AGENTS.md) | My global rules: look for an existing solution first, change only what the task needs, prove the result, ask before anything irreversible | any agent |
+| [harnesses/pi/extensions](harnesses/pi/extensions) | Model-specific guidance ([astra-guidance.ts](harnesses/pi/extensions/astra-guidance.ts), [sol-guidance.ts](harnesses/pi/extensions/sol-guidance.ts)) that fixes GPT quirks: stopping halfway, asking unnecessary questions, hiding gaps | pi |
 
-Only `herdr-delegate` needs Herdr. The rest works in pi, Claude Code or Codex as is.
+Experimental pieces live under `experimental/` folders while I test them in daily work, such as [context-prune.ts](harnesses/pi/experimental/context-prune.ts) for self-managed context pruning in pi.
 
-## Words I use
+<details>
+<summary><strong>Words I use (glossary)</strong></summary>
 
 | Word | Meaning |
 |---|---|
@@ -211,6 +179,8 @@ Only `herdr-delegate` needs Herdr. The rest works in pi, Claude Code or Codex as
 | Check | A shell command whose exit code decides whether the task passed. |
 | BASE_SHA | The commit an issue's facts were checked against. |
 | frontier | Ready issues that nothing blocks: the honest answer to "what can start now". |
+
+</details>
 
 ## Install
 
