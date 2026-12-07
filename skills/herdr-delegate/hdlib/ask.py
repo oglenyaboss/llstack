@@ -473,25 +473,38 @@ def _fallback_refusal(name: str) -> str:
         and config.slot_known(cfg, slot)
         and config.resolve_slot(cfg, slot).role == role
     ):
-        resolved = config.resolve_slot(cfg, slot)
         try:
             entries = json.loads(state.read_fallback(name))
         except json.JSONDecodeError:
             entries = []
         if isinstance(entries, list) and entries and isinstance(entries[0], dict):
-            next_harness = str(entries[0].get("harness") or resolved.harness)
+            next_harness = str(entries[0].get("harness") or "")
             next_model = str(entries[0].get("model") or "")
-            norm = state.normalize_model if next_harness == "pi" else lambda value: value.strip()
+            next_thinking = str(entries[0].get("thinking") or "")
             try:
-                config.check_disallowed_model(
-                    path,
+                resolved = config.resolve_slot(
+                    cfg,
                     slot,
-                    resolved.role,
-                    next_model,
-                    resolved.configured_model,
-                    resolved.disallowed_models,
-                    normalize=norm,
+                    harness=next_harness or None,
+                    model=next_model or None,
+                    thinking=next_thinking or None,
                 )
+                if resolved.disallowed_models:
+                    chain_entries: list[tuple[str, str, str]] = []
+                    for idx, item in enumerate(entries):
+                        if not isinstance(item, dict):
+                            continue
+                        label = slot if idx == 0 else f"{slot} fallback[{idx - 1}]"
+                        chain_entries.append(
+                            (
+                                label,
+                                str(item.get("harness") or resolved.harness),
+                                str(item.get("model") or ""),
+                            )
+                        )
+                    spawn.validate_slot_models(
+                        path, slot, resolved, chain_entries, spawn.pi_extension_args(resolved)
+                    )
             except HdError as error:
                 return f"fallback skipped: {error}"
         return ""
@@ -987,7 +1000,6 @@ def settle_ask(
         red_fail = False
     if not reply.reply_failed(text):
         state.write_failed_streak(name, 0)
-        state.remove(name, "failed-mark")
     if rounds < AUTOFIX_LIMIT and (
         (reply.reply_done(text) and (check_fail or outside_fail or claims_fail or red_fail))
         or needs_decision_claims
@@ -1095,13 +1107,17 @@ def settle_ask(
         )
     stop_block = ""
     if reply.reply_failed(text):
-        failed_marker = f"{state.read(name, 'mark')}|{state.read_out(name)}"
-        if state.read(name, "failed-mark") != failed_marker:
-            failed_streak = state.read_failed_streak(name) + 1
-            state.write_failed_streak(name, failed_streak)
-            state.write(name, "failed-mark", failed_marker)
+        mark_token = state.read(name, "mark").replace("\n", ":")
+        failed_marker = (
+            f"{state.read_submit_ts(name)}|{state.read_reply_ts(name)}"
+            f"|{state.read(name, 'session')}|{mark_token}|{state.read_out(name)}"
+        )
+        prev_streak, prev_marker = state.read_failed_streak_state(name)
+        if prev_marker != failed_marker:
+            failed_streak = prev_streak + 1
+            state.write_failed_streak(name, failed_streak, failed_marker)
         else:
-            failed_streak = state.read_failed_streak(name)
+            failed_streak = prev_streak
         if failed_streak >= 2:
             stop_block = (
                 f"--- stop: {failed_streak} consecutive STATUS: failed;"

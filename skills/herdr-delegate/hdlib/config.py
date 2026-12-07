@@ -39,6 +39,7 @@ class ResolvedSlot:
     extensions: list[str]
     fallback: list[FallbackEntry]
     configured_model: str = ""
+    configured_harness: str = ""
     disallowed_models: tuple[str, ...] = ()
 
 
@@ -158,6 +159,7 @@ def resolve_slot(
     resolved_model = _string(model if model is not None else base_model)
     resolved_thinking = _string(thinking if thinking is not None else base_thinking)
     configured_model = _string(configured.get("model"))
+    configured_harness = _string(base_harness) if configured_model else ""
     disallowed_models = tuple(
         _strings(_first(configured.get("disallowed_models"), defaults.get("disallowed_models"), []))
     )
@@ -185,6 +187,7 @@ def resolve_slot(
         extensions=expanded,
         fallback=fallback,
         configured_model=configured_model,
+        configured_harness=configured_harness,
         disallowed_models=disallowed_models,
     )
 

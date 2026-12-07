@@ -184,8 +184,15 @@ def read_autofix(name: str) -> int:
     return _int(read(name, "autofix")) or 0
 
 
+def read_failed_streak_state(name: str) -> tuple[int, str]:
+    lines = read(name, "failed-streak").splitlines()
+    if not lines:
+        return 0, ""
+    return _int(lines[0]) or 0, lines[1] if len(lines) > 1 else ""
+
+
 def read_failed_streak(name: str) -> int:
-    return _int(read(name, "failed-streak")) or 0
+    return read_failed_streak_state(name)[0]
 
 
 def read_review_id(name: str) -> str:
@@ -394,9 +401,9 @@ def write_autofix(name: str, rounds: int) -> None:
     write(name, "autofix", str(rounds))
 
 
-def write_failed_streak(name: str, count: int) -> None:
+def write_failed_streak(name: str, count: int, marker: str = "") -> None:
     if count > 0:
-        write(name, "failed-streak", str(count))
+        write(name, "failed-streak", f"{count}\n{marker}" if marker else str(count))
     else:
         remove(name, "failed-streak")
 

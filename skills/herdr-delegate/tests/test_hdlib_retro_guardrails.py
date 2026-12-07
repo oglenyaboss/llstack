@@ -151,6 +151,8 @@ def test_reply_failed_and_failed_streak_stop_banner(
     assert not reply.reply_failed("SUMMARY: ok\nSTATUS: done\n")
     assert not reply.reply_failed("STATUS: done (failed case fixed)\n")
     assert not reply.reply_failed("No STATUS was returned by the failed check.\n")
+    assert not reply.reply_failed("STATUS: done (previous STATUS: failed fixed)\n")
+    assert not reply.reply_failed("The previous STATUS: failed has been corrected.\n")
 
     run_dir = _setup_run_dir(monkeypatch, tmp_path)
     repo = _init_repo(tmp_path)
@@ -216,6 +218,13 @@ def test_bare_pi_model_and_zcode_suffix_and_untracked_tree_clean(tmp_path: Path)
             ("local/llm:high",),
             normalize=spawn._model_normalizer("zcode"),
         )
+
+    # Catalog row collision does not mis-canonicalize an exact provider/model (R2-1)
+    collision_catalog = "provider model\na-provider z-provider/r2-test\nz-provider r2-test\n"
+    assert (
+        spawn._canonical_pi_model("z-provider/r2-test", collision_catalog) == "z-provider/r2-test"
+    )
+    assert spawn._canonical_pi_model("r2-test", collision_catalog) == "z-provider/r2-test"
 
     # _tree_clean detects untracked files even with status.showUntrackedFiles=no (F3)
     repo = _init_repo(tmp_path)
