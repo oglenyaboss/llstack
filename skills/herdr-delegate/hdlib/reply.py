@@ -146,6 +146,12 @@ def reply_needs_decision(text: str) -> bool:
     return "needs_decision" in status_line(text).lower()
 
 
+def reply_failed(text: str) -> bool:
+    return bool(
+        re.match(r"^\s*(?:[-*]\s*)?status\s*:\s*failed(?:\b|$)", status_line(text), re.IGNORECASE)
+    )
+
+
 def provider_error(
     entries: Sequence[Entry],
     kind: str = "pi",

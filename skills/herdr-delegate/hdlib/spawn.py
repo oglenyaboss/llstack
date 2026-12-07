@@ -98,21 +98,39 @@ def place_pane(cwd: str, *, client: HerdrClient) -> str:
     return pane
 
 
-def require_exact_pi_model(model: str, catalog: str, where: str) -> None:
+def _model_normalizer(harness: str) -> config.ModelNormalizer:
+    return state.normalize_model if harness == "pi" else lambda value: value.strip()
+
+
+def _canonical_pi_model(model: str, catalog: str) -> str:
     normalized = state.normalize_model(model)
-    provider, _, identifier = normalized.partition("/")
-    if not identifier:
-        provider = identifier = normalized
-    for line in catalog.splitlines():
-        fields = line.split()
-        if len(fields) < 2:
-            continue
-        if (fields[0] == provider and fields[1] == identifier) or fields[1] == normalized:
-            return
+    rows = [line.split() for line in catalog.splitlines()]
+    if "/" in normalized:
+        provider, _, identifier = normalized.partition("/")
+        for fields in rows:
+            if len(fields) >= 2 and fields[0] == provider and fields[1] == identifier:
+                return f"{fields[0]}/{fields[1]}"
+    for fields in rows:
+        if len(fields) >= 2 and fields[1] == normalized:
+            return f"{fields[0]}/{fields[1]}"
+    return normalized
+
+
+def require_exact_pi_model(model: str, catalog: str, where: str) -> str:
+    normalized = state.normalize_model(model)
+    rows = [line.split() for line in catalog.splitlines()]
+    if "/" in normalized:
+        provider, _, identifier = normalized.partition("/")
+        for fields in rows:
+            if len(fields) >= 2 and fields[0] == provider and fields[1] == identifier:
+                return f"{fields[0]}/{fields[1]}"
+    for fields in rows:
+        if len(fields) >= 2 and fields[1] == normalized:
+            return f"{fields[0]}/{fields[1]}"
     tail = normalized.rsplit("/", 1)[-1]
     suggestions = [
         f"  {fields[0]}/{fields[1]}"
-        for fields in (line.split() for line in catalog.splitlines()[1:])
+        for fields in rows[1:]
         if len(fields) >= 2 and tail in fields[1]
     ]
     raise HdError(
@@ -120,6 +138,58 @@ def require_exact_pi_model(model: str, catalog: str, where: str) -> None:
         " (pi --model falls back to a fuzzy match);"
         f" exact IDs containing {tail}:\n" + "\n".join(suggestions)
     )
+
+
+def validate_slot_models(
+    path: Path,
+    slot: str,
+    resolved: config.ResolvedSlot,
+    entries: list[tuple[str, str, str]],
+    extensions: list[str],
+) -> None:
+    for label, entry_harness, entry_model in entries:
+        if entry_harness == "pi":
+            continue
+        configured = (
+            resolved.configured_model if resolved.configured_harness == entry_harness else ""
+        )
+        config.check_disallowed_model(
+            path,
+            label,
+            resolved.role,
+            entry_model,
+            configured,
+            resolved.disallowed_models,
+            normalize=_model_normalizer(entry_harness),
+        )
+    pi_entries = [
+        (label, entry_model) for label, harness, entry_model in entries if harness == "pi"
+    ]
+    if pi_entries:
+        catalog = pi_catalog(extensions)
+        if catalog.returncode != 0:
+            raise HdError(f"slot {slot}: pi --list-models failed in {path}")
+        configured_pi = (
+            _canonical_pi_model(resolved.configured_model, catalog.stdout)
+            if resolved.configured_model and resolved.configured_harness == "pi"
+            else ""
+        )
+        blocked_pi = tuple(
+            _canonical_pi_model(item, catalog.stdout) for item in resolved.disallowed_models
+        )
+        for label, entry_model in pi_entries:
+            canonical = require_exact_pi_model(
+                entry_model, catalog.stdout, f"slot {label} ({path})"
+            )
+            config.check_disallowed_model(
+                path,
+                label,
+                resolved.role,
+                canonical,
+                configured_pi,
+                blocked_pi,
+                normalize=lambda value: value.strip(),
+            )
 
 
 def record_spawn(
@@ -144,6 +214,7 @@ def record_spawn(
     if not keep_ask_state:
         state.close_ask(name)
         state.remove(name, "brief-validated")
+        state.write_failed_streak(name, 0)
     state.write_role(name, role)
     state.write_slot(name, slot)
     state.write_kind(name, harness)
@@ -309,15 +380,7 @@ def _cmd_spawn(
         raise HdError(f"no role file: {role_file}")
     tools = config.role_tools(resolved.role)
     extensions = pi_extension_args(resolved)
-    pi_entries = [
-        (label, entry_model) for label, harness, entry_model in entries if harness == "pi"
-    ]
-    if pi_entries:
-        catalog = pi_catalog(extensions)
-        if catalog.returncode != 0:
-            raise HdError(f"slot {slot}: pi --list-models failed in {path}")
-        for label, entry_model in pi_entries:
-            require_exact_pi_model(entry_model, catalog.stdout, f"slot {label} ({path})")
+    validate_slot_models(path, slot, resolved, entries, extensions)
     for label, entry_harness, entry_model in entries:
         if entry_harness == "zcode" and not zcode_model_valid(entry_model):
             raise HdError(f"slot {label}: zcode model must be providerId/modelId ({path})")
@@ -487,6 +550,26 @@ def _cmd_resume(
     thinking: str | None = None,
 ) -> str:
     if state.read_kind(name) == "zcode":
+        path = config.config_path()
+        if path.is_file():
+            role = state.read_role(name)
+            slot = state.read(name, "slot", role)
+            cfg = config.load_config(path)
+            if not config.slot_known(cfg, slot):
+                slot = role
+            resolved = config.resolve_slot(
+                cfg, slot, harness="zcode", model=model or state.read_model(name)
+            )
+            configured = resolved.configured_model if resolved.configured_harness == "zcode" else ""
+            config.check_disallowed_model(
+                path,
+                slot,
+                resolved.role,
+                resolved.model,
+                configured,
+                resolved.disallowed_models,
+                normalize=_model_normalizer("zcode"),
+            )
 
         def place(target: str) -> str:
             return place_pane(target, client=client)
