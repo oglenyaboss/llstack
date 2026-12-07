@@ -65,7 +65,7 @@ Never lower a tier to pass a gate. Raise it and take the slower path.
 
 After review fixes land on the final assembled revision — for a UI feature, a High change without automated e2e, or the final assembled epic/batch — run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand that verified stand and a short report to the owner for final acceptance and deploy confirmation. Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
 
-When hosted CI (e.g. GitHub Actions) is blocked by an account billing or quota limit on a target branch without branch protection or live auto-deploy, run the exact CI equivalent locally on the final commit SHA, record the billing block and local results in the PR, and continue under the autonomous merge contract instead of stalling on billing (escalate only when no local equivalent exists).
+When hosted CI (e.g. GitHub Actions) is blocked by an account billing or quota limit on a target branch without branch protection or live auto-deploy (excluding release PRs, which remain gated by `skills/pr-risk/references/review-policy.md`), run the exact CI equivalent locally on the final commit SHA, record the billing block and local results in the PR, and continue under the autonomous merge contract instead of stalling on billing (escalate only when no local equivalent exists).
 
 ### 7. Deploy and watch
 

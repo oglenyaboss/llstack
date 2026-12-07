@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from hdlib import ask, config, reply, state
+from hdlib import ask, config, reply, spawn, state
 from hdlib.errors import HdError
 from hdlib.herdr import HerdrClient
 from hdlib.zcode_iface import NullZCodeAdapter
@@ -149,6 +149,8 @@ def test_reply_failed_and_failed_streak_stop_banner(
 ) -> None:
     assert reply.reply_failed("SUMMARY: oops\nSTATUS: failed\n")
     assert not reply.reply_failed("SUMMARY: ok\nSTATUS: done\n")
+    assert not reply.reply_failed("STATUS: done (failed case fixed)\n")
+    assert not reply.reply_failed("No STATUS was returned by the failed check.\n")
 
     run_dir = _setup_run_dir(monkeypatch, tmp_path)
     repo = _init_repo(tmp_path)
@@ -170,14 +172,56 @@ def test_reply_failed_and_failed_streak_stop_banner(
     assert "--- stop:" not in first.output
     assert state.read_failed_streak("w1") == 1
 
+    # Re-settling the identical reply is idempotent (F6)
+    repeat_same = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
+    assert "--- stop:" not in repeat_same.output
+    assert state.read_failed_streak("w1") == 1
+
+    # Distinct second failed ask triggers stop banner
+    state.write_out("w1", str(run_dir / "w1-02.md"))
     second = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
     assert "--- stop: 2 consecutive STATUS: failed" in second.output
     assert state.read_failed_streak("w1") == 2
 
     _write_pi_session(session, "SUMMARY: fixed\nSTATUS: done")
+    state.write_out("w1", str(run_dir / "w1-03.md"))
     third = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
     assert "--- stop:" not in third.output
     assert state.read_failed_streak("w1") == 0
+
+
+def test_bare_pi_model_and_zcode_suffix_and_untracked_tree_clean(tmp_path: Path) -> None:
+    catalog = "provider model\nprov expensive\n"
+    canonical = spawn.require_exact_pi_model("expensive", catalog, "test")
+    assert canonical == "prov/expensive"
+    with pytest.raises(HdError, match="disallowed"):
+        config.check_disallowed_model(
+            "config.json",
+            "worker",
+            "worker",
+            canonical,
+            "",
+            ("prov/expensive",),
+            normalize=lambda v: spawn._canonical_pi_model(v, catalog),
+        )
+
+    # ZCode literal model suffix is not stripped as thinking (F5)
+    with pytest.raises(HdError, match="disallowed"):
+        config.check_disallowed_model(
+            "config.json",
+            "worker",
+            "worker",
+            "local/llm:high",
+            "local/llm:low",
+            ("local/llm:high",),
+            normalize=spawn._model_normalizer("zcode"),
+        )
+
+    # _tree_clean detects untracked files even with status.showUntrackedFiles=no (F3)
+    repo = _init_repo(tmp_path)
+    _git(repo, "config", "status.showUntrackedFiles", "no")
+    (repo / "accidental.txt").write_text("oops\n", encoding="utf-8")
+    assert not ask._tree_clean(str(repo))
 
 
 def test_settle_ask_skips_readonly_scope_when_head_moved_externally(

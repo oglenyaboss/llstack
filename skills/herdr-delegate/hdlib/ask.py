@@ -55,8 +55,11 @@ def _head_diverged(cwd: str, start_head: str, cur_head: str) -> bool:
 
 
 def _tree_clean(cwd: str) -> bool:
-    rc, out = _git_stdout(cwd, "status", "--porcelain")
-    return rc == 0 and not out
+    completed = subprocess.run(
+        ["git", "-C", cwd, "status", "--porcelain", "-uall"],
+        capture_output=True,
+    )
+    return completed.returncode == 0 and not completed.stdout
 
 
 def _usage() -> NoReturn:
@@ -470,6 +473,27 @@ def _fallback_refusal(name: str) -> str:
         and config.slot_known(cfg, slot)
         and config.resolve_slot(cfg, slot).role == role
     ):
+        resolved = config.resolve_slot(cfg, slot)
+        try:
+            entries = json.loads(state.read_fallback(name))
+        except json.JSONDecodeError:
+            entries = []
+        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            next_harness = str(entries[0].get("harness") or resolved.harness)
+            next_model = str(entries[0].get("model") or "")
+            norm = state.normalize_model if next_harness == "pi" else lambda value: value.strip()
+            try:
+                config.check_disallowed_model(
+                    path,
+                    slot,
+                    resolved.role,
+                    next_model,
+                    resolved.configured_model,
+                    resolved.disallowed_models,
+                    normalize=norm,
+                )
+            except HdError as error:
+                return f"fallback skipped: {error}"
         return ""
     return f"fallback skipped: slot {slot} no longer resolves to role {role} in {path}"
 
@@ -860,12 +884,13 @@ def settle_ask(
                 scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
                 if outside:
                     scope_block += "\n" + "\n".join(outside)
-                if base_diverged:
-                    scope_block += (
-                        f"\n--- scope: HEAD diverged from ask start"
-                        f" ({start_head[:7]} -> {cur_head[:7]});"
-                        " skipping outside-Scope autofix"
-                    )
+            if base_diverged:
+                div_line = (
+                    f"--- scope: HEAD diverged from ask start"
+                    f" ({start_head[:7]} -> {cur_head[:7]});"
+                    " skipping outside-Scope autofix"
+                )
+                scope_block = f"{scope_block}\n{div_line}" if scope_block else div_line
     else:
         state.remove(name, "changed")
         state.remove(name, "outside")
@@ -960,6 +985,9 @@ def settle_ask(
         check_fail = False
         outside_fail = False
         red_fail = False
+    if not reply.reply_failed(text):
+        state.write_failed_streak(name, 0)
+        state.remove(name, "failed-mark")
     if rounds < AUTOFIX_LIMIT and (
         (reply.reply_done(text) and (check_fail or outside_fail or claims_fail or red_fail))
         or needs_decision_claims
@@ -1054,7 +1082,9 @@ def settle_ask(
         and not found
         and not red_fail
     ) or (reply.reply_needs_decision(text) and not claims_autofix and not found):
-        has_elided_ref = claims is not None and any("...:" in d for d in claims.details[:bad])
+        has_elided_ref = claims is not None and any(
+            "...:" in detail.lstrip().split(" ", 1)[0] for detail in claims.details[:bad]
+        )
         hint = (
             " (found '...' in git ref — use exact commit/branch without '...')"
             if has_elided_ref
@@ -1065,15 +1095,18 @@ def settle_ask(
         )
     stop_block = ""
     if reply.reply_failed(text):
-        failed_streak = state.read_failed_streak(name) + 1
-        state.write_failed_streak(name, failed_streak)
+        failed_marker = f"{state.read(name, 'mark')}|{state.read_out(name)}"
+        if state.read(name, "failed-mark") != failed_marker:
+            failed_streak = state.read_failed_streak(name) + 1
+            state.write_failed_streak(name, failed_streak)
+            state.write(name, "failed-mark", failed_marker)
+        else:
+            failed_streak = state.read_failed_streak(name)
         if failed_streak >= 2:
             stop_block = (
                 f"--- stop: {failed_streak} consecutive STATUS: failed;"
                 " switch method or escalate to owner instead of retrying this agent"
             )
-    else:
-        state.write_failed_streak(name, 0)
     parts.append(inspect.print_result(name, client=client, zcode=zcode))
     timing_block = ""
     submit_ts = state.read_submit_ts(name)

@@ -213,6 +213,9 @@ def check_codex_role(config: str | Path, slot: str, role: str, kind: str) -> Non
         raise HdError(f"slot {slot}: codex agents run as scout, reviewer or worker only ({config})")
 
 
+ModelNormalizer = Callable[[str], str]
+
+
 def check_disallowed_model(
     config: str | Path,
     slot: str,
@@ -221,7 +224,7 @@ def check_disallowed_model(
     configured_model: str,
     disallowed_models: Sequence[str],
     *,
-    normalize: Callable[[str], str] | None = None,
+    normalize: ModelNormalizer | None = None,
 ) -> None:
     if not model or not disallowed_models:
         return

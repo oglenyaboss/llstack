@@ -147,7 +147,7 @@ def reply_needs_decision(text: str) -> bool:
 
 
 def reply_failed(text: str) -> bool:
-    return "failed" in status_line(text).lower()
+    return bool(re.search(r"\bstatus\s*:\s*failed\b", status_line(text), re.IGNORECASE))
 
 
 def provider_error(
