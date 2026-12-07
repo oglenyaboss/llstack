@@ -56,11 +56,74 @@ interface UsageSnapshot {
 
 const LOG_DIR = join(homedir(), ".pi", "agent", "context-prune-logs");
 const MAX_PREVIEW_CHARS = 90;
+const METER_MIN_TOKENS = 30_000;
+const METER_MIN_PCT = 15;
+const MIN_SAVED_TOKENS = 10_000;
+const MAX_TAIL_TO_SAVED_RATIO = 2.5;
+const MIN_TAIL_FOR_ROI_CHECK = 30_000;
 
 function estimateTokens(value: unknown): number {
 	if (value == null) return 0;
-	const text = typeof value === "string" ? value : JSON.stringify(value);
-	return Math.ceil(text.length / 4);
+	if (typeof value === "string") return Math.ceil(value.length / 4);
+	if (Array.isArray(value)) {
+		let total = 0;
+		for (const block of value) {
+			if (!block || typeof block !== "object") {
+				total += estimateTokens(block);
+				continue;
+			}
+			const b = block as Record<string, unknown>;
+			if (b.type === "text" && typeof b.text === "string") {
+				total += Math.ceil(b.text.length / 4);
+			} else if (b.type === "thinking" && typeof b.thinking === "string") {
+				total += Math.ceil(b.thinking.length / 4);
+			} else if (b.type === "toolCall") {
+				const nameLen = typeof b.name === "string" ? b.name.length : 0;
+				const argsStr = b.arguments != null ? JSON.stringify(b.arguments) : "";
+				total += Math.ceil((nameLen + argsStr.length) / 4) + 12;
+			} else if (b.type === "image") {
+				total += 1000;
+			} else {
+				total += Math.ceil(JSON.stringify(block).length / 4);
+			}
+		}
+		return total;
+	}
+	return Math.ceil(JSON.stringify(value).length / 4);
+}
+
+interface ToolCallMeta {
+	name: string;
+	path: string | null;
+}
+
+function buildToolCallMap(entries: ProjectedItem[]): Map<string, ToolCallMeta> {
+	const map = new Map<string, ToolCallMeta>();
+	for (const item of entries) {
+		const content = item.messages[0]?.content;
+		if (!Array.isArray(content)) continue;
+		for (const block of content) {
+			if (!block || typeof block !== "object") continue;
+			const b = block as Record<string, unknown>;
+			if (b.type !== "toolCall" || typeof b.id !== "string" || typeof b.name !== "string") continue;
+			const args = b.arguments && typeof b.arguments === "object" ? (b.arguments as Record<string, unknown>) : null;
+			const rawPath = args && typeof args.path === "string" ? args.path : args && typeof args.file_path === "string" ? args.file_path : null;
+			map.set(b.id, { name: b.name, path: rawPath });
+		}
+	}
+	return map;
+}
+
+function formatToolPathTag(rawPath: string | null): string {
+	if (!rawPath) return "";
+	const normalized = rawPath.replace(/\\/g, "/");
+	const skillMatch = normalized.match(/\/skills\/(.+)$/);
+	if (skillMatch) {
+		return ` [skill:${skillMatch[1]}]`;
+	}
+	const parts = normalized.split("/").filter(Boolean);
+	const shortPath = parts.length >= 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : (parts[0] ?? normalized);
+	return ` (${shortPath})`;
 }
 
 function extractPreview(content: unknown): string {
@@ -289,11 +352,39 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	function restoreSessionCounters(ctx: ExtensionContext): { turns: number; cost: number; usage: UsageSnapshot | null } {
+		const sm = ctx.sessionManager as unknown as {
+			getEntries?: () => Array<{ type?: string; message?: { role?: string; stopReason?: string; usage?: Record<string, unknown> } }>;
+		};
+		if (typeof sm.getEntries !== "function") return { turns: 0, cost: 0, usage: null };
+		let turns = 0;
+		let cost = 0;
+		let latestUsage: UsageSnapshot | null = null;
+		for (const entry of sm.getEntries()) {
+			if (entry?.type !== "message") continue;
+			const msg = entry.message;
+			if (msg?.role !== "assistant") continue;
+			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+			turns += 1;
+			const snap = parseUsage(msg);
+			if (snap) {
+				cost += snap.cost;
+				latestUsage = snap;
+			}
+		}
+		return { turns, cost, usage: latestUsage };
+	}
+
 	function resetSessionState(ctx: ExtensionContext, reason: string): void {
-		sessionId = ctx.sessionManager.getSessionId?.() || `session-${Date.now()}`;
-		turnCounter = 0;
-		cumCost = 0;
-		lastUsage = null;
+		const nextSessionId = ctx.sessionManager.getSessionId?.() || `session-${Date.now()}`;
+		const sameSessionResume = reason === "resume" && nextSessionId === sessionId;
+		sessionId = nextSessionId;
+		if (!sameSessionResume) {
+			const restored = restoreSessionCounters(ctx);
+			turnCounter = restored.turns;
+			cumCost = restored.cost;
+			lastUsage = restored.usage;
+		}
 		pendingCompressions = [];
 		lastApplied = null;
 		writeLog("session_init", {
@@ -301,6 +392,8 @@ export default function (pi: ExtensionAPI) {
 			cwd: ctx.sessionManager.getCwd?.() ?? null,
 			sessionFile: ctx.sessionManager.getSessionFile?.() ?? null,
 			model: ctx.model?.id ?? null,
+			restoredTurns: turnCounter,
+			restoredCost: Math.round(cumCost * 10000) / 10000,
 		});
 	}
 
@@ -359,10 +452,13 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Inspect visible context entries and token sizes before compressing completed spans",
 		promptGuidelines: [
 			"Use context_map and context_compress when a completed subtask or stale exploration is bloating context; prefer compressing closed task spans into concise summaries rather than mid-task snippets.",
+			"Keep active session-wide procedural skills (tagged [skill:...] in context_map, e.g. delegation/brief skills while still acting as lead) outside the compressed range by starting fromId after them; phase-only skills can be compressed once their phase is done.",
+			"Prefer compressing a large span close to the end of finished work so the remaining suffix after toId is small; avoid tiny compressions that leave a large uncached tail.",
 		],
 		parameters: Type.Object({}),
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			const entries = getProjectedEntries(ctx);
+			const toolCallMap = buildToolCallMap(entries);
 			const usage = ctx.getContextUsage?.();
 			let totalEst = 0;
 			const lines: string[] = [];
@@ -373,11 +469,13 @@ export default function (pi: ExtensionAPI) {
 				const id = item.sourceEntry.id;
 				const role = msg?.role ?? item.sourceEntry.type;
 				const toolTag = role === "toolResult" && msg?.toolName ? `:${msg.toolName}` : "";
+				const callMeta = role === "toolResult" && typeof msg?.toolCallId === "string" ? toolCallMap.get(msg.toolCallId) : undefined;
+				const pathTag = callMeta ? formatToolPathTag(callMeta.path) : "";
 				const lockTag = item.editable ? "" : " [non-editable]";
 				const est = estimateTokens(msg?.content);
 				totalEst += est;
 				const preview = extractPreview(msg?.content);
-				lines.push(`${String(i + 1).padStart(3, " ")}. [${id}] ${role}${toolTag}${lockTag} (~${formatK(est)} tok): ${preview}`);
+				lines.push(`${String(i + 1).padStart(3, " ")}. [${id}] ${role}${toolTag}${pathTag}${lockTag} (~${formatK(est)} tok): ${preview}`);
 			}
 
 			const header = `Visible entries: ${entries.length} | est content: ~${formatK(totalEst)} tok | reported ctx: ${usage?.tokens != null ? formatK(usage.tokens) : "n/a"}${usage?.contextWindow ? `/${formatK(usage.contextWindow)}` : ""}`;
@@ -411,7 +509,7 @@ export default function (pi: ExtensionAPI) {
 			toId: Type.String({ description: "Ending entry ID from context_map (inclusive)" }),
 			summary: Type.String({
 				description:
-					"Concise summary replacing the span: decisions made, files/commits changed, verified facts, and any open threads still needed.",
+					"Concise summary replacing the span: decisions made, files/commits changed, verified facts, and any open threads still needed. Do not write empty references like 'read skill X in full' — carry over any still-active constraints directly.",
 			}),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -533,6 +631,35 @@ export default function (pi: ExtensionAPI) {
 			const estTokensBefore = slice.reduce((acc, item) => acc + estimateTokens(item.messages[0]?.content), 0);
 			const estTokensSummary = estimateTokens(summary);
 			const estTokensSaved = Math.max(0, estTokensBefore - estTokensSummary);
+			const estTokensTail = entries
+				.slice(end + 1)
+				.reduce((acc, item) => acc + estimateTokens(item.messages[0]?.content), 0);
+
+			if (
+				estTokensSaved < MIN_SAVED_TOKENS ||
+				(estTokensTail > MIN_TAIL_FOR_ROI_CHECK && estTokensTail > estTokensSaved * MAX_TAIL_TO_SAVED_RATIO)
+			) {
+				writeLog("compress_rejected", {
+					turnIndex: turnCounter,
+					reason: "low_roi_compression",
+					fromId: params.fromId,
+					toId: params.toId,
+					estTokensBefore,
+					estTokensSummary,
+					estTokensSaved,
+					estTokensTail,
+				});
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Error: compression has poor cache ROI (saving ~${formatK(estTokensSaved)} tok while invalidating ~${formatK(estTokensTail)} tok of trailing context). Extend the span to cover more completed work or wait until context grows larger.`,
+						},
+					],
+					details: { ok: false, reason: "low_roi_compression", estTokensSaved, estTokensTail },
+					isError: true,
+				};
+			}
 
 			const entry: PendingCompression = {
 				fromId: params.fromId,
@@ -596,7 +723,12 @@ export default function (pi: ExtensionAPI) {
 		if (ctxTok == null) return;
 
 		const ctxWin = usage?.contextWindow ?? null;
-		const ctxPart = ctxWin ? `${formatK(ctxTok)}/${formatK(ctxWin)} (${Math.round((ctxTok / ctxWin) * 100)}%)` : formatK(ctxTok);
+		const pct = ctxWin ? Math.round((ctxTok / ctxWin) * 100) : null;
+		const toolName = (event as { toolName?: string }).toolName;
+		const alwaysShow = toolName === "context_map" || toolName === "context_compress";
+		if (!alwaysShow && ctxTok < METER_MIN_TOKENS && (pct == null || pct < METER_MIN_PCT)) return;
+
+		const ctxPart = ctxWin ? `${formatK(ctxTok)}/${formatK(ctxWin)} (${pct}%)` : formatK(ctxTok);
 		const cachePart = lastUsage ? ` | cache: ${lastUsage.cacheHitPct}%` : "";
 		const costPart = cumCost > 0 ? ` | $${cumCost.toFixed(2)}` : "";
 		const meter = `\n[ctx: ${ctxPart}${cachePart}${costPart}]`;
