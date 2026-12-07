@@ -57,7 +57,7 @@ The optional `.llstack/wt-setup` and `.llstack/wt-teardown` hooks run the select
 
 If an interrupted create left an unmarked registered checkout, setup and removal refuse it. Inspect the reported canonical checkout; only if you verify it is the intended checkout, remove it with `git worktree remove <path>` without force, then run `hd wt rm <name> --force` to clear the provisional slot.
 
-Ordinary unmanaged worktrees remain supported: create them with `git worktree add` or `herdr worktree create`, then use `hd spawn <name> worker --cwd <dir>`.
+Ordinary unmanaged worktrees remain supported: create them with `git worktree add` or `herdr worktree create` on the same filesystem as the repo/package cache (avoid `/tmp` `tmpfs` on Bun/Gradle/Go repos, where hardlinks fail and duplicate `node_modules`), then use `hd spawn <name> worker --cwd <dir>`.
 
 ## Briefs in hd
 
@@ -107,7 +107,7 @@ These are documented limits, not security boundaries. Hand a brief to an agent o
 
 - **Read-only roles are an instruction, not a sandbox.** A scout or reviewer has `write` so it can produce its payload, and a Codex scout or reviewer runs with `-s workspace-write`. A Codex worker runs with `-s danger-full-access`, because the workspace-write sandbox blocks the network and the build caches outside the repo that its tests need. A misbehaving scout or reviewer can change the working tree; `hd diff` and `git status` are how you find out.
 - **Agents belong to the pane that spawned them.** `hd` refuses to run when the pane in `HERDR_PANE_ID` is not an ancestor of the calling process, so one lead cannot drive another lead's agents by setting its environment. A lead restarted in a new pane does not pick up the old pane's agents.
-- **Scope is checked after the turn.** `hd` snapshots the tree before the ask and lists changed files outside Scope after it. Nothing stops the write while it happens. `hd` blocks concurrent asks involving a worker in the same git worktree; external edits outside `hd` (a lead's edits or merges) still land in diff/Scope, and parallel read-only asks in the same tree appear under `--- concurrent`, so their changes land in this ask's lists. Give parallel writers their own worktrees.
+- **Scope is checked after the turn.** `hd` snapshots the tree before the ask and lists changed files outside Scope after it. Nothing stops the write while it happens. `hd` blocks concurrent asks involving a worker in the same git worktree; do not run `git rebase`, `reset`, or fast-forward in a worker's active worktree while its ask is running (external edits or merges still land in diff/Scope, a diverged `HEAD` skips outside-Scope autofix, and parallel read-only asks in the same tree appear under `--- concurrent`, so their changes land in this ask's lists). Give parallel writers their own worktrees.
 - **Check is an arbitrary shell command.** It comes from the brief and runs in the agent's cwd with a 10 minute cap. Treat a brief as code, because `hd` runs part of it.
 - **The journal is local.** `~/.cache/herdr-delegate/` holds payloads, briefs and journal lines in plain text; nothing prunes it.
 
@@ -134,7 +134,7 @@ The harness, model and thinking come from the [config file](#configuration); `PI
 }
 ```
 
-- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions` and `fallback`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry.
+- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
 - `model` is written the harness's way: pi's exact ID from `pi --list-models`, Codex's model name, ZCode's `providerId/modelId`. Codex reads `thinking` as its reasoning effort, with `max` sent as `xhigh`.
 - `pi_extensions` load into every pi agent of the slot; `providers.<id>.pi_extension` loads when a pi model of the slot, or of its fallback, belongs to provider `<id>`. A researcher on pi needs a web-search extension here.
 - `fallback` lists replacements, each overriding `harness`, `model` or `thinking`. When a provider error survives the one retry, `hd` closes the agent's pane, starts the same name on the next replacement with a fresh session, sends the brief again, and prints `--- fallback: <model> → <model>: <error>`. The agent stays on the replacement; a new spawn starts from the slot's own model.

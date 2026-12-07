@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,8 @@ class ResolvedSlot:
     pi_extensions: list[str]
     extensions: list[str]
     fallback: list[FallbackEntry]
+    configured_model: str = ""
+    disallowed_models: tuple[str, ...] = ()
 
 
 def config_path(env: Mapping[str, str] | None = None) -> Path:
@@ -155,6 +157,10 @@ def resolve_slot(
     resolved_harness = _string(harness if harness is not None else base_harness)
     resolved_model = _string(model if model is not None else base_model)
     resolved_thinking = _string(thinking if thinking is not None else base_thinking)
+    configured_model = _string(configured.get("model"))
+    disallowed_models = tuple(
+        _strings(_first(configured.get("disallowed_models"), defaults.get("disallowed_models"), []))
+    )
     providers = _object(cfg.get("providers"))
     pi_models = [resolved_model] if resolved_harness == "pi" else []
     pi_models += [entry.model for entry in fallback if entry.harness == "pi"]
@@ -178,6 +184,8 @@ def resolve_slot(
         pi_extensions=pi_extensions,
         extensions=expanded,
         fallback=fallback,
+        configured_model=configured_model,
+        disallowed_models=disallowed_models,
     )
 
 
@@ -203,6 +211,29 @@ def check_codex_role(config: str | Path, slot: str, role: str, kind: str) -> Non
         return
     if role not in CODEX_ROLES:
         raise HdError(f"slot {slot}: codex agents run as scout, reviewer or worker only ({config})")
+
+
+def check_disallowed_model(
+    config: str | Path,
+    slot: str,
+    role: str,
+    model: str,
+    configured_model: str,
+    disallowed_models: Sequence[str],
+    *,
+    normalize: Callable[[str], str] | None = None,
+) -> None:
+    if not model or not disallowed_models:
+        return
+    norm = normalize if normalize is not None else lambda value: value.strip()
+    resolved = norm(model)
+    configured = norm(configured_model) if configured_model else ""
+    blocked = {norm(item) for item in disallowed_models if item}
+    if resolved in blocked and resolved != configured:
+        raise HdError(
+            f"slot {slot} (role {role}): model {model} is disallowed in {config};"
+            " ask the owner before escalating"
+        )
 
 
 def role_tools(role: str) -> str:

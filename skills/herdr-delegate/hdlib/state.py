@@ -184,6 +184,10 @@ def read_autofix(name: str) -> int:
     return _int(read(name, "autofix")) or 0
 
 
+def read_failed_streak(name: str) -> int:
+    return _int(read(name, "failed-streak")) or 0
+
+
 def read_review_id(name: str) -> str:
     return read(name, "review-id")
 
@@ -388,6 +392,13 @@ def write_tried_errors(name: str, errors: Iterable[str]) -> None:
 
 def write_autofix(name: str, rounds: int) -> None:
     write(name, "autofix", str(rounds))
+
+
+def write_failed_streak(name: str, count: int) -> None:
+    if count > 0:
+        write(name, "failed-streak", str(count))
+    else:
+        remove(name, "failed-streak")
 
 
 def write_review_id(name: str, review_id: str) -> None:

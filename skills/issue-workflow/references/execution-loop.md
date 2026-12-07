@@ -44,7 +44,7 @@ Claim each issue with an assignee before starting. Release the claim if you stop
 
 ### 4. Implement and check
 
-Run the repo's `check` command before every push. When the worker's `Check` and `red` gate already cover the issue's acceptance cases, do not spawn an extra standalone verifier agent to re-run the same suite. For migrations or ports, require a 1-to-1 mapping of legacy cases to new tests before accepting `done`; when a change crosses a stateful seam between issues, include at least one negative or cross-boundary runtime integration test. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
+Run the repo's `check` command before every push. When the worker's `Check` and `red` gate already cover the issue's acceptance cases, do not spawn an extra standalone verifier agent to re-run the same suite. For migrations or ports, require a 1-to-1 mapping of legacy cases to new tests before accepting `done`; when a change crosses a stateful seam between issues, include at least one negative or cross-boundary runtime integration test. For epics or High features coupled to an external media stream, third-party format, or physical device, require at least one end-to-end check against a real captured artifact/stream or live device (not synthetic fixtures alone) plus a safe diagnostic reason code on failure instead of a generic `failed`. The review policy decides what evidence the PR needs beyond that: test output, a screenshot, rollback instructions, a local e2e of the affected flow.
 
 A UI screenshot is evidence for a UI change. Before showing a UI change to the owner, compare the rendered result against the approved mockup or prototype (or target screens) and run a short 2–3 item visual/interaction check (layout and overflow, empty/error/loading states, primary user path). For a backend-only change with no UI files, record `Screenshot: N/A (backend-only)` in the PR body without stopping for separate approval.
 
@@ -65,6 +65,8 @@ Never lower a tier to pass a gate. Raise it and take the slower path.
 
 After review fixes land on the final assembled revision — for a UI feature, a High change without automated e2e, or the final assembled epic/batch — run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand that verified stand and a short report to the owner for final acceptance and deploy confirmation. Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
 
+When hosted CI (e.g. GitHub Actions) is blocked by an account billing or quota limit on a target branch without branch protection or live auto-deploy, run the exact CI equivalent locally on the final commit SHA, record the billing block and local results in the PR, and continue under the autonomous merge contract instead of stalling on billing (escalate only when no local equivalent exists).
+
 ### 7. Deploy and watch
 
 A merge is not a deploy. After the deploy, high-risk changes get the first-hour watch named in the Workflow section: errors, failed deliveries, queue depth, whatever that command checks, plus rollback instructions ready.
@@ -75,6 +77,7 @@ The decision owner checks the behavior where they use it and comments with what 
 
 - No issue closes before this, by default.
 - When the decision owner explicitly delegated autonomous execution and acceptance for the run or batch, the lead posts the acceptance comment with the concrete verification evidence (commands, stand checks, exact SHA) and closes the issue right after merge; reopen or file a `rework` follow-up if the owner later spots a defect.
+- When closing an epic or handing off a user-facing build, include a concise 3–5 bullet product changelog stating what the user will actually see/use now and what was intentionally deferred to a follow-up epic.
 - If the repo enabled auto-close on merge, the issue closes early. Record acceptance anyway, and treat an acceptance that never arrives as an open question, not as done.
 - When acceptance finds a defect, apply `rework`, reopen or file a follow-up, and run the rework pass.
 

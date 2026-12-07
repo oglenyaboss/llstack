@@ -304,6 +304,15 @@ def _cmd_spawn(
         config.check_codex_role(path, label, resolved.role, entry_harness)
         if not entry_model:
             raise HdError(f"slot {label} has no model in {path}")
+        config.check_disallowed_model(
+            path,
+            label,
+            resolved.role,
+            entry_model,
+            resolved.configured_model,
+            resolved.disallowed_models,
+            normalize=state.normalize_model,
+        )
     role_file = environment.skill_dir() / "roles" / f"{resolved.role}.md"
     if not role_file.is_file():
         raise HdError(f"no role file: {role_file}")

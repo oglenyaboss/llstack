@@ -33,6 +33,32 @@ class Settlement:
     settled: bool
 
 
+def _git_stdout(cwd: str, *args: str) -> tuple[int, str]:
+    completed = subprocess.run(
+        ["git", "-C", cwd, *args],
+        capture_output=True,
+        text=True,
+    )
+    return completed.returncode, completed.stdout.strip()
+
+
+def _head_diverged(cwd: str, start_head: str, cur_head: str) -> bool:
+    if not start_head or not cur_head or start_head == cur_head:
+        return False
+    ancestor_rc, _ = _git_stdout(cwd, "merge-base", "--is-ancestor", start_head, cur_head)
+    if ancestor_rc != 0:
+        return True
+    merges_rc, merges_out = _git_stdout(
+        cwd, "rev-list", "--merges", "-n", "1", f"{start_head}..{cur_head}"
+    )
+    return merges_rc == 0 and bool(merges_out)
+
+
+def _tree_clean(cwd: str) -> bool:
+    rc, out = _git_stdout(cwd, "status", "--porcelain")
+    return rc == 0 and not out
+
+
 def _usage() -> NoReturn:
     from .cli import usage
 
@@ -805,15 +831,41 @@ def settle_ask(
     changed = state.read_lines(name, "changed")
     outside: list[str] = []
     scope_block = ""
+    base_diverged = False
     base = state.read_base(name)
+    start_head = state.read_head(name)
+    cur_head = _git_stdout(cwd, "rev-parse", "HEAD")[1] if base and start_head else ""
     if base:
-        outside = verify.run_scope(run_dir=directory, name=name, role=role)
-        changed = state.read_lines(name, "changed")
-        scope = state.read_scope(name)
-        if scope or role in READONLY_ROLES:
-            scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
-            if outside:
-                scope_block += "\n" + "\n".join(outside)
+        if (
+            role in READONLY_ROLES
+            and start_head
+            and cur_head
+            and start_head != cur_head
+            and _tree_clean(cwd)
+        ):
+            state.remove(name, "changed")
+            state.remove(name, "outside")
+            changed = []
+            scope_block = (
+                f"--- scope: HEAD moved externally ({start_head[:7]}..{cur_head[:7]})"
+                " with clean tree; skipping read-only scope check"
+            )
+        else:
+            outside = verify.run_scope(run_dir=directory, name=name, role=role)
+            changed = state.read_lines(name, "changed")
+            scope = state.read_scope(name)
+            if role not in READONLY_ROLES and _head_diverged(cwd, start_head, cur_head):
+                base_diverged = True
+            if scope or role in READONLY_ROLES:
+                scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
+                if outside:
+                    scope_block += "\n" + "\n".join(outside)
+                if base_diverged:
+                    scope_block += (
+                        f"\n--- scope: HEAD diverged from ask start"
+                        f" ({start_head[:7]} -> {cur_head[:7]});"
+                        " skipping outside-Scope autofix"
+                    )
     else:
         state.remove(name, "changed")
         state.remove(name, "outside")
@@ -883,7 +935,10 @@ def settle_ask(
     outside_text = state.read(name, "outside")
     check_fail = bool(check_exit.strip() and check_exit.strip() != "0")
     outside_fail = bool(
-        outside_text.strip() and state.read_scope(name) and not state.exists(name, "concurrent")
+        outside_text.strip()
+        and state.read_scope(name)
+        and not state.exists(name, "concurrent")
+        and not base_diverged
     )
     red_exit = state.read(name, "red-exit")
     red_fail = red_exit.strip() == "0"
@@ -999,10 +1054,26 @@ def settle_ask(
         and not found
         and not red_fail
     ) or (reply.reply_needs_decision(text) and not claims_autofix and not found):
-        parts.append(
-            f"--- autofix skipped: claims: {missing_files}/{bad} citations have no such file"
-            " (likely wrong ref, path prefix, or cwd)"
+        has_elided_ref = claims is not None and any("...:" in d for d in claims.details[:bad])
+        hint = (
+            " (found '...' in git ref — use exact commit/branch without '...')"
+            if has_elided_ref
+            else " (likely wrong ref, path prefix, or cwd)"
         )
+        parts.append(
+            f"--- autofix skipped: claims: {missing_files}/{bad} citations have no such file{hint}"
+        )
+    stop_block = ""
+    if reply.reply_failed(text):
+        failed_streak = state.read_failed_streak(name) + 1
+        state.write_failed_streak(name, failed_streak)
+        if failed_streak >= 2:
+            stop_block = (
+                f"--- stop: {failed_streak} consecutive STATUS: failed;"
+                " switch method or escalate to owner instead of retrying this agent"
+            )
+    else:
+        state.write_failed_streak(name, 0)
     parts.append(inspect.print_result(name, client=client, zcode=zcode))
     timing_block = ""
     submit_ts = state.read_submit_ts(name)
@@ -1020,6 +1091,7 @@ def settle_ask(
         scope_block,
         claims_block,
         concurrent_block,
+        stop_block,
         timing_block,
     ):
         if block:
