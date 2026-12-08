@@ -6,15 +6,33 @@ import { join } from "node:path";
 interface ProjectedMessage {
 	role?: string;
 	content?: unknown;
+	summary?: string;
+	command?: string;
+	output?: string;
+	excludeFromContext?: boolean;
+	sections?: Record<string, unknown>;
+	toolsAdded?: unknown;
 	stopReason?: string;
 	usage?: Record<string, unknown>;
 }
 
 interface PendingCheckpoint {
 	handoff: string;
+	handoffTokens: number;
+	baseOverheadTokens: number;
 	estSavedTokens: number;
 	estRetainedTokens: number;
 	ctxBefore: number;
+}
+
+interface ProposedCheckpoint {
+	checkpointId: string;
+	messageEntryId: string;
+	handoff: string;
+	appliedAtTurn: number;
+	ctxBefore: number;
+	estSavedTokens: number;
+	estRetainedTokens: number;
 }
 
 interface AppliedCheckpoint {
@@ -54,6 +72,11 @@ const HANDOFF_BUFFER_TOKENS = 2_000;
 const METER_HIGH_TOKENS = 80_000;
 const METER_HIGH_PCT = 40;
 const METER_EVERY_N_RESULTS = 5;
+const ESTIMATED_IMAGE_CHARS = 4800;
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+	return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
 
 function estimateTokens(value: unknown): number {
 	if (value == null) return 0;
@@ -85,6 +108,75 @@ function estimateTokens(value: unknown): number {
 	return Math.ceil(JSON.stringify(value).length / 4);
 }
 
+function estimateTextAndImageChars(value: unknown): number {
+	if (typeof value === "string") return value.length;
+	if (!Array.isArray(value)) return 0;
+	let chars = 0;
+	for (const block of value) {
+		const b = asRecord(block);
+		if (!b) continue;
+		if (b.type === "text" && typeof b.text === "string" && b.text) {
+			chars += b.text.length;
+		} else if (b.type === "image") {
+			chars += ESTIMATED_IMAGE_CHARS;
+		}
+	}
+	return chars;
+}
+
+function estimateMessageTokens(message: unknown): number {
+	const msg = asRecord(message);
+	if (!msg) return 0;
+	switch (msg.role) {
+		case "system": {
+			let chars = estimateTextAndImageChars(msg.content);
+			const sections = asRecord(msg.sections);
+			if (sections) {
+				for (const section of Object.values(sections)) {
+					if (typeof section === "string") chars += section.length;
+				}
+			}
+			if (msg.toolsAdded) chars += JSON.stringify(msg.toolsAdded).length;
+			return Math.ceil(chars / 4);
+		}
+		case "user":
+			return Math.ceil(estimateTextAndImageChars(msg.content) / 4);
+		case "assistant": {
+			if (typeof msg.content === "string") return Math.ceil(msg.content.length / 4);
+			let chars = 0;
+			const content = Array.isArray(msg.content) ? msg.content : [];
+			for (const block of content) {
+				const part = asRecord(block);
+				if (!part) continue;
+				if (part.type === "text" && typeof part.text === "string") {
+					chars += part.text.length;
+				} else if (part.type === "thinking" && typeof part.thinking === "string") {
+					chars += part.thinking.length;
+				} else if (part.type === "toolCall") {
+					const args = part.arguments != null ? JSON.stringify(part.arguments) : "";
+					chars += (typeof part.name === "string" ? part.name.length : 0) + args.length;
+				}
+			}
+			return Math.ceil(chars / 4);
+		}
+		case "custom":
+		case "toolResult":
+			return Math.ceil(estimateTextAndImageChars(msg.content) / 4);
+		case "bashExecution":
+			if (msg.excludeFromContext) return 0;
+			return Math.ceil(
+				((typeof msg.command === "string" ? msg.command.length : 0) +
+					(typeof msg.output === "string" ? msg.output.length : 0)) /
+					4,
+			);
+		case "branchSummary":
+		case "compactionSummary":
+			return Math.ceil((typeof msg.summary === "string" ? msg.summary.length : 0) / 4);
+		default:
+			return 0;
+	}
+}
+
 function formatK(tokens: number): string {
 	if (tokens >= 1000) return `${Math.round(tokens / 1000)}k`;
 	return `${tokens}`;
@@ -111,7 +203,7 @@ function parseUsage(message: unknown): UsageSnapshot | null {
 	return { input, cacheRead, cacheWrite, output, cost, ctxTokens, cacheHitPct };
 }
 
-function projectedContentTokens(ctx: ExtensionContext): number {
+function estimateProjectedTokens(ctx: ExtensionContext): number {
 	const manager = ctx.sessionManager as unknown as {
 		buildSessionProjection?: () => {
 			entries?: Array<{ messages?: ProjectedMessage[] }>;
@@ -124,7 +216,7 @@ function projectedContentTokens(ctx: ExtensionContext): number {
 		for (const item of projection?.entries ?? []) {
 			for (const message of item.messages ?? []) {
 				if (message?.role === "system") continue;
-				total += estimateTokens(message?.content);
+				total += estimateMessageTokens(message);
 			}
 		}
 	} catch {
@@ -150,9 +242,10 @@ function compactionCeiling(pi: ExtensionAPI, ctx: ExtensionContext, ctxWin: numb
 	if (settings?.enabled === false) return { ceiling: ctxWin, enabled: false };
 	if (ctxWin == null) return { ceiling: null, enabled: true };
 	const model = ctx.model as { id?: string; provider?: string } | undefined;
-	const modelKeys = model?.id ? [model.provider ? `${model.provider}/${model.id}` : "", model.id] : [];
-	const overrides = settings?.modelOverrides;
-	const override = modelKeys.map((key) => (key ? overrides?.[key] : undefined)).find((entry) => entry != null);
+	const provider = typeof model?.provider === "string" ? model.provider : "";
+	const id = typeof model?.id === "string" ? model.id : "";
+	const modelKey = provider && id ? `${provider}/${id}` : "";
+	const override = modelKey ? settings?.modelOverrides?.[modelKey] : undefined;
 	const reserve = override?.reserveTokens ?? settings?.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 	return { ceiling: Math.max(1, ctxWin - reserve), enabled: true };
 }
@@ -163,9 +256,11 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 		const now = deps.now ?? (() => new Date());
 		let sessionId = "unknown";
 		let turnCounter = 0;
+		let checkpointSeq = 0;
 		let cumCost = 0;
 		let lastUsage: UsageSnapshot | null = null;
 		let pendingCheckpoint: PendingCheckpoint | null = null;
+		let proposedCheckpoint: ProposedCheckpoint | null = null;
 		let lastApplied: AppliedCheckpoint | null = null;
 		let logDirReady = false;
 		let toolResultsSinceMeter = 0;
@@ -220,6 +315,47 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			lastMeterBand = null;
 		}
 
+		function reconcileProposedCheckpoint(ctx: ExtensionContext, mode: "check" | "finalize"): void {
+			const proposed = proposedCheckpoint;
+			if (!proposed) return;
+			let branch: unknown[] = [];
+			try {
+				const manager = ctx.sessionManager as unknown as { getBranch?: () => unknown[] };
+				if (typeof manager.getBranch === "function") branch = manager.getBranch() ?? [];
+			} catch {
+				branch = [];
+			}
+			const committed = branch.some((entry) => {
+				const record = asRecord(entry);
+				return record?.type === "compaction" && asRecord(record.details)?.checkpointId === proposed.checkpointId;
+			});
+			if (!committed) {
+				if (mode === "finalize") {
+					proposedCheckpoint = null;
+					writeLog("checkpoint_skipped", {
+						turnIndex: turnCounter,
+						checkpointId: proposed.checkpointId,
+						reason: "uncommitted_at_turn_end",
+						ctxBefore: proposed.ctxBefore,
+					});
+				}
+				return;
+			}
+			proposedCheckpoint = null;
+			lastApplied = { appliedAtTurn: proposed.appliedAtTurn, ctxBefore: proposed.ctxBefore };
+			writeLog("checkpoint_applied", {
+				turnIndex: proposed.appliedAtTurn,
+				model: ctx.model?.id ?? null,
+				checkpointId: proposed.checkpointId,
+				messageEntryId: proposed.messageEntryId,
+				ctxBefore: proposed.ctxBefore,
+				estRetainedTokens: proposed.estRetainedTokens,
+				estSavedTokens: proposed.estSavedTokens,
+				handoff: proposed.handoff,
+			});
+			resetMeter();
+		}
+
 		function resetSessionState(ctx: ExtensionContext, reason: string): void {
 			const nextSessionId = ctx.sessionManager.getSessionId?.() || `session-${Date.now()}`;
 			const sameSessionResume = reason === "resume" && nextSessionId === sessionId;
@@ -231,6 +367,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				lastUsage = restored.usage;
 			}
 			pendingCheckpoint = null;
+			proposedCheckpoint = null;
 			lastApplied = null;
 			resetMeter();
 			writeLog("session_init", {
@@ -250,6 +387,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 		pi.on("session_tree", (_event, ctx) => {
 			lastUsage = null;
 			pendingCheckpoint = null;
+			proposedCheckpoint = null;
 			lastApplied = null;
 			resetMeter();
 			writeLog("session_tree", {
@@ -259,18 +397,21 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			});
 		});
 
-		pi.on("session_shutdown", () => {
+		pi.on("session_shutdown", (event, ctx) => {
+			reconcileProposedCheckpoint(ctx, "finalize");
 			writeLog("session_shutdown", {
 				turns: turnCounter,
 				cumCost: Math.round(cumCost * 10000) / 10000,
 				pendingUnapplied: pendingCheckpoint ? 1 : 0,
 			});
 			pendingCheckpoint = null;
+			proposedCheckpoint = null;
 			lastApplied = null;
 		});
 
 		pi.on("session_compact", (event, ctx) => {
 			pendingCheckpoint = null;
+			proposedCheckpoint = null;
 			lastApplied = null;
 			resetMeter();
 			writeLog("native_compaction", {
@@ -281,14 +422,31 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			});
 		});
 
-		pi.on("message_end", (event) => {
-			const msg = event.message as { role?: string; stopReason?: string } | undefined;
+		pi.on("message_end", (event, ctx) => {
+			const msg = event.message as ProjectedMessage | undefined;
+			reconcileProposedCheckpoint(ctx, msg?.role === "assistant" ? "finalize" : "check");
 			if (msg?.role !== "assistant") return;
 			if (msg.stopReason === "error" || msg.stopReason === "aborted") return;
 			const snap = parseUsage(msg);
 			if (!snap) return;
 			lastUsage = snap;
 			cumCost += snap.cost;
+			if (lastApplied) {
+				const applied = lastApplied;
+				lastApplied = null;
+				writeLog("post_checkpoint_turn", {
+					turnIndex: turnCounter + 1,
+					appliedAtTurn: applied.appliedAtTurn,
+					ctxBefore: applied.ctxBefore,
+					ctxAfter: snap.ctxTokens,
+					actualCtxDelta: snap.ctxTokens - applied.ctxBefore,
+					input: snap.input,
+					cacheRead: snap.cacheRead,
+					cacheWrite: snap.cacheWrite,
+					cacheHitPct: snap.cacheHitPct,
+					turnCost: Math.round(snap.cost * 100000) / 100000,
+				});
+			}
 		});
 
 		pi.registerTool({
@@ -299,7 +457,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Defer the call only if a live parallel task still depends on unrecorded raw output from earlier turns.",
 			promptSnippet: "Checkpoint the earlier conversation into a structured handoff with a native compaction at turn end",
 			promptGuidelines: [
-				"Before calling context_checkpoint, write handoff as a structured handoff that carries the current goal and binding constraints, completed work (PRs, SHAs, branches), every open or parallel lane on one line with agent/worktree/PR/brief and payload paths/next step, and the active skill paths needed to continue.",
+				"Before calling context_checkpoint, write handoff as a structured handoff that carries the current goal and binding constraints, completed work (PRs/SHAs/branches), every open or parallel lane on one line with agent/worktree/PR/brief and payload paths/next step, and the active skill paths needed to continue.",
 				"Call context_checkpoint to replace everything before the current turn with that handoff via a native compaction entry at turn end; raw history stays on disk and can still be read from files.",
 				"Defer context_checkpoint only if a live parallel task still depends on unrecorded raw output from earlier turns; otherwise checkpoint once per turn when the handoff is complete.",
 			],
@@ -334,13 +492,14 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 					};
 				}
 
-				const projected = projectedContentTokens(ctx);
+				const projected = estimateProjectedTokens(ctx);
 				const ctxBefore = contextBeforeTokens(ctx, lastUsage, projected);
 				const baseOverheadTokens =
 					ctxBefore > projected
 						? Math.min(MAX_BASE_OVERHEAD_TOKENS, Math.max(MIN_BASE_OVERHEAD_TOKENS, ctxBefore - projected))
 						: FALLBACK_BASE_OVERHEAD_TOKENS;
-				const estRetainedTokens = baseOverheadTokens + estimateTokens(handoff) + HANDOFF_BUFFER_TOKENS;
+				const handoffTokens = estimateTokens(handoff);
+				const estRetainedTokens = baseOverheadTokens + 2 * handoffTokens + HANDOFF_BUFFER_TOKENS;
 				const estSavedTokens = Math.max(0, ctxBefore - estRetainedTokens);
 				if (estSavedTokens < MIN_SAVED_TOKENS || estRetainedTokens > estSavedTokens * MAX_RETAINED_TO_SAVED_RATIO) {
 					writeLog("checkpoint_rejected", {
@@ -355,7 +514,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 						content: [
 							{
 								type: "text",
-								text: `Error: checkpoint has poor ROI (retain ~${formatK(estRetainedTokens)} tok, save ~${formatK(estSavedTokens)} tok). Include more completed work in the handoff or defer the checkpoint.`,
+								text: `Error: checkpoint has poor ROI (retain ~${formatK(estRetainedTokens)} tok, save ~${formatK(estSavedTokens)} tok). Shorten the handoff or defer the checkpoint until more context has accumulated.`,
 							},
 						],
 						details: { ok: false, reason: "low_roi_checkpoint", ctxBefore, estRetainedTokens, estSavedTokens },
@@ -363,7 +522,14 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 					};
 				}
 
-				pendingCheckpoint = { handoff, estSavedTokens, estRetainedTokens, ctxBefore };
+				pendingCheckpoint = {
+					handoff,
+					handoffTokens,
+					baseOverheadTokens,
+					estSavedTokens,
+					estRetainedTokens,
+					ctxBefore,
+				};
 				writeLog("checkpoint_queued", {
 					turnIndex: turnCounter,
 					model: ctx.model?.id ?? null,
@@ -385,6 +551,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 		});
 
 		pi.on("tool_result", (event, ctx) => {
+			reconcileProposedCheckpoint(ctx, "check");
 			if ((event as { parentToolCallId?: string }).parentToolCallId) return;
 			if (!Array.isArray(event.content) || event.content.length === 0) return;
 
@@ -434,6 +601,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 		});
 
 		pi.on("turn_end", (event, ctx) => {
+			reconcileProposedCheckpoint(ctx, "finalize");
 			turnCounter += 1;
 			const outcome = (event as { outcome?: string }).outcome ?? "completed";
 			const snap = outcome === "completed" ? parseUsage(event.message) : null;
@@ -459,20 +627,21 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			});
 
 			if (lastApplied && outcome === "completed") {
+				const applied = lastApplied;
+				lastApplied = null;
 				const ctxAfter = snap?.ctxTokens ?? ctxUsage?.tokens ?? null;
 				writeLog("post_checkpoint_turn", {
 					turnIndex: turnCounter,
-					appliedAtTurn: lastApplied.appliedAtTurn,
-					ctxBefore: lastApplied.ctxBefore,
+					appliedAtTurn: applied.appliedAtTurn,
+					ctxBefore: applied.ctxBefore,
 					ctxAfter,
-					actualCtxDelta: ctxAfter != null ? ctxAfter - lastApplied.ctxBefore : null,
+					actualCtxDelta: ctxAfter != null ? ctxAfter - applied.ctxBefore : null,
 					input: snap?.input ?? null,
 					cacheRead: snap?.cacheRead ?? null,
 					cacheWrite: snap?.cacheWrite ?? null,
 					cacheHitPct: snap?.cacheHitPct ?? null,
 					turnCost: snap ? Math.round(snap.cost * 100000) / 100000 : null,
 				});
-				lastApplied = null;
 			}
 
 			const queued = pendingCheckpoint;
@@ -509,17 +678,40 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				return;
 			}
 
-			lastApplied = { appliedAtTurn: turnCounter, ctxBefore: queued.ctxBefore };
-			writeLog("checkpoint_applied", {
-				turnIndex: turnCounter,
-				model: ctx.model?.id ?? null,
+			const toolResults = Array.isArray(event.toolResults) ? event.toolResults : [];
+			const keptTurnTokens =
+				estimateMessageTokens(event.message) +
+				toolResults.reduce((total, result) => total + estimateMessageTokens(result), 0);
+			let estRetainedTokens = queued.estRetainedTokens;
+			let estSavedTokens = queued.estSavedTokens;
+			if (keptTurnTokens > 0) {
+				const actualRetained = queued.baseOverheadTokens + queued.handoffTokens + keptTurnTokens;
+				const actualSaved = Math.max(0, queued.ctxBefore - actualRetained);
+				if (actualSaved < MIN_SAVED_TOKENS || actualRetained > actualSaved * MAX_RETAINED_TO_SAVED_RATIO) {
+					writeLog("checkpoint_skipped", {
+						turnIndex: turnCounter,
+						reason: "low_roi_at_turn_end",
+						handoff: queued.handoff,
+						keptTurnTokens,
+						actualRetainedTokens: actualRetained,
+						actualSavedTokens: actualSaved,
+					});
+					return;
+				}
+				estRetainedTokens = actualRetained;
+				estSavedTokens = actualSaved;
+			}
+
+			const checkpointId = `checkpoint-${sessionId}-${turnCounter}-${++checkpointSeq}`;
+			proposedCheckpoint = {
+				checkpointId,
 				messageEntryId,
-				ctxBefore: queued.ctxBefore,
-				estRetainedTokens: queued.estRetainedTokens,
-				estSavedTokens: queued.estSavedTokens,
 				handoff: queued.handoff,
-			});
-			resetMeter();
+				appliedAtTurn: turnCounter,
+				ctxBefore: queued.ctxBefore,
+				estSavedTokens,
+				estRetainedTokens,
+			};
 			return {
 				entries: [
 					...priorEntries,
@@ -529,8 +721,9 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 						firstKeptEntryId: messageEntryId,
 						details: {
 							source: "context-prune",
-							estSavedTokens: queued.estSavedTokens,
-							estRetainedTokens: queued.estRetainedTokens,
+							checkpointId,
+							estSavedTokens,
+							estRetainedTokens,
 							ctxBefore: queued.ctxBefore,
 						},
 					},

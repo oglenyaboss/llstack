@@ -205,4 +205,125 @@ describe("herdr-on-compact", () => {
 		expect(api.sent.length).toBe(1);
 		expect((api.sent[0]?.message.content as string).startsWith("herdr-delegate: you are the lead (no agents currently running).")).toBe(true);
 	});
+
+	test("F1 context injects after a deferred native compaction message and persists once", () => {
+		let lsCalls = 0;
+		const api = install({
+			runHdLs: () => {
+				lsCalls += 1;
+				return ROSTER;
+			},
+		});
+		const branch = [{ id: "c1", type: "compaction", summary: "s", firstKeptEntryId: "m1" }];
+		const ctx = makeCtx(branch);
+		api.emit("session_compact", { compactionEntry: { id: "c1" } }, ctx);
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content;
+		const messages = [
+			{ role: "compactionSummary", summary: "s", timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
+			{ role: "toolResult", content: [{ type: "text", text: "output" }] },
+		];
+		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "assistant", "toolResult"]);
+		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
+		expect(patched.messages[1]?.content).toBe(content);
+		expect(patched.messages[1]?.display).toBe(false);
+		expect(typeof patched.messages[1]?.timestamp).toBe("number");
+		expect(api.sent.length).toBe(1);
+		expect(lsCalls).toBe(1);
+		expect(api.emit("context", { messages }, ctx)).toEqual(patched);
+		expect(lsCalls).toBe(1);
+	});
+
+	test("F1 worker panes check hd ls once per compaction boundary and reset on session_tree", () => {
+		let lsCalls = 0;
+		const api = install({
+			runHdLs: () => {
+				lsCalls += 1;
+				return "";
+			},
+		});
+		const ctx = makeCtx([{ id: "c2", type: "compaction", summary: "s", firstKeptEntryId: "m1" }]);
+		const messages = [{ role: "compactionSummary", summary: "s", timestamp: 1 }, { role: "user", content: "hi" }];
+		expect(api.emit("context", { messages }, ctx)).toBeUndefined();
+		expect(api.emit("context", { messages }, ctx)).toBeUndefined();
+		expect(lsCalls).toBe(1);
+		expect(api.sent.length).toBe(0);
+		api.emit("session_tree", {}, ctx);
+		expect(api.emit("context", { messages }, ctx)).toBeUndefined();
+		expect(lsCalls).toBe(2);
+	});
+
+	test("F2 a draft committed after herdr loads is injected into the next request", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const ctx = makeCtx([{ id: "c3", type: "compaction", summary: "s", firstKeptEntryId: "m1" }]);
+		const messages = [{ role: "compactionSummary", summary: "s", timestamp: 1 }, { role: "user", content: "continue" }];
+		expect(api.sent.length).toBe(0);
+		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		expect(patched.messages[1]).toMatchObject({ role: "custom", customType: "herdr-on-compact", display: false });
+		expect(String(patched.messages[1]?.content)).toContain(ROSTER);
+		expect(api.sent.length).toBe(1);
+		expect(api.sent[0]?.options).toEqual({ triggerTurn: false });
+	});
+
+	test("F3 unresolved skillDir fails closed without hd or a working-directory SKILL.md", () => {
+		for (const skillDir of [null, ""]) {
+			let hdCalls = 0;
+			let readCalls = 0;
+			const api = install({
+				skillDir,
+				runHdLs: () => {
+					hdCalls += 1;
+					return ROSTER;
+				},
+				readSkill: () => {
+					readCalls += 1;
+					return SKILL;
+				},
+			});
+			api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")]));
+			expect(api.sent.length).toBe(0);
+			expect(hdCalls).toBe(0);
+			expect(readCalls).toBe(0);
+		}
+	});
+
+	test("F6 incidental path mentions and unrelated skill reads are not lead evidence", () => {
+		const bash = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "bash", arguments: { command: "git diff --name-only -- /skills/herdr-delegate/SKILL.md" } }],
+			},
+		};
+		const otherSkill = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "read", arguments: { path: "/skills/not-herdr-delegate/SKILL.md" } }],
+			},
+		};
+		const wrappedRead = { type: "toolCall", name: "read", arguments: { command: "cat /skills/herdr-delegate/SKILL.md" } };
+		expect(isLeadSession([bash, otherSkill, wrappedRead])).toBe(false);
+		expect(isLeadSession([{ type: "custom_message", customType: "other", content: SKILL }])).toBe(false);
+	});
+
+	test("F7 persisted skill commands and tool-result bodies count as lead evidence", () => {
+		const skillCommand = {
+			type: "message",
+			message: { role: "user", content: [{ type: "text", text: '<skill name="herdr-delegate" location="/tmp/SKILL.md">\nPROTOCOL\n</skill>' }] },
+		};
+		const toolResult = {
+			type: "message",
+			message: { role: "toolResult", content: [{ type: "text", text: "Reading skill:\n---\nname: herdr-delegate\ndescription: lead protocol\n---\n" }] },
+		};
+		const readFile = {
+			type: "message",
+			message: { role: "assistant", content: [{ type: "toolCall", name: "read_file", arguments: { file_path: "C:\\skills\\herdr-delegate\\SKILL.md" } }] },
+		};
+		expect(isLeadSession([skillCommand])).toBe(true);
+		expect(isLeadSession([toolResult])).toBe(true);
+		expect(isLeadSession([readFile])).toBe(true);
+	});
 });
