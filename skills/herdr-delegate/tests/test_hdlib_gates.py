@@ -998,12 +998,29 @@ def test_run_claims_trailing_punctuation_short_and_outside_window_rejected(
 ) -> None:
     repo = init_repo(tmp_path)
     (repo / "src").mkdir()
-    (repo / "src" / "code.py").write_text("def foo():\n    return foo\n", encoding="utf-8")
-    out = "- `src/code.py:2` — `foo.`\n- `src/code.py:2` — `return other.`"
+    (repo / "src" / "code.py").write_text(
+        "def foo():\n    return foo\n\n\n    return within_three\n    return outside_window\n",
+        encoding="utf-8",
+    )
+    within = verify.run_claims("- `src/code.py:2` — `within_three.`", cwd=repo)
+    assert (within.cited, within.bad) == (1, 0)
+    foo = verify.run_claims("- `src/code.py:2` — `foo.`", cwd=repo)
+    assert (foo.cited, foo.bad) == (1, 1)
+    assert foo.details == ("  src/code.py:2 `foo.`: not within 3 lines",)
+    outside = verify.run_claims("- `src/code.py:2` — `outside_window.`", cwd=repo)
+    assert (outside.cited, outside.bad) == (1, 1)
+    assert outside.details == ("  src/code.py:2 `outside_window.`: not within 3 lines",)
+    out = (
+        "- `src/code.py:2` — `foo.`\n"
+        "- `src/code.py:2` — `within_three.`\n"
+        "- `src/code.py:2` — `outside_window.`"
+    )
     claims = verify.run_claims(out, cwd=repo)
-    assert (claims.cited, claims.bad) == (2, 2)
-    assert len(claims.details) == 2
-    assert all(detail.endswith(": not within 3 lines") for detail in claims.details)
+    assert (claims.cited, claims.bad) == (3, 2)
+    assert claims.details == (
+        "  src/code.py:2 `foo.`: not within 3 lines",
+        "  src/code.py:2 `outside_window.`: not within 3 lines",
+    )
 
 
 def test_run_claims_trailing_punctuation_only_quote_rejected(tmp_path: Path) -> None:

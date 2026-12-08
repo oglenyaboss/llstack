@@ -93,7 +93,7 @@ hd spawn rv-a review-a                  # slot with "role": "reviewer"
 hd ask rv-a @brief.md --timeout 600000
 ```
 
-Medium and High run one strong reviewer by default (`review-a`); a second reviewer from a different model family runs when the owner asks or a change spans several services (never duplicating an existing reviewer's family; submit both with `--no-wait` and `hd wait --any`). Merge findings as `pr-risk` describes; fixes then go through the Loop. Re-review is capped at one round: **High only, fix diff only, first reviewer only** — no third round.
+Medium runs one reviewer; High runs one strong reviewer by default (`review-a`). For High only, a second reviewer from a different model family is optional when the owner asks or the High change spans several services (never duplicating an existing reviewer's family; submit both with `--no-wait` and `hd wait --any`). Merge findings as `pr-risk` describes; fixes then go through the Loop. Re-review is capped at one round: **High only, fix diff only, first reviewer only** — no third round.
 
 ## Experimental add-ons
 
