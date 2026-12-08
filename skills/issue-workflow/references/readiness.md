@@ -88,14 +88,14 @@ Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked 
 
 ### Apply
 
-For every **Medium** or **High** candidate (including epics), run one static batch skeptic audit before applying `ready-for-agent`: see [spec-review.md](spec-review.md).
+Only when the owner explicitly requests a spec `skeptic`, run one static batch audit over the candidate set (including epics) before applying `ready-for-agent`: see [spec-review.md](spec-review.md). No tier requires it by default.
 
 Set `ready-for-agent` only when all four conditions hold:
 
 - the SHA is recorded and every fact cites it;
 - the nine brief sections from [../templates/issue-ready.md](../templates/issue-ready.md) are filled (`Seam`, `Traps`, `Removes`, literal `Acceptance` cases, `Scope`, `Check`);
 - the decision is verbatim, or marked not required;
-- risk and size are set, and any High spec-review findings are resolved (or routed to `needs-info`).
+- risk and size are set, and when a skeptic was requested, any High spec-review findings are resolved (or routed to `needs-info`).
 
 A decision ticket moves to `ready-for-agent` only after the owner's words are in the body. An agent's recommendation, however good, is not a decision.
 

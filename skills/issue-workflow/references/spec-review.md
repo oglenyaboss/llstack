@@ -1,17 +1,16 @@
-# Spec review (skeptic gate before `ready-for-agent`)
+# Spec review (skeptic on owner request)
 
-An independent skeptic (`skeptic` slot in `hd`, a fresh session on a strong model; a different model family is optional) audits drafted specs before they receive `ready-for-agent`. The lead drafted the specs under high context pressure; the skeptic reads them fresh and tries to disprove that they are implementable as written.
+An independent skeptic (`skeptic` slot in `hd`, a fresh session on a strong model; a different model family is optional) audits drafted specs before they receive `ready-for-agent` when the owner explicitly asks for one. The lead drafted the specs under high context pressure; the skeptic reads them fresh and tries to disprove that they are implementable as written.
 
 ## When to run
 
-- **Medium and High issues (including epics):** required once before applying `ready-for-agent`, after the lead has verified facts at `BASE_SHA` and filled `Goal` through `Check`.
-- **Batch by default:** when preparing several issues or an epic's children, run **one** skeptic call over the whole set instead of spawning one agent per ticket. A single batch pass also catches cross-ticket seams and ordering bugs.
-- **Low issues:** skip unless the owner asks.
+- **Owner request only:** run a static pass before applying `ready-for-agent` only when the owner explicitly asks for a spec `skeptic`, after the lead has verified facts at `BASE_SHA` and filled `Goal` through `Check`. No tier, including Medium, High, or epics, requires it by default.
+- **Batch by default when requested:** when preparing several issues or an epic's children, run **one** skeptic call over the whole set instead of spawning one agent per ticket. A single batch pass also catches cross-ticket seams and ordering bugs.
 
 ## Guardrails (keep it cheap and fast)
 
 - **Static / spec-only:** read the issues and cited repo files at `BASE_SHA` only. Write no temporary tests, run no compilers, test suites, or repo gates, and make no repo or GitHub mutations.
-- **One pass at readiness:** run once when moving drafted specs to `ready-for-agent`, not separately on rough notes and again on ready drafts.
+- **One pass at readiness:** when requested, run once when moving drafted specs to `ready-for-agent`, not separately on rough notes and again on ready drafts.
 - **Re-check cap:** if the skeptic reports **High** findings, fix the specs (or move decision gaps to `needs-info`) and run at most **one** short follow-up in the same skeptic session to verify the High findings closed. Fix Medium/Low findings directly without a second pass.
 
 ## Five audit axes
@@ -48,4 +47,4 @@ Output:
 - Write to `OUTPUT_FILE`: per-issue disposition (`ready-for-agent` / `needs-triage` / `needs-info`), followed by verified findings ranked High / Medium / Low with `path:line` citations and exact failure scenarios.
 ```
 
-Done when every High finding is either fixed in the issue body (and verified in at most one follow-up) or moved to `needs-info` with the owner's question, and Medium/Low findings are resolved before applying `ready-for-agent`.
+When requested, done when every High finding is either fixed in the issue body (and verified in at most one follow-up) or moved to `needs-info` with the owner's question, and Medium/Low findings are resolved before applying `ready-for-agent`.

@@ -21,8 +21,8 @@ So every step in llstack treats the output of the step before it as a claim and 
 
 | Claim | Who checks it, and how |
 |---|---|
-| "This issue is ready" | Facts are checked against the code at a pinned commit, the owner's decision is quoted, a skeptic tries to break the spec |
-| "This set of issues can run in parallel" | The epic gets a dependency graph with waves; siblings in a wave share no files |
+| "This issue is ready" | Facts are checked against the code at a pinned commit, the owner's decision is quoted, a skeptic tries to break the spec when the owner asks |
+| "This set of issues can run in parallel" | The epic gets a dependency graph with waves; siblings in a wave share no files, as do disjoint slices of one issue |
 | "Done" | `hd` runs the Check, reverts the implementation to prove the tests fail without it, and flags files outside Scope |
 | "Safe to merge" | A script maps the diff onto a risk table; the tier sets reviewers, evidence and owner sign-off |
 | "Shipped" | Only the owner's acceptance closes an issue. Merged and deployed are separate, earlier events |
@@ -77,7 +77,7 @@ Scope: `internal/upload/client.go` `internal/upload/client_test.go`
 Check: `go test ./internal/upload/...`
 ```
 
-Before an issue gets `ready-for-agent`, a **skeptic** on a strong model reads the drafts fresh and tries to disprove them: facts that contradict the code, hidden owner decisions, acceptance cases that allow a fake pass, a wrong risk tier. A set of issues gets one skeptic pass, which also catches seams between tickets.
+Only when the owner explicitly asks, a **skeptic** on a strong model reads the drafts fresh before `ready-for-agent` and tries to disprove them: facts that contradict the code, hidden owner decisions, acceptance cases that allow a fake pass, a wrong risk tier. A set of issues gets one pass, which also catches seams between tickets. No tier requires it by default.
 
 When the code under an issue's Scope has not changed since its `BASE_SHA`, the facts still hold. The issue goes straight to a worker with no recon.
 
@@ -92,10 +92,10 @@ Wave 0 (serial): shared contract, schema, hotspots
   └── Leaf C (worktree 3) ──┘
 ```
 
-Wave 0 lands the shared types and touchy files first, so the leaves build on a fixed contract. Leaves in one wave never share a file in Scope, and each runs in its own `hd` worktree. One last issue owns the seams and tests them end to end. The skeptic checks the graph too: overlapping Scope, a missing seam owner, drift between the diagram and `blocked_by`.
+Wave 0 lands the shared types and touchy files first, so the leaves build on a fixed contract. Leaves in one wave never share a file in Scope, and each runs in its own `hd` worktree. One last issue owns the seams and tests them end to end. When requested, the skeptic checks the graph too: overlapping Scope, a missing seam owner, drift between the diagram and `blocked_by`.
 
 > [!NOTE]
-> Parallel waves are opt-in for now. The default loop stays serial until I have 3 to 5 real multi-issue runs measured against serial baselines.
+> Parallel waves are the default for disjoint ready issues or disjoint non-trivial slices of one issue with a fixed contract and non-overlapping Scope. Tightly coupled modules and `xs` edits stay in one worker.
 
 ## Run: "done" is a claim
 
@@ -114,7 +114,7 @@ ok   example.com/app/internal/upload  0.412s
 --- scope: 2 changed, 0 outside Scope
 ```
 
-`red` means the new tests fail with the implementation reverted, so they test something. `scope` means the worker stayed inside the files the brief named. If a gate fails while the worker claims done, `hd` sends the task back on its own, up to two rounds. Only then does the lead read `hd diff`.
+`red` means the new tests fail with the implementation reverted, so they test something. `scope` means the worker stayed inside the files the brief named. A worker's `Check:` is a fast targeted command (10–30 s) plus `Red:` on the new acceptance test; heavy full-suite, integration and build gates run once via `sk` before the PR, and the lead confirms every file authorized for edits is listed in `Scope:` before sending the brief. If a gate fails while the worker claims done, `hd` sends the task back on its own, up to two rounds. Only then does the lead read `hd diff`.
 
 ## Ship: review as deep as the risk
 
@@ -151,7 +151,7 @@ Only the last one closes an issue. Anything redone after merge gets a `rework` l
 
 | Part | What it does | Needs |
 |---|---|---|
-| [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, skeptic review, epic graphs and the execution loop | any agent, `gh` |
+| [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, skeptic review on request, epic graphs and the execution loop | any agent, `gh` |
 | [brief](skills/brief/SKILL.md) | A standalone task for an executor, and how to verify the result against it | any agent |
 | [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: agents in panes, gates, journal, worktrees | [Herdr](https://herdr.dev) |
 | [pr-risk](skills/pr-risk/SKILL.md) | Risk tier from the diff, review depth and merge gates, review packs | any agent |
