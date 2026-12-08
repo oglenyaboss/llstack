@@ -84,15 +84,45 @@ EXPECTED_BLOCK = (
     "`hd` writes one line per task to a local journal. From 9 November to 3 December 2026:\n"
     "\n"
     "- **5** delegated tasks: 2 to workers, 1 to scouts, 1 to reviewers, "
-    "1 to the sidekick, 0 to researchers.\n"
+    "1 to the sidekick, 0 to researchers, 0 to advisors.\n"
     "- **60%** ran on cheap models. The rest ran on strong models: "
-    "1 worker tasks and 1 reviews.\n"
+    "1 worker tasks, 1 reviews, and 0 advisor consults.\n"
     '- **1** times a worker said "done" and a gate disagreed, so `hd` sent the task back. '
     "That is 33% of the 3 tasks since auto-return shipped.\n"
     "- **2** times a worker stopped and asked for a decision instead of guessing.\n"
     "- In **1** of 2 tasks with a Scope, `hd` flagged files changed outside it. "
     "Some were my own parallel edits: `hd` sees what changed, not who changed it.\n"
 )
+
+
+def test_advisor_ask_counts_in_totals_and_strong_breakdown() -> None:
+    records = [
+        {
+            "event": "ask",
+            "ts": "2026-11-09T10:00:00+05:00",
+            "role": "worker",
+            "model": "gpt-6.2-sol",
+        },
+        {
+            "event": "ask",
+            "ts": "2026-11-10T10:00:00+05:00",
+            "role": "advisor",
+            "model": "openai-codex/gpt-6.2-astra",
+            "status": "STATUS: done",
+        },
+    ]
+    stats = MOD.summarize(records)
+    assert stats.asks == 2
+    assert stats.advisors == 1
+    assert stats.strong_advisors == 1
+    block = MOD.render(stats)
+    assert (
+        "- **2** delegated tasks: 1 to workers, 0 to scouts, 0 to reviewers, "
+        "0 to the sidekick, 0 to researchers, 1 to advisors." in block
+    )
+    assert (
+        "The rest ran on strong models: 1 worker tasks, 0 reviews, and 1 advisor consults." in block
+    )
 
 
 def test_render_fixture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

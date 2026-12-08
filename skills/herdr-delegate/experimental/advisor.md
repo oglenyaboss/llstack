@@ -35,7 +35,11 @@ Launch from your client's shell tool; the brief template is [advisor-brief.md](a
 ```
 hd spawn adv advisor
 hd ask adv @advisor-brief.md --timeout 600000
-hd resume adv                 # same context, follow-up at the same fork
+hd ask adv "The owner picked B; does that change the tradeoff?"  # live follow-up on the same session
+
+hd stop adv                   # only when you need to resume later
+hd resume adv
+hd ask adv "Reopen the fork with the researcher's payload."
 ```
 
 The advisor may end with `STATUS: done` while listing owner decisions: that is a complete comparison, and you still decide. `STATUS: needs_decision` names a fact to fetch from a `scout` or `researcher` before the options can be compared; get that fact instead of guessing. Read the payload's cited premises before using the recommendation, and keep the falsification condition: it tells you when the advice stops holding.
