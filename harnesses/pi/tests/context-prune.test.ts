@@ -1,0 +1,617 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createContextPruneExtension } from "../experimental/context-prune";
+
+type Event = Record<string, unknown>;
+type Ctx = Record<string, unknown>;
+type Handler = (event: Event, ctx: Ctx) => unknown;
+
+function createApi() {
+	const handlers = new Map<string, Handler[]>();
+	const tools = new Map<string, Record<string, unknown>>();
+	const sent: Array<{ message: Event; options: Event }> = [];
+	let settings: Record<string, unknown> | undefined;
+	const api = {
+		handlers,
+		tools,
+		sent,
+		sendMessage(message: Event, options: Event) {
+			sent.push({ message, options });
+		},
+		on(name: string, handler: Handler) {
+			handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+		},
+		registerTool(tool: Record<string, unknown>) {
+			tools.set(String(tool.name), tool);
+		},
+		getSettings() {
+			return settings;
+		},
+		setSettings(next: Record<string, unknown> | undefined) {
+			settings = next;
+		},
+		emit(name: string, event: Event, ctx: Ctx) {
+			let result: unknown;
+			for (const handler of handlers.get(name) ?? []) {
+				const next = handler(event, ctx);
+				if (next !== undefined) result = next;
+			}
+			return result;
+		},
+		emitTurnEnd(event: Event, ctx: Ctx) {
+			let result: unknown;
+			for (const handler of handlers.get("turn_end") ?? []) {
+				const next = handler(event, ctx) as { entries?: Event[] } | undefined;
+				if (next?.entries) {
+					event = { ...event, entries: next.entries };
+					commitDrafts(ctx, next.entries);
+				}
+				if (next !== undefined) result = next;
+			}
+			return result;
+		},
+	};
+	return api;
+}
+
+function projection(content: string, extra?: string) {
+	return [
+		{
+			sourceEntry: { id: "projected-1", type: "message" },
+			messages: [{ role: "assistant", content }, ...(extra ? [{ role: "assistant", content: extra }] : [])],
+		},
+	];
+}
+
+function commitDrafts(ctx: Ctx, entries: Event[]): void {
+	const manager = ctx.sessionManager as { getBranch?: () => Event[] };
+	const branch = manager.getBranch?.();
+	if (!Array.isArray(branch)) return;
+	let index = 0;
+	for (const entry of entries) {
+		if (entry.type !== "compaction" && entry.type !== "custom_message") continue;
+		branch.push({ ...entry, id: String(entry.id ?? `committed-${++index}`) });
+	}
+}
+
+function makeCtx(options: {
+	tokens: number | null;
+	contextWindow?: number | null;
+	modelId?: string;
+	modelProvider?: string;
+	projection?: unknown[];
+	branch?: unknown[];
+	entries?: unknown[];
+	sessionId?: string;
+} = { tokens: 120_000 }) {
+	const branch = options.branch ?? options.entries ?? [];
+	return {
+		model: options.modelId ? { id: options.modelId, provider: options.modelProvider ?? "openai-codex" } : undefined,
+		getContextUsage: () => ({ tokens: options.tokens, contextWindow: options.contextWindow ?? 500_000 }),
+		sessionManager: {
+			getBranch: () => branch,
+			getEntries: () => options.entries ?? branch,
+			buildSessionProjection: () => ({ entries: options.projection ?? [] }),
+			getSessionId: () => options.sessionId ?? "s1",
+			getCwd: () => "/repo",
+			getSessionFile: () => "/repo/s1.jsonl",
+			getLeafId: () => "leaf-1",
+		},
+	};
+}
+
+function install(logDir: string) {
+	const api = createApi();
+	createContextPruneExtension({ logDir })(api as never);
+	return api;
+}
+
+async function callTool(api: ReturnType<typeof createApi>, name: string, params: Event, ctx: Ctx) {
+	const tool = api.tools.get(name);
+	if (!tool) throw new Error(`missing tool ${name}`);
+	return (await (tool.execute as (...args: unknown[]) => Promise<Record<string, unknown>>)(
+		"call-1",
+		params,
+		new AbortController().signal,
+		() => {},
+		ctx,
+	)) as { isError?: boolean; details?: Record<string, unknown>; content?: unknown };
+}
+
+const BIG_HANDOFF = "x".repeat(180_000);
+const LARGE_PROJECTION = projection("p".repeat(480_000));
+const HANDOFF = "## Goal\nFinish PR2";
+
+function logs(logDir: string): Array<Record<string, unknown>> {
+	const result: Array<Record<string, unknown>> = [];
+	for (const file of readdirSync(logDir)) {
+		if (!file.endsWith(".jsonl")) continue;
+		for (const line of readFileSync(join(logDir, file), "utf8").trim().split("\n")) {
+			if (line) result.push(JSON.parse(line) as Record<string, unknown>);
+		}
+	}
+	return result;
+}
+
+function lastText(patch: unknown): string {
+	const content = (patch as { content: Array<{ text?: string }> }).content;
+	return content[content.length - 1]?.text ?? "";
+}
+
+function assistantTurn(cost: number, stopReason?: string) {
+	return {
+		type: "message",
+		message: {
+			role: "assistant",
+			stopReason,
+			usage: { input: 400, cacheRead: 0, cacheWrite: 0, output: 100, cost },
+		},
+	};
+}
+
+describe("context-prune", () => {
+	test("R4 registers only context_checkpoint with a plain handoff schema", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-schema-")));
+		expect([...api.tools.keys()]).toEqual(["context_checkpoint"]);
+		const parameters = api.tools.get("context_checkpoint")?.parameters as Record<string, unknown>;
+		expect(parameters.type).toBe("object");
+		expect(parameters.required).toEqual(["handoff"]);
+		expect((parameters.properties as Record<string, Record<string, unknown>>).handoff?.type).toBe("string");
+		const tool = api.tools.get("context_checkpoint") ?? {};
+		const guidelines = tool.promptGuidelines as string[];
+		expect(String(tool.description)).toContain("Replace everything before the current turn");
+		expect(String(tool.description)).toContain("native compaction entry at turn end");
+		expect(String(tool.description)).toContain("Raw history stays on disk");
+		expect(guidelines.join("\n")).toContain("every open or parallel lane on one line");
+		expect(guidelines.join("\n")).toContain("Defer");
+	});
+
+	test("R5 rejects empty handoff", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-empty-")));
+		const result = await callTool(api, "context_checkpoint", { handoff: "   " }, makeCtx());
+		expect(result.isError).toBe(true);
+		expect(result.details?.reason).toBe("empty_handoff");
+	});
+
+	test("R5 rejects low-ROI checkpoint at 45k context", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-low-")));
+		const result = await callTool(api, "context_checkpoint", { handoff: "h".repeat(4_000) }, makeCtx({ tokens: 45_000 }));
+		expect(result.isError).toBe(true);
+		expect(result.details?.reason).toBe("low_roi_checkpoint");
+		expect(result.details?.estSavedTokens as number).toBeLessThan(40_000);
+	});
+
+	test("R5 rejects a huge handoff when retained exceeds 85 percent of saved", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-ratio-")));
+		const result = await callTool(api, "context_checkpoint", { handoff: BIG_HANDOFF }, makeCtx({ tokens: 100_000, projection: LARGE_PROJECTION }));
+		expect(result.isError).toBe(true);
+		expect(result.details?.reason).toBe("low_roi_checkpoint");
+		expect(result.details?.estRetainedTokens).toBe(104_000);
+		expect(result.details?.estSavedTokens).toBe(0);
+	});
+
+	test("R5 rejects a second checkpoint in the same turn", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-dup-")));
+		const ctx = makeCtx();
+		expect((await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx)).isError).toBeFalsy();
+		const second = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(second.isError).toBe(true);
+		expect(second.details?.reason).toBe("already_queued");
+	});
+
+	test("R6 queues a profitable checkpoint and emits a native compaction draft at turn_end", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-apply-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(queued.isError).toBeFalsy();
+		expect(queued.details?.ok).toBe(true);
+		const result = api.emit(
+			"turn_end",
+			{ outcome: "completed", messageEntryId: "msg-42", entries: [] },
+			ctx,
+		) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(typeof details.checkpointId).toBe("string");
+		expect(result.entries).toEqual([
+			{
+				type: "compaction",
+				summary: HANDOFF,
+				firstKeptEntryId: "msg-42",
+				details: {
+					source: "context-prune",
+					checkpointId: details.checkpointId,
+					estSavedTokens: 105_990,
+					estRetainedTokens: 14_010,
+					ctxBefore: 120_000,
+				},
+			},
+		]);
+		expect(result.entries.some((entry) => entry.type === "context_edit")).toBe(false);
+	});
+
+	test("R7 discards queued checkpoint on aborted outcome", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-abort-")));
+		const ctx = makeCtx();
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(api.emit("turn_end", { outcome: "aborted", messageEntryId: "m1", entries: [] }, ctx)).toBeUndefined();
+	});
+
+	test("R7 discards queued checkpoint on stopReason length", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-length-")));
+		const ctx = makeCtx();
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(
+			api.emit(
+				"turn_end",
+				{ outcome: "completed", message: { role: "assistant", stopReason: "length" }, messageEntryId: "m1", entries: [] },
+				ctx,
+			),
+		).toBeUndefined();
+	});
+
+	test("R7 skips queued checkpoint when a compaction draft is already present", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-prior-")));
+		const ctx = makeCtx();
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(
+			api.emit(
+				"turn_end",
+				{ outcome: "completed", messageEntryId: "m1", entries: [{ type: "compaction", summary: "native", firstKeptEntryId: "n1" }] },
+				ctx,
+			),
+		).toBeUndefined();
+	});
+
+	test("R7 skips queued checkpoint when messageEntryId is missing", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-noid-")));
+		const ctx = makeCtx();
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(api.emit("turn_end", { outcome: "completed", entries: [] }, ctx)).toBeUndefined();
+	});
+
+	test("R8 meter uses model reserve ceiling, throttles and preserves structuredContent", () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-meter-"));
+		const api = install(logDir);
+		api.setSettings({
+			compaction: {
+				modelOverrides: { "openai-codex/gpt-6.2-sol": { reserveTokens: 240_000 } },
+			},
+		});
+		const toolResult = (): Event => ({
+			toolName: "bash",
+			content: [{ type: "text", text: "x" }],
+			structuredContent: { ok: true },
+		});
+
+		expect(api.emit("tool_result", toolResult(), makeCtx({ tokens: 60_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" }))).toBeUndefined();
+
+		const first = api.emit("tool_result", toolResult(), makeCtx({ tokens: 223_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" })) as Record<string, unknown>;
+		expect(lastText(first)).toBe("x\n[ctx: 223k/260k (86% of compact limit)]");
+		expect(first.structuredContent).toEqual({ ok: true });
+
+		for (const tokens of [224_000, 224_000, 224_000, 224_000]) {
+			expect(
+				api.emit("tool_result", toolResult(), makeCtx({ tokens, contextWindow: 500_000, modelId: "gpt-6.2-sol" })),
+			).toBeUndefined();
+		}
+		const fifth = api.emit("tool_result", toolResult(), makeCtx({ tokens: 225_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" })) as Record<string, unknown>;
+		expect(lastText(fifth)).toContain("[ctx: 225k/260k");
+		const crossed = api.emit("tool_result", toolResult(), makeCtx({ tokens: 235_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" })) as Record<string, unknown>;
+		expect(lastText(crossed)).toContain("[ctx: 235k/260k (90% of compact limit)]");
+	});
+
+	test("R8 provider/id override takes precedence over bare id", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-provider-")));
+		api.setSettings({
+			compaction: {
+				modelOverrides: {
+					"gpt-6.2-sol": { reserveTokens: 100_000 },
+					"openai-codex/gpt-6.2-sol": { reserveTokens: 240_000 },
+				},
+			},
+		});
+		const patch = api.emit(
+			"tool_result",
+			{ toolName: "bash", content: [{ type: "text", text: "x" }] },
+			makeCtx({ tokens: 223_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" }),
+		) as Record<string, unknown>;
+		expect(lastText(patch)).toBe("x\n[ctx: 223k/260k (86% of compact limit)]");
+	});
+
+	test("checkpoint_applied resets the meter throttle", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-reset-meter-")));
+		const branch: Event[] = [];
+		const toolResult = (tokens: number) =>
+			api.emit(
+				"tool_result",
+				{ toolName: "bash", content: [{ type: "text", text: "x" }] },
+				makeCtx({ tokens, contextWindow: 500_000, branch }),
+			) as Record<string, unknown> | undefined;
+		expect(lastText(toolResult(223_000))).toContain("[ctx: 223k/484k (46% of compact limit)]");
+		expect(toolResult(224_000)).toBeUndefined();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const applied = api.emitTurnEnd(
+			{ outcome: "completed", messageEntryId: "m-reset", entries: [] },
+			ctx,
+		) as { entries: Array<{ type: string }> };
+		expect(applied.entries[0]?.type).toBe("compaction");
+		expect(lastText(toolResult(224_000))).toContain("[ctx: 224k/484k (46% of compact limit)]");
+	});
+
+	test("R8 always shows the meter for context_checkpoint", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-always-")));
+		const ctx = makeCtx({ tokens: 1_000, contextWindow: 500_000 });
+		const patch = api.emit("tool_result", { toolName: "context_checkpoint", content: [{ type: "text", text: "queued" }] }, ctx) as Record<string, unknown>;
+		expect(lastText(patch)).toContain("[ctx: 1k/484k");
+	});
+
+	test("R8 disabled compaction shows raw context window without compact-limit text", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-disabled-")));
+		api.setSettings({ compaction: { enabled: false } });
+		const patch = api.emit(
+			"tool_result",
+			{ toolName: "bash", content: [{ type: "text", text: "x" }] },
+			makeCtx({ tokens: 223_000, contextWindow: 500_000 }),
+		) as Record<string, unknown>;
+		expect(lastText(patch)).toBe("x\n[ctx: 223k/500k (45%)]");
+		expect(lastText(patch)).not.toContain("of compact limit");
+	});
+
+	test("R9 restores counters from getBranch and logs post_checkpoint_turn", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-counter-"));
+		mkdirSync(logDir, { recursive: true });
+		const api = install(logDir);
+		const branch = [assistantTurn(0.4), assistantTurn(0.4), assistantTurn(0.4)];
+		const entries = [...Array.from({ length: 10 }, () => assistantTurn(0.5)), assistantTurn(99, "aborted")];
+		const ctx = makeCtx({ tokens: 100_000, projection: projection("p".repeat(400_000)), branch, entries, sessionId: "counter-session" });
+		api.emit("session_start", { reason: "session_start" }, ctx);
+		const init = logs(logDir).find((record) => record.event === "session_init");
+		expect(init?.restoredTurns).toBe(3);
+		expect(init?.restoredCost).toBe(1.2);
+
+		for (let i = 0; i < 6; i++) {
+			api.emit("turn_end", { outcome: "completed", entries: [] }, ctx);
+		}
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const applied = api.emitTurnEnd(
+			{ outcome: "completed", messageEntryId: "m10", entries: [], message: { role: "assistant", usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 20, cost: 1 } } },
+			ctx,
+		) as { entries: Array<{ type: string }> };
+		expect(applied.entries[0]?.type).toBe("compaction");
+		api.emitTurnEnd(
+			{
+				outcome: "completed",
+				entries: [],
+				message: { role: "assistant", usage: { input: 10_000, cacheRead: 5_000, cacheWrite: 0, output: 20, cost: 0.5 } },
+			},
+			makeCtx({ tokens: 20_000, branch, entries, sessionId: "counter-session" }),
+		);
+		const post = logs(logDir).find((record) => record.event === "post_checkpoint_turn");
+		expect(post?.turnIndex).toBe(11);
+		expect(post?.ctxBefore).toBe(100_000);
+		expect(post?.ctxAfter).toBe(15_000);
+		expect(post?.actualCtxDelta).toBe(-85_000);
+	});
+
+	test("trap: projection counts every non-system message, not only messages[0]", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-messages-")));
+		const ctx = makeCtx({
+			tokens: 100_000,
+			projection: [
+				{
+					sourceEntry: { id: "compact-1", type: "compaction" },
+					messages: [
+						{ role: "system", content: "s".repeat(480_000) },
+						{ role: "user", content: "a".repeat(400_000) },
+					],
+				},
+			],
+		});
+		const result = await callTool(api, "context_checkpoint", { handoff: "handoff" }, ctx);
+		expect(result.isError).toBeFalsy();
+		expect(result.details?.estRetainedTokens as number).toBeLessThan(20_000);
+		expect(result.details?.estSavedTokens as number).toBeGreaterThan(80_000);
+	});
+
+	test("D9 logs every required telemetry event", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-events-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 100_000, projection: LARGE_PROJECTION, sessionId: "events-session" });
+		api.emit("session_start", { reason: "session_start" }, ctx);
+		api.emit("session_tree", {}, ctx);
+		api.emit("session_compact", {}, ctx);
+		await callTool(api, "context_checkpoint", { handoff: "  " }, ctx);
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		api.emit("turn_end", { outcome: "aborted", entries: [] }, ctx);
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		api.emit(
+			"turn_end",
+			{ outcome: "completed", messageEntryId: "m1", entries: [{ type: "compaction", summary: "native", firstKeptEntryId: "n1" }] },
+			ctx,
+		);
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		api.emitTurnEnd({ outcome: "completed", messageEntryId: "m2", entries: [] }, ctx);
+		api.emit("turn_end", { outcome: "completed", entries: [] }, ctx);
+		api.emit("session_shutdown", {}, ctx);
+		const seen = new Set(logs(logDir).map((record) => record.event));
+		for (const name of [
+			"session_init",
+			"session_tree",
+			"session_shutdown",
+			"native_compaction",
+			"turn_metrics",
+			"checkpoint_rejected",
+			"checkpoint_queued",
+			"checkpoint_discarded",
+			"checkpoint_skipped",
+			"checkpoint_applied",
+			"post_checkpoint_turn",
+		]) {
+			expect(seen.has(name)).toBe(true);
+		}
+		const metrics = logs(logDir).filter((record) => record.event === "turn_metrics");
+		expect(metrics.every((record) => "effectiveCeiling" in record)).toBe(true);
+	});
+
+	test("R10 compaction draft from context-prune flows into herdr-on-compact turn_end", async () => {
+		const { createHerdrOnCompactExtension } = await import("../extensions/herdr-on-compact");
+		const api = install(mkdtempSync(join(tmpdir(), "cp-integration-")));
+		createHerdrOnCompactExtension({
+			env: { HERDR_ENV: "1" },
+			runHdLs: () => "w1 worker busy w1:p2",
+			readSkill: () => "SKILL BODY",
+		})(api as never);
+		const ctx = makeCtx({
+			tokens: 120_000,
+			projection: LARGE_PROJECTION,
+			branch: [{ type: "message", message: { role: "user", content: "read herdr-delegate/SKILL.md" } }],
+		});
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const result = api.emitTurnEnd(
+			{ outcome: "completed", messageEntryId: "msg-99", entries: [] },
+			ctx,
+		) as { entries: Array<Record<string, unknown>> };
+		expect(result.entries.length).toBe(2);
+		expect(result.entries[0]?.type).toBe("compaction");
+		expect(result.entries[0]?.firstKeptEntryId).toBe("msg-99");
+		expect(result.entries[1]?.type).toBe("custom_message");
+		expect(result.entries[1]?.customType).toBe("herdr-on-compact");
+	});
+
+	test("F4 rejects an 18k handoff at 80k when the retained turn doubles the handoff", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-double-")));
+		const ctx = makeCtx({ tokens: 80_007, projection: projection("p".repeat(300_000)) });
+		const result = await callTool(api, "context_checkpoint", { handoff: "x".repeat(72_000) }, ctx);
+		expect(result.isError).toBe(true);
+		expect(result.details?.reason).toBe("low_roi_checkpoint");
+		expect(result.details?.estRetainedTokens).toBe(48_000);
+		expect(result.details?.estSavedTokens).toBe(32_007);
+	});
+
+	test("F5 counts compactionSummary, branchSummary and bashExecution tokens like Pi", async () => {
+		const messages = (role: string) => [
+			{ role: "system", content: "s".repeat(400_000) },
+			{ role, summary: "c".repeat(136_000) },
+			{ role: "bashExecution", command: "b".repeat(40_000), output: "o".repeat(56_000), excludeFromContext: false },
+			{ role: "bashExecution", command: "b".repeat(40_000), output: "o".repeat(56_000), excludeFromContext: true },
+			{ role: "user", content: "u".repeat(96_000) },
+		];
+		for (const role of ["compactionSummary", "branchSummary"]) {
+			const api = install(mkdtempSync(join(tmpdir(), `cp-summary-${role}-`)));
+			const ctx = makeCtx({ tokens: 100_000, projection: [{ messages: messages(role) }] });
+			const result = await callTool(api, "context_checkpoint", { handoff: "h".repeat(4_000) }, ctx);
+			expect(result.isError).toBeFalsy();
+			expect(result.details?.estRetainedTokens).toBe(22_000);
+			expect(result.details?.estSavedTokens).toBe(78_000);
+		}
+	});
+
+	test("F4 skips a proposed checkpoint when a large toolResult survives the kept turn", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-kept-turn-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 100_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: "h".repeat(40_000) }, ctx);
+		const draft = api.emitTurnEnd(
+			{
+				outcome: "completed",
+				messageEntryId: "m1",
+				entries: [],
+				message: { role: "assistant", content: [] },
+				toolResults: [{ role: "toolResult", content: [{ type: "text", text: "z".repeat(200_000) }] }],
+			},
+			ctx,
+		);
+		expect(draft).toBeUndefined();
+		const skipped = logs(logDir).find((record) => record.event === "checkpoint_skipped");
+		expect(skipped?.reason).toBe("low_roi_at_turn_end");
+	});
+
+	test("F8 ignores an override registered for another provider", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-cross-provider-")));
+		api.setSettings({ compaction: { modelOverrides: { "anthropic/claude-sonnet-4": { reserveTokens: 240_000 } } } });
+		const patch = api.emit(
+			"tool_result",
+			{ toolName: "bash", content: [{ type: "text", text: "x" }] },
+			makeCtx({ tokens: 223_000, contextWindow: 500_000, modelId: "anthropic/claude-sonnet-4", modelProvider: "openrouter" }),
+		) as Record<string, unknown>;
+		expect(lastText(patch)).toBe("x\n[ctx: 223k/484k (46% of compact limit)]");
+	});
+
+	test("F9 does not log an uncommitted draft as applied", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-uncommitted-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		api.emit("turn_end", { outcome: "completed", messageEntryId: "m1", entries: [] }, ctx);
+		api.emit("message_end", { message: { role: "assistant", usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 10, cost: 0.2 } } }, ctx);
+		const records = logs(logDir);
+		expect(records.some((record) => record.event === "checkpoint_applied")).toBe(false);
+		expect(records.some((record) => record.event === "post_checkpoint_turn")).toBe(false);
+		expect(records.some((record) => record.event === "checkpoint_skipped" && record.reason === "uncommitted_at_turn_end")).toBe(true);
+	});
+
+	test("F9 confirms a committed draft before applied, post-turn telemetry and meter reset", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-committed-"));
+		const api = install(logDir);
+		const branch: Event[] = [];
+		const toolResult = (tokens: number) =>
+			api.emit(
+				"tool_result",
+				{ toolName: "bash", content: [{ type: "text", text: "x" }] },
+				makeCtx({ tokens, contextWindow: 500_000, branch }),
+			) as Record<string, unknown> | undefined;
+		expect(lastText(toolResult(223_000))).toContain("[ctx: 223k/484k");
+		expect(toolResult(224_000)).toBeUndefined();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const draft = api.emitTurnEnd({ outcome: "completed", messageEntryId: "m1", entries: [] }, ctx) as { entries: Event[] };
+		const details = (draft.entries[0]?.details ?? {}) as Record<string, unknown>;
+		const checkpointId = String(details.checkpointId);
+		expect(checkpointId).not.toBe("");
+		expect(branch.some((entry) => (entry.details as Record<string, unknown> | undefined)?.checkpointId === checkpointId)).toBe(true);
+		api.emit("message_end", { message: { role: "assistant", usage: { input: 10_000, cacheRead: 0, cacheWrite: 0, output: 20, cost: 0.5 } } }, ctx);
+		const records = logs(logDir);
+		const appliedIdx = records.findIndex((record) => record.event === "checkpoint_applied");
+		const postIdx = records.findIndex((record) => record.event === "post_checkpoint_turn");
+		expect(appliedIdx).toBeGreaterThan(-1);
+		expect(postIdx).toBeGreaterThan(appliedIdx);
+		expect(records[appliedIdx]?.checkpointId).toBe(checkpointId);
+		expect(lastText(toolResult(224_000))).toContain("[ctx: 224k/484k (46% of compact limit)");
+	});
+
+	test("F10 low-ROI rejection advises a shorter handoff or deferring", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-guidance-")));
+		const result = await callTool(api, "context_checkpoint", { handoff: "h".repeat(20_000) }, makeCtx({ tokens: 45_000 }));
+		expect(result.isError).toBe(true);
+		const text = (result.content as Array<{ text?: string }>)[0]?.text ?? "";
+		expect(text).toContain("Shorten the handoff or defer the checkpoint until more context has accumulated.");
+		expect(text).not.toContain("Include more completed work");
+	});
+
+	test("F2 herdr-on-compact loaded before context-prune injects on the next context", async () => {
+		const { createHerdrOnCompactExtension } = await import("../extensions/herdr-on-compact");
+		const api = createApi();
+		createHerdrOnCompactExtension({
+			env: { HERDR_ENV: "1" },
+			runHdLs: () => "w1 worker busy w1:p2",
+			readSkill: () => "SKILL BODY",
+		})(api as never);
+		createContextPruneExtension({ logDir: mkdtempSync(join(tmpdir(), "cp-load-order-")) })(api as never);
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		api.emitTurnEnd({ outcome: "completed", messageEntryId: "m1", entries: [] }, ctx);
+		const messages = [
+			{ role: "compactionSummary", summary: HANDOFF, timestamp: 1 },
+			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
+			{ role: "toolResult", content: [{ type: "text", text: "output" }] },
+		];
+		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "assistant", "toolResult"]);
+		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
+		expect(String(patched.messages[1]?.content)).toContain("SKILL BODY");
+		expect(api.sent.length).toBe(1);
+	});
+});
