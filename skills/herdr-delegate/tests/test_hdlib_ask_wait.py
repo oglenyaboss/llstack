@@ -1671,6 +1671,27 @@ def test_cmd_ask_skeptic_slot_skips_the_review_ledger(paths: Paths, fake: FakeHe
     assert not (paths.run_root / "reviews.jsonl").exists()
 
 
+def test_cmd_ask_advisor_skips_the_review_ledger(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake, "adv", role="advisor")
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, *[pi_reply("Advice.\nSTATUS: done")] * index)
+        return completed()
+
+    fake.prompt_handler = respond
+    assert "STATUS: done" in make_ask_call(paths, fake, "adv", "Advise on option A.")
+    assert "STATUS: done" in make_ask_call(paths, fake, "adv", "Advise on option B at HEAD.")
+    assert not state.exists("adv", "review-id")
+    assert not (paths.run_root / "reviews.jsonl").exists()
+
+
+def test_advisor_slot_keeps_the_readonly_check_refusal(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "adv", role="advisor")
+    with pytest.raises(HdError, match="not allowed for read-only role advisor"):
+        make_ask_call(paths, fake, "adv", "Advise on the fork.\nCheck: `true`")
+    assert fake.prompts == []
+
+
 def test_skeptic_slot_keeps_the_readonly_check_refusal(paths: Paths, fake: FakeHerdr) -> None:
     setup_agent(paths, fake, "sk", role="reviewer")
     state.write_slot("sk", "skeptic")

@@ -173,6 +173,7 @@ Experimental pieces live under `experimental/` folders while I test them in dail
 | worker | A fresh cheap-model agent that implements one brief. |
 | scout | A read-only agent that maps code and returns `path:line` facts. |
 | skeptic | A fresh strong-model agent that tries to disprove a spec before it is ready. |
+| advisor | An experimental read-only agent that compares options at an unresolved fork before the spec or brief is written. |
 | sidekick | A long-lived agent that runs tests, builds and stands, and reports a few numbers and a log path. |
 | brief | The task text: requirements, Scope, traps, acceptance cases and a Check command. |
 | Scope | The files a brief allows the executor to change. |

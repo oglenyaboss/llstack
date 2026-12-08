@@ -486,6 +486,29 @@ def test_zcode_roles(hd_env: HdEnv) -> None:
     assert "Bash Edit ApplyPatch" in research
 
 
+def test_zcode_advisor_role(hd_env: HdEnv) -> None:
+    zcode_setup(hd_env)
+    hd_env.write_config(
+        {
+            "default": {"harness": "zcode", "model": "local/base"},
+            "slots": {
+                "advisor": {
+                    "role": "advisor",
+                    "harness": "zcode",
+                    "model": "local/base",
+                    "fallback": [],
+                }
+            },
+        }
+    )
+    spawn(hd_env, "adv", "advisor")
+    tools = (zstate(hd_env, "adv") / "disallowed").read_text(encoding="utf-8")
+    assert "Agent Task AskUserQuestion EnterPlanMode ExitPlanMode" in tools
+    assert "ApplyPatch" in tools
+    assert "Edit" not in tools
+    assert " Bash " not in tools
+
+
 def test_zcode_reviewer_role(hd_env: HdEnv) -> None:
     """run_case zcode_reviewer_role (test_zcode.sh)."""
     zcode_setup(hd_env)

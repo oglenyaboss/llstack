@@ -244,7 +244,7 @@ def _resolve_bin() -> Path:
 
 
 def _disallowed(role: str) -> str:
-    if role in ("scout", "reviewer"):
+    if role in ("scout", "reviewer", "advisor"):
         return "Agent Task AskUserQuestion EnterPlanMode ExitPlanMode ApplyPatch"
     if role == "researcher":
         return "Agent Task AskUserQuestion EnterPlanMode ExitPlanMode Bash Edit ApplyPatch"

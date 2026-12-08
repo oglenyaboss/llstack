@@ -117,6 +117,22 @@ def claims_hook(env: HdEnv, first: str, next_text: str | None = None) -> None:
     )
 
 
+def configure_advisor(env: HdEnv) -> None:
+    env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {
+                "advisor": {
+                    "role": "advisor",
+                    "harness": "pi",
+                    "model": "prov/m1",
+                    "fallback": [],
+                }
+            },
+        }
+    )
+
+
 def setup_claims(env: HdEnv, first: str, next_text: str | None = None, role: str = "scout") -> None:
     (env.repo / "src" / "a.txt").write_text(
         "".join(f"l{index}\n" for index in range(1, 11)), encoding="utf-8"
@@ -1451,6 +1467,20 @@ def test_ask_claims_reviewer_absent(hd_env: HdEnv) -> None:
     assert hd_env.prompt_calls() == 2
 
 
+def test_ask_claims_advisor(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    setup_claims(
+        hd_env,
+        "### M1 wrong value\n`src/a.txt:2` — `l9`",
+        "`src/a.txt:9` — `l9`",
+        role="advisor",
+    )
+    answered = ask(hd_env, "w1", "Advise on src/a.txt.")
+    assert "--- autofix 1/2: claims: 1 not found" in answered.output
+    assert "--- claims: 1 cited, 0 not found" in answered.output
+    assert hd_env.prompt_calls() == 2
+
+
 def test_ask_claims_scout_needs_decision(hd_env: HdEnv) -> None:
     """run_case ask_claims_scout_needs_decision (test_ask.sh)."""
     (hd_env.repo / "src" / "a.txt").write_text(
@@ -1488,6 +1518,22 @@ def test_ask_scope_reviewer_without_scope(hd_env: HdEnv) -> None:
         "turn(session, 'STATUS: done')\n",
     )
     answered = ask(hd_env, "w1", "Review the change.")
+    assert "--- scope: 1 changed, 1 outside Scope" in answered.output
+    assert "src/a.txt" in answered.output
+    assert "--- autofix" not in answered.output
+    assert hd_env.prompt_calls() == 1
+
+
+def test_ask_scope_advisor_without_scope(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    spawn(hd_env, "adv", "advisor")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "Path('src/a.txt').write_text('changed\\n', encoding='utf-8')\n"
+        "turn(session, 'STATUS: done')\n",
+    )
+    answered = ask(hd_env, "adv", "Advise on the change.")
     assert "--- scope: 1 changed, 1 outside Scope" in answered.output
     assert "src/a.txt" in answered.output
     assert "--- autofix" not in answered.output
@@ -2022,6 +2068,33 @@ def test_brief_gate_readonly_check_rejected(hd_env: HdEnv) -> None:
     assert state(hd_env, "sk.role").exists()
     assert state(hd_env, "sk.check-exit").read_text(encoding="utf-8").strip() == "0"
     assert hd_env.prompt_calls() == 1
+
+
+def test_brief_gate_advisor_check_rejected(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    spawn(hd_env, "adv", "advisor")
+    rejected = hd_env.hd("ask", "adv", "Check: `true`")
+    assert rejected.returncode != 0
+    assert (
+        "Check: is not allowed for read-only role advisor; remove Check: from the brief"
+    ) in rejected.output
+    assert hd_env.prompt_calls() == 0
+    assert hd_env.state_entries("adv-*.brief") == []
+
+
+def test_brief_gate_advisor_check_followup(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    spawn(hd_env, "adv", "advisor")
+    done_hook(hd_env)
+    ask(hd_env, "adv", "Map the fork.")
+    assert hd_env.prompt_calls() == 1
+    follow = hd_env.hd("ask", "adv", "Follow-up.\nCheck: `true`")
+    assert follow.returncode != 0
+    assert (
+        "Check: is not allowed for read-only role advisor; remove Check: from the brief"
+    ) in follow.output
+    assert hd_env.prompt_calls() == 1
+    assert hd_env.state_entries("adv-02.brief") == []
 
 
 def test_brief_gate_readonly_check_followup(hd_env: HdEnv) -> None:
@@ -3301,6 +3374,16 @@ def test_ask_no_wait_startup_timeout_stays_failed_and_keeps_reservation(hd_env: 
     blocked = hd_env.hd("ask", "w2", "Q2", "--no-wait")
     assert blocked.returncode == 1
     assert "active ask" in blocked.output
+
+
+def test_advisor_slot_never_uses_the_review_ledger(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    review_done(hd_env)
+    spawn(hd_env, "adv", "advisor")
+    assert ask(hd_env, "adv", "Advice on the fork.").returncode == 0
+    assert ask(hd_env, "adv", "Same advice again at HEAD.").returncode == 0
+    assert not (hd_env.run_root / "reviews.jsonl").exists()
+    assert not hd_env.has_state("adv.review-id")
 
 
 def test_skeptic_slot_is_exempt_from_the_review_gate(hd_env: HdEnv) -> None:

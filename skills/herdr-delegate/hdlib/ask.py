@@ -23,7 +23,7 @@ from .zcode_iface import ZCodeAdapter
 DEFAULT_TIMEOUT_MS = 600000
 AUTOFIX_LIMIT = 2
 CODEX_DIALOG = re.compile(r"hooks? needs? review|trust this folder\?", re.IGNORECASE)
-READONLY_ROLES = ("reviewer", "scout")
+READONLY_ROLES = ("reviewer", "scout", "advisor")
 REPLY_SETTLE_DELAYS_S: tuple[float, ...] = (0.05, 0.1, 0.15, 0.2)
 
 

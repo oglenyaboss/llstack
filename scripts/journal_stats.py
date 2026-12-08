@@ -36,9 +36,11 @@ class Stats:
     reviewers: int
     sidekick: int
     researchers: int
+    advisors: int
     cheap: int
     strong_workers: int
     strong_reviewers: int
+    strong_advisors: int
     autofixed: int
     autofix_total: int
     decisions: int
@@ -109,9 +111,11 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
     reviewers = 0
     sidekick = 0
     researchers = 0
+    advisors = 0
     cheap = 0
     strong_workers = 0
     strong_reviewers = 0
+    strong_advisors = 0
     autofixed = 0
     autofix_total = 0
     decisions = 0
@@ -134,12 +138,16 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
             sidekick += 1
         elif role == "researcher":
             researchers += 1
+        elif role == "advisor":
+            advisors += 1
 
         if _is_strong(rec.get("model")):
             if role == "worker":
                 strong_workers += 1
             elif role == "reviewer":
                 strong_reviewers += 1
+            elif role == "advisor":
+                strong_advisors += 1
         else:
             cheap += 1
 
@@ -173,9 +181,11 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
         reviewers=reviewers,
         sidekick=sidekick,
         researchers=researchers,
+        advisors=advisors,
         cheap=cheap,
         strong_workers=strong_workers,
         strong_reviewers=strong_reviewers,
+        strong_advisors=strong_advisors,
         autofixed=autofixed,
         autofix_total=autofix_total,
         decisions=decisions,
@@ -196,11 +206,13 @@ def render(stats: Stats) -> str:
         (
             f"- **{stats.asks}** delegated tasks: {stats.workers} to workers, "
             f"{stats.scouts} to scouts, {stats.reviewers} to reviewers, "
-            f"{stats.sidekick} to the sidekick, {stats.researchers} to researchers."
+            f"{stats.sidekick} to the sidekick, {stats.researchers} to researchers, "
+            f"{stats.advisors} to advisors."
         ),
         (
             f"- **{cheap_pct}%** ran on cheap models. The rest ran on strong models: "
-            f"{stats.strong_workers} worker tasks and {stats.strong_reviewers} reviews."
+            f"{stats.strong_workers} worker tasks, {stats.strong_reviewers} reviews, "
+            f"and {stats.strong_advisors} advisor consults."
         ),
         (
             f'- **{stats.autofixed}** times a worker said "done" and a gate disagreed, '
