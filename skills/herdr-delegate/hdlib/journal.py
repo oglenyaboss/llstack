@@ -138,6 +138,8 @@ def journal_ask(
         "red_exit": _red_exit(directory, name),
         "submit_ts": _int_field(directory, name, "submit-ts"),
         "reply_ts": _int_field(directory, name, "reply-ts"),
+        "model_s": _int_field(directory, name, "model-s"),
+        "gates_s": _int_field(directory, name, "gates-s"),
         "gate_end_ts": int(moment.timestamp()),
         "provider_errors": _error_lines(directory, name, "provider-errors"),
     }

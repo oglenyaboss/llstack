@@ -564,6 +564,16 @@ def _window(text: str, start: int, end: int) -> str:
     return WHITESPACE.sub("", " ".join(lines[low - 1 : high]))
 
 
+def _quote_matches_window(window: str, quote: str) -> bool:
+    normalized = normalize_quote(quote)
+    if not window or not normalized:
+        return False
+    if normalized in window:
+        return True
+    stripped = normalized.rstrip(".,;:")
+    return len(stripped) >= 4 and stripped in window
+
+
 def _git_grep(string: str, cwd: str | Path) -> list[str]:
     completed = subprocess.run(
         ["git", "grep", "-n", "-I", "-F", "-z", "-e", string],
@@ -653,9 +663,7 @@ def _resolve_ref(cwd: str | Path, raw_path: str, quote: str, start: int, end: in
     if blob.returncode != 0:
         return "no such file"
     text = blob.stdout.decode("utf-8", errors="replace")
-    window = _window(text, start, end)
-    normalized = normalize_quote(quote)
-    if window and normalized in window:
+    if _quote_matches_window(_window(text, start, end), quote):
         return ""
     return "not within 3 lines"
 
@@ -665,8 +673,7 @@ def _quote_matches_file(cwd: str | Path, path: str, quote: str, start: int, end:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    window = _window(text, start, end)
-    return bool(window) and normalize_quote(quote) in window
+    return _quote_matches_window(_window(text, start, end), quote)
 
 
 def _resolve_citation(
