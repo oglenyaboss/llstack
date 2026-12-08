@@ -322,7 +322,7 @@ def run_scope(
             raise HdError("run_scope needs a scope or a run_dir and name")
         scope = [line for line in _read(directory, name, "scope").split("\n") if line]
     if directory is not None and name is not None and not scope:
-        if role in ("reviewer", "scout"):
+        if role in ("reviewer", "scout", "advisor"):
             if not changed:
                 return []
         else:

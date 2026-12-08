@@ -339,6 +339,16 @@ def test_config_slot_known() -> None:
     assert not config.slot_known({"slots": "custom"}, "custom")
 
 
+def test_config_advisor_slot_is_not_builtin(tmp_path: Path) -> None:
+    assert config.BUILTIN_SLOTS == ("sidekick", "worker", "scout", "reviewer", "researcher")
+    assert config.CODEX_ROLES == ("scout", "reviewer", "worker")
+    assert not config.slot_known({"slots": {}}, "advisor")
+    configured = {"slots": {"advisor": {"role": "advisor"}}}
+    assert config.slot_known(configured, "advisor")
+    resolved = config.resolve_slot(configured, "advisor", env={"HOME": str(tmp_path)})
+    assert resolved.role == "advisor"
+
+
 def test_config_resolve_slot_inherits_defaults_and_builtin_role(tmp_path: Path) -> None:
     cfg = {
         "default": {"harness": "pi", "model": "p/m1", "thinking": "low"},
@@ -428,6 +438,13 @@ def test_config_check_codex_role_rejects_researcher() -> None:
     config.check_codex_role("cfg.json", "w", "worker", "codex")
 
 
+def test_config_check_codex_role_rejects_advisor() -> None:
+    with pytest.raises(HdError, match="codex agents run as scout, reviewer or worker only"):
+        config.check_codex_role("cfg.json", "adv", "advisor", "codex")
+    config.check_codex_role("cfg.json", "adv", "advisor", "pi")
+    config.check_codex_role("cfg.json", "adv", "advisor", "zcode")
+
+
 @pytest.mark.parametrize(
     ("role", "tools"),
     [
@@ -435,6 +452,7 @@ def test_config_check_codex_role_rejects_researcher() -> None:
         ("worker", "read,grep,find,ls,bash,edit,write,tool_search,codemode"),
         ("scout", "read,grep,find,ls,bash,write,tool_search,codemode"),
         ("reviewer", "read,grep,find,ls,bash,write,tool_search,codemode"),
+        ("advisor", "read,grep,find,ls,bash,write,tool_search,codemode"),
         (
             "researcher",
             "read,write,web_search,fetch_content,get_search_content,tool_search",

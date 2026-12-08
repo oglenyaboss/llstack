@@ -76,7 +76,7 @@ def extract_scope_paths(brief: str) -> list[str]:
 
 
 def validate_readonly_brief(role: str, brief: str) -> None:
-    if role not in ("scout", "reviewer", "researcher"):
+    if role not in ("scout", "reviewer", "advisor", "researcher"):
         return
     if not any(CHECK_LINE.match(line) for line in brief.split("\n")):
         return

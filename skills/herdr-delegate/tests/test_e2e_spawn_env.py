@@ -52,6 +52,22 @@ def tools_argument(start_args: str) -> str:
     return match.group(1)
 
 
+def configure_advisor(env: HdEnv) -> None:
+    env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {
+                "advisor": {
+                    "role": "advisor",
+                    "harness": "pi",
+                    "model": "prov/m1",
+                    "fallback": [],
+                }
+            },
+        }
+    )
+
+
 def normalized_calls(env: HdEnv, *prefix: str, drop: tuple[str, ...] = ()) -> list[list[str]]:
     calls: list[list[str]] = []
     for call in env.calls_matching(*prefix):
@@ -647,6 +663,35 @@ def test_spawn_pi_tools_and_codemode_extension(hd_env: HdEnv, role: str, tools: 
     args = hd_env.start_args("w1")
     assert tools_argument(args) == tools
     assert "-e builtin:codemode" in args
+
+
+def test_spawn_advisor_requires_a_configured_slot(hd_env: HdEnv) -> None:
+    refused = hd_env.hd("spawn", "adv", "advisor")
+    assert refused.returncode != 0
+    assert "unknown slot advisor" in refused.output
+    assert not hd_env.has_state("adv.role")
+    assert_no_pane_calls(hd_env)
+
+
+def test_spawn_advisor_pi_without_extensions(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    spawned = hd_env.hd("spawn", "adv", "advisor")
+    assert spawned.returncode == 0, spawned.output
+    assert "spawned adv role=advisor" in spawned.output
+    args = hd_env.start_args("adv")
+    assert f"--append-system-prompt {SKILL / 'roles' / 'advisor.md'}" in args
+    assert tools_argument(args) == "read,grep,find,ls,bash,write,tool_search,codemode"
+    assert "-e builtin:codemode" in args
+    assert "web_search" not in args
+    assert "fetch_content" not in args
+    assert "-e /" not in args
+
+
+def test_spawn_advisor_codex_refused(hd_env: HdEnv) -> None:
+    configure_advisor(hd_env)
+    refused = hd_env.hd("spawn", "adv", "advisor", "--agent", "codex", "--model", "gpt-x")
+    assert refused.returncode == 1
+    assert "scout, reviewer or worker only" in refused.output
 
 
 def test_spawn_missing_cwd(hd_env: HdEnv) -> None:

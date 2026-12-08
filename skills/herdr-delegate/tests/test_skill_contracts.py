@@ -110,6 +110,80 @@ def test_skill_dir_copied(hd_env: HdEnv) -> None:
     assert str(hd_env.home / ".claude") not in args
 
 
+def test_skill_dir_copies_advisor_role(hd_env: HdEnv) -> None:
+    copy = copied_skill(hd_env.root / "elsewhere" / "advisor-skill")
+    hd_env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {
+                "advisor": {
+                    "role": "advisor",
+                    "harness": "pi",
+                    "model": "prov/m1",
+                    "fallback": [],
+                }
+            },
+        }
+    )
+    result = hd_env.hd("spawn", "adv", "advisor", executable=copy / "hd")
+    assert result.returncode == 0, result.output
+    assert "spawned adv role=advisor" in result.output
+    assert f"--append-system-prompt {copy / 'roles' / 'advisor.md'}" in hd_env.start_args("adv")
+
+
+def test_advisor_role_prompt_contract() -> None:
+    text = (SKILL / "roles" / "advisor.md").read_text(encoding="utf-8")
+    for fragment in (
+        "# Role: advisor",
+        "## Framing",
+        "## Options",
+        "## Recommendation",
+        "## Owner decisions",
+        "One clear path",
+        "STATUS: done",
+        "STATUS: needs_decision",
+        "ABSENT:",
+        "two-way",
+        "one-way",
+        "falsification",
+        "do nothing",
+        "never authorize",
+    ):
+        assert fragment in text, f"roles/advisor.md: missing {fragment}"
+
+
+def test_experimental_advisor_docs_contract() -> None:
+    addon = (SKILL / "experimental" / "advisor.md").read_text(encoding="utf-8")
+    for fragment in (
+        '"fallback": []',
+        "sidekick",
+        "skeptic",
+        "two failed",
+        "idea gate",
+        "STATUS",
+    ):
+        assert fragment in addon, f"experimental/advisor.md: missing {fragment}"
+    brief = (SKILL / "experimental" / "advisor-brief.md").read_text(encoding="utf-8")
+    for fragment in ("Inspect:", "Context:", "Goal:", "Constraints", "Fork:", "Option 0"):
+        assert fragment in brief, f"experimental/advisor-brief.md: missing {fragment}"
+    forbidden = [
+        line
+        for line in brief.splitlines()
+        if line.startswith("Check:") or line.startswith("Scope:")
+    ]
+    assert not forbidden, f"experimental/advisor-brief.md grants a Check or Scope: {forbidden}"
+
+
+def test_advisor_documented_in_skill_and_root_docs() -> None:
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert "`advisor`" in skill
+    root = SKILL.parents[1]
+    for name in ("README.md", "INSTALL.md"):
+        path = root / name
+        if path.is_file():
+            assert "advisor" in path.read_text(encoding="utf-8"), f"{path}: missing advisor"
+
+
 def test_skill_dir_through_symlink(hd_env: HdEnv) -> None:
     """run_case skill_dir_through_symlink (test_skill_paths.sh)."""
     link = hd_env.root / "linked-herdr-delegate"
