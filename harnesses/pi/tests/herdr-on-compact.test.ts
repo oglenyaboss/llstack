@@ -1,0 +1,208 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHerdrOnCompactExtension, findSkillDir, isLeadSession } from "../extensions/herdr-on-compact";
+
+type Event = Record<string, unknown>;
+type Ctx = Record<string, unknown>;
+type Handler = (event: Event, ctx: Ctx) => unknown;
+
+const SKILL = "# Herdr delegate\nUse hd to brief workers.";
+const ROSTER = "w1 worker busy w1:p2";
+
+function createApi() {
+	const handlers = new Map<string, Handler[]>();
+	const sent: Array<{ message: Record<string, unknown>; options: Record<string, unknown> }> = [];
+	const api = {
+		handlers,
+		sent,
+		on(name: string, handler: Handler) {
+			handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+		},
+		sendMessage(message: Record<string, unknown>, options: Record<string, unknown>) {
+			sent.push({ message, options });
+		},
+		emit(name: string, event: Event, ctx: Ctx) {
+			let result: unknown;
+			for (const handler of handlers.get(name) ?? []) {
+				const next = handler(event, ctx);
+				if (next !== undefined) result = next;
+			}
+			return result;
+		},
+	};
+	return api;
+}
+
+function makeCtx(entries: unknown[] = []) {
+	return {
+		sessionManager: {
+			getBranch: () => entries,
+			getEntries: () => entries,
+		},
+	};
+}
+
+function readEntry(path: string) {
+	return {
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", name: "read", arguments: { path } }],
+		},
+	};
+}
+
+function install(deps: Record<string, unknown>) {
+	const api = createApi();
+	createHerdrOnCompactExtension({
+		env: { HERDR_ENV: "1" },
+		readSkill: () => SKILL,
+		...deps,
+	})(api as never);
+	return api;
+}
+
+describe("herdr-on-compact", () => {
+	test("R1 HERDR_ENV off sends nothing even with a live roster", () => {
+		const api = install({ env: { HERDR_ENV: "" }, runHdLs: () => ROSTER });
+		api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")]));
+		expect(api.sent.length).toBe(0);
+	});
+
+	test("R1 subagent pane with empty hd ls and no Herdr history sends nothing", () => {
+		const api = install({ runHdLs: () => "" });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(0);
+	});
+
+	test("R2 active roster injects roster header, hd ls output and SKILL.md", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(1);
+		expect(api.sent[0]?.options).toEqual({ triggerTurn: false });
+		expect(api.sent[0]?.message).toEqual({
+			customType: "herdr-on-compact",
+			display: false,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+		});
+	});
+
+	test("R2 lead between waves injects idle header and SKILL.md", () => {
+		const api = install({ runHdLs: () => "" });
+		api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:\n\n")).toBe(true);
+		expect(content.endsWith(SKILL)).toBe(true);
+	});
+
+	test("R2 an existing herdr-on-compact entry marks the session as a lead session", () => {
+		expect(isLeadSession([{ type: "custom_message", customType: "herdr-on-compact", content: SKILL }])).toBe(true);
+		const api = install({ runHdLs: () => "" });
+		api.emit("session_compact", {}, makeCtx([{ type: "custom_message", customType: "herdr-on-compact", content: SKILL }]));
+		expect(api.sent.length).toBe(1);
+	});
+
+	test("R3 turn_end appends a hidden custom message after a compaction draft", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const result = api.emit(
+			"turn_end",
+			{
+				outcome: "completed",
+				entries: [{ type: "compaction", summary: "s", firstKeptEntryId: "m1" }],
+			},
+			makeCtx([readEntry("src/app.ts")]),
+		) as { entries: Record<string, unknown>[] };
+		expect(result.entries.length).toBe(2);
+		expect(result.entries[0]?.type).toBe("compaction");
+		expect(result.entries[1]).toEqual({
+			type: "custom_message",
+			customType: "herdr-on-compact",
+			display: false,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+		});
+	});
+
+	test("R3 turn_end is idempotent and skips non-completed outcomes", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const ctx = makeCtx([readEntry("src/app.ts")]);
+		expect(
+			api.emit(
+				"turn_end",
+				{
+					outcome: "completed",
+					entries: [
+						{ type: "compaction", summary: "s", firstKeptEntryId: "m1" },
+						{ type: "custom_message", customType: "herdr-on-compact", content: SKILL, display: false },
+					],
+				},
+				ctx,
+			),
+		).toBeUndefined();
+		expect(
+			api.emit(
+				"turn_end",
+				{ outcome: "aborted", entries: [{ type: "compaction", summary: "s", firstKeptEntryId: "m1" }] },
+				ctx,
+			),
+		).toBeUndefined();
+		expect(api.emit("turn_end", { outcome: "completed", entries: [] }, ctx)).toBeUndefined();
+	});
+
+	test("missing SKILL.md in an idle lead session emits nothing", () => {
+		const api = install({ runHdLs: () => "", readSkill: () => "" });
+		api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")]));
+		expect(api.sent.length).toBe(0);
+	});
+
+	test("turn_end with omitted outcome appends the hidden custom message", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const result = api.emit(
+			"turn_end",
+			{ entries: [{ type: "compaction", summary: "s", firstKeptEntryId: "m1" }] },
+			makeCtx([readEntry("src/app.ts")]),
+		) as { entries: Record<string, unknown>[] };
+		expect(result.entries.length).toBe(2);
+		expect(result.entries[1]?.type).toBe("custom_message");
+		expect(result.entries[1]?.customType).toBe("herdr-on-compact");
+	});
+
+	test("D3 resolves the first candidate directory containing SKILL.md", () => {
+		const root = mkdtempSync(join(tmpdir(), "herdr-skill-dir-"));
+		const missing = join(root, "missing");
+		const found = join(root, "found");
+		mkdirSync(found, { recursive: true });
+		writeFileSync(join(found, "SKILL.md"), SKILL);
+		expect(findSkillDir([missing, found])).toBe(found);
+		expect(findSkillDir([missing])).toBeNull();
+		expect(findSkillDir()).toBe(join(import.meta.dir, "../../../skills/herdr-delegate"));
+	});
+
+	test("R11 install and readme document herdr-on-compact and checkpoint-based context-prune", () => {
+		const root = join(import.meta.dir, "../../../");
+		const install = readFileSync(join(root, "harnesses/pi/INSTALL.md"), "utf8");
+		const section = install.split("## 3. Local extensions")[1]?.split("## 4.")[0] ?? "";
+		expect(section).toContain("herdr-on-compact.ts");
+		const readme = readFileSync(join(root, "README.md"), "utf8");
+		const extensionsRow = readme.split("\n").find((line) => line.includes("| [harnesses/pi/extensions]")) ?? "";
+		expect(extensionsRow).toContain("herdr-on-compact.ts");
+		expect(readme).toContain("checkpoint-based");
+	});
+
+	test("trap: hd ls ENOENT on a lead session still injects the idle banner", () => {
+		const api = install({
+			runHdLs: () => {
+				const error = new Error("ENOENT") as Error & { code: string };
+				error.code = "ENOENT";
+				throw error;
+			},
+		});
+		expect(() =>
+			api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")])),
+		).not.toThrow();
+		expect(api.sent.length).toBe(1);
+		expect((api.sent[0]?.message.content as string).startsWith("herdr-delegate: you are the lead (no agents currently running).")).toBe(true);
+	});
+});
