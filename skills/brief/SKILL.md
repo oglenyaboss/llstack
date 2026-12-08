@@ -38,7 +38,7 @@ Done when: exact command and expected output ("pnpm test slug → 13 passed"); t
 Check: `one shell command` proving Done when.
 ```
 
-A brief is an executable spec, not a summary: every Decision, Requirement, Trap, and Acceptance case gets its own line with concrete literals (UI strings, keys, status codes, payloads), never shorthand such as "tests for R1–Rn", and an existing test that blocks the change is named explicitly in `Context`, `Decisions`, and `Scope`. `Scope` stays one line of specific repo-relative paths in backticks, because `hd` reads that line; a directory only when the task owns the whole directory. When `Check:` runs a heavy full suite, add an optional `Red:` line with a backticked fast targeted test command (`Red:` `` `<command>` ``) for `hd`'s red gate (and worker iteration — full `Check:` runs once before `STATUS: done`), or `Red: skip` for behavior-preserving refactors.
+A brief is an executable spec, not a summary: every Decision, Requirement, Trap, and Acceptance case gets its own line with concrete literals (UI strings, keys, status codes, payloads), never shorthand such as "tests for R1–Rn", and an existing test that blocks the change is named explicitly in `Context`, `Decisions`, and `Scope`. `Scope` stays one line of specific repo-relative paths in backticks, because `hd` reads that line; a directory only when the task owns the whole directory. Use a fast targeted package/test/lint command (10–30 s) as `Check:` and a backticked new acceptance test as `Red:` for `hd`'s red gate and worker iteration; heavy repo-wide full-suite, integration, and build gates run once before the PR, not inside every intermediate worker's `Check:`: standalone installs run the configured command directly or through their executor, and Herdr users run it through `sk`. Use `Red: skip` for behavior-preserving refactors. Before submitting any brief, confirm every file authorized for edits in `Decisions`/`Requirements` is explicitly listed in `Scope:`.
 
 Done when an executor with zero context could carry out the brief without guessing.
 
@@ -46,7 +46,7 @@ Acceptance is TDD done in the brief: you pick the seam and the cases, the execut
 
 **Pointers over prose.** A fact that lives in a file reaches the brief as a pointer with "copy as is"; prose carries only what no file holds: decisions, deviations, traps. A retelling is a second source of truth, the executor follows the more concrete one, and every drift in your retelling ships as a defect.
 
-The executor gets right what the brief names and misses what it leaves out, so correctness lives in Traps and Acceptance: spend your code reading on finding the traps. A pointer "as in X" hands over X's behavior with its edge cases: check they fit this task. One task per brief. A task spanning more than a few files becomes sequential briefs, each verified before the next. Brief only from code and payloads you read in this session.
+The executor gets right what the brief names and misses what it leaves out, so correctness lives in Traps and Acceptance: spend your code reading on finding the traps. A pointer "as in X" hands over X's behavior with its edge cases: check they fit this task. One task per brief. Keep coupled slices in one worker; split only along disjoint seams into parallel worktrees. On strict-lint UI files, batch edits per logical block before running lint/typecheck. Brief only from code and payloads you read in this session.
 
 ## Verify
 

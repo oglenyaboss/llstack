@@ -980,6 +980,58 @@ def test_run_claims_refs_normalization_and_absents(tmp_path: Path) -> None:
     assert claims.details == ("  nosuchref:src/old.txt:1 `old1`: no such file",)
 
 
+def test_run_claims_trailing_punctuation_matches_local_and_git_ref(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "old.py").write_text("def old():\n    return old_value\n", encoding="utf-8")
+    commit(repo, "old")
+    (repo / "src" / "old.py").write_text("def old():\n    return changed\n", encoding="utf-8")
+    (repo / "src" / "code.py").write_text("def value():\n    return value\n", encoding="utf-8")
+    commit(repo, "new")
+    out = "- `src/code.py:2` — `return value.`\n- `HEAD~1:src/old.py:2` — `return old_value;`"
+    claims = verify.run_claims(out, cwd=repo)
+    assert (claims.cited, claims.bad) == (2, 0)
+
+
+def test_run_claims_trailing_punctuation_short_and_outside_window_rejected(
+    tmp_path: Path,
+) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "code.py").write_text(
+        "def foo():\n    return foo\n\n\n    return within_three\n    return outside_window\n",
+        encoding="utf-8",
+    )
+    within = verify.run_claims("- `src/code.py:2` — `within_three.`", cwd=repo)
+    assert (within.cited, within.bad) == (1, 0)
+    foo = verify.run_claims("- `src/code.py:2` — `foo.`", cwd=repo)
+    assert (foo.cited, foo.bad) == (1, 1)
+    assert foo.details == ("  src/code.py:2 `foo.`: not within 3 lines",)
+    outside = verify.run_claims("- `src/code.py:2` — `outside_window.`", cwd=repo)
+    assert (outside.cited, outside.bad) == (1, 1)
+    assert outside.details == ("  src/code.py:2 `outside_window.`: not within 3 lines",)
+    out = (
+        "- `src/code.py:2` — `foo.`\n"
+        "- `src/code.py:2` — `within_three.`\n"
+        "- `src/code.py:2` — `outside_window.`"
+    )
+    claims = verify.run_claims(out, cwd=repo)
+    assert (claims.cited, claims.bad) == (3, 2)
+    assert claims.details == (
+        "  src/code.py:2 `foo.`: not within 3 lines",
+        "  src/code.py:2 `outside_window.`: not within 3 lines",
+    )
+
+
+def test_run_claims_trailing_punctuation_only_quote_rejected(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "src" / "code.py").write_text("def value():\n    return value\n", encoding="utf-8")
+    claims = verify.run_claims("- `src/code.py:2` — `...`", cwd=repo)
+    assert (claims.cited, claims.bad) == (1, 1)
+    assert claims.details[0].endswith(": not within 3 lines")
+
+
 def test_claim_absent_matches_cap_at_ten(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
     (repo / "src").mkdir()
@@ -1320,6 +1372,32 @@ def test_journal_ask_records_timing_and_provider_errors(tmp_path: Path) -> None:
     (run_dir / "w1.provider-errors").write_text("legacy\ntwo\n", encoding="utf-8")
     legacy = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
     assert legacy["provider_errors"] == ["legacy", "two"]
+
+
+def test_journal_ask_records_exact_model_and_gate_seconds(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    (run_dir / "w1.submit-ts").write_text("1700000000\n", encoding="utf-8")
+    (run_dir / "w1.reply-ts").write_text("1700000045\n", encoding="utf-8")
+    (run_dir / "w1.model-s").write_text("42\n", encoding="utf-8")
+    (run_dir / "w1.gates-s").write_text("0\n", encoding="utf-8")
+    now = datetime.fromtimestamp(1700000060, tz=timezone.utc)
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
+    assert event["model_s"] == 42
+    assert event["gates_s"] == 0
+    assert event["submit_ts"] == 1700000000
+    assert event["reply_ts"] == 1700000045
+    assert event["gate_end_ts"] == 1700000060
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line == event
+    assert line["model_s"] == 42
+    assert line["gates_s"] == 0
+
+    (run_dir / "w1.model-s").unlink()
+    (run_dir / "w1.gates-s").unlink()
+    absent = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root, now=now)
+    assert absent["model_s"] is None
+    assert absent["gates_s"] is None
 
 
 def test_journal_ask_scout_claims_and_red_exit(tmp_path: Path) -> None:

@@ -1347,6 +1347,8 @@ def test_settle_ask_uses_session_reply_time_instead_of_wait_time(
     assert event["submit_ts"] == 100
     assert event["reply_ts"] == 105
     assert event["gate_end_ts"] == 160
+    assert event["model_s"] == 5
+    assert event["gates_s"] == 0
 
 
 def test_settle_ask_accumulates_model_and_gate_time_across_autofix(
@@ -1380,6 +1382,9 @@ def test_settle_ask_accumulates_model_and_gate_time_across_autofix(
     assert state.read_model_s("w1") == 10
     assert state.read_gates_s("w1") == 60
     assert state.read_turn_start("w1") is None
+    event = journal_events(paths)[-1]
+    assert event["model_s"] == 10
+    assert event["gates_s"] == 60
 
 
 def test_settle_ask_retry_excludes_idle_wait_before_redispatch(
