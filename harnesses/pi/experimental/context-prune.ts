@@ -299,8 +299,8 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				if (entry?.type !== "message") continue;
 				const msg = entry.message;
 				if (msg?.role !== "assistant") continue;
-				if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 				turns += 1;
+				if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 				const snap = parseUsage(msg);
 				if (snap) {
 					cost += snap.cost;

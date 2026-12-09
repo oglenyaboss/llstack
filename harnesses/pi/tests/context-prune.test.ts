@@ -634,6 +634,8 @@ describe("context-prune", () => {
 		const guidelines = (tool.promptGuidelines as string[]).join("\n");
 		expect(guidelines).not.toContain("once per turn");
 		expect(String(tool.description)).not.toContain("once per turn");
+		expect(String(tool.description)).toContain("[ctx: ...]");
+		expect(String(tool.description)).toContain("do not call on small contexts");
 		expect(guidelines).toContain("[ctx: ...]");
 		expect(guidelines).toContain("never again right after a checkpoint");
 		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION }));
@@ -665,9 +667,14 @@ describe("context-prune", () => {
 		api.emit("turn_end", { outcome: "completed", entries: [] }, ctx);
 		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
 		expect(queued.isError).toBeFalsy();
-		const newBranch = [assistantTurn(0.25), assistantTurn(0.25)];
+		const newBranch = [
+			assistantTurn(0.25),
+			{ type: "message", message: { role: "assistant", usage: { input: 90_000, cacheRead: 10_000, cacheWrite: 0, output: 100, cost: 0.25 } } },
+		];
 		const nextCtx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch: newBranch, sessionId: "tree-session" });
 		api.emit("session_tree", {}, nextCtx);
+		const patch = api.emit("tool_result", { toolName: "bash", content: [{ type: "text", text: "x" }] }, makeCtx({ tokens: null, contextWindow: 500_000, branch: newBranch, sessionId: "tree-session" })) as Record<string, unknown>;
+		expect(lastText(patch)).toContain("[ctx: 100k/484k");
 		const records = logs(logDir);
 		expect(records.some((record) => record.event === "checkpoint_discarded" && record.turnIndex === 6 && record.reason === "session_tree")).toBe(true);
 		const tree = records.find((record) => record.event === "session_tree");
@@ -678,6 +685,27 @@ describe("context-prune", () => {
 		const metrics = logs(logDir).filter((record) => record.event === "turn_metrics");
 		const last = metrics[metrics.length - 1];
 		expect(last?.turnIndex).toBe(3);
+		expect(last?.cumCost).toBe(0.5);
+	});
+
+	test("F1 session_tree back to a branch counts aborted assistant turns in restoredTurns", () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-f1-"));
+		const api = install(logDir);
+		const branch = [assistantTurn(0.25), assistantTurn(99, "aborted"), assistantTurn(0.25)];
+		const otherBranch = [assistantTurn(0.1)];
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch, sessionId: "f1-session" });
+		const otherCtx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch: otherBranch, sessionId: "f1-session" });
+		api.emit("session_start", { reason: "session_start" }, ctx);
+		api.emit("session_tree", {}, otherCtx);
+		api.emit("session_tree", {}, ctx);
+		const trees = logs(logDir).filter((record) => record.event === "session_tree");
+		const tree = trees[trees.length - 1];
+		expect(tree?.restoredTurns).toBe(3);
+		expect(tree?.restoredCost).toBe(0.5);
+		api.emit("turn_end", { outcome: "completed", entries: [], message: { role: "assistant", usage: { input: 400, cacheRead: 0, cacheWrite: 0, output: 100, cost: 0.25 } } }, ctx);
+		const metrics = logs(logDir).filter((record) => record.event === "turn_metrics");
+		const last = metrics[metrics.length - 1];
+		expect(last?.turnIndex).toBe(4);
 		expect(last?.cumCost).toBe(0.5);
 	});
 
