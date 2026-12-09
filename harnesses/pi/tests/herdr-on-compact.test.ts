@@ -326,4 +326,242 @@ describe("herdr-on-compact", () => {
 		expect(isLeadSession([toolResult])).toBe(true);
 		expect(isLeadSession([readFile])).toBe(true);
 	});
+
+	test("R1 codemode toolResult with JSON-escaped frontmatter is lead evidence", () => {
+		const lf = {
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "codemode",
+				content: [{ type: "text", text: '==> text 1/2 <==\n{"status":"fulfilled","value":"---\\nname: herdr-delegate\\ndescription: \\"Lead mode\\""}' }],
+			},
+		};
+		const crlf = {
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "codemode",
+				content: [{ type: "text", text: '{"status":"fulfilled","value":"---\\r\\nname: herdr-delegate\\r\\ndescription: x"}' }],
+			},
+		};
+		expect(isLeadSession([lf])).toBe(true);
+		expect(isLeadSession([crlf])).toBe(true);
+	});
+
+	test("R2 codemode tools.read of the skill is lead evidence", () => {
+		const entry = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'const p=await Promise.allSettled([tools.read({path:"/home/u/.agents/skills/herdr-delegate/SKILL.md",offset:null,limit:null})])' },
+					},
+				],
+			},
+		};
+		expect(isLeadSession([entry])).toBe(true);
+		const windows = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read_file({file_path:"C:\\\\skills\\\\herdr-delegate\\\\SKILL.md"})' } }],
+			},
+		};
+		expect(isLeadSession([windows])).toBe(true);
+		const singleQuoted = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: "await tools.read({path:'/x/herdr-delegate/SKILL.md'})" } }],
+			},
+		};
+		expect(isLeadSession([singleQuoted])).toBe(true);
+		const backtick = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read({path:`/x/herdr-delegate/SKILL.md`})' } }],
+			},
+		};
+		expect(isLeadSession([backtick])).toBe(true);
+	});
+
+	test("R3 codemode non-read and unrelated paths are not lead evidence", () => {
+		const bashOnly = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.bash({command:"git diff -- /skills/herdr-delegate/SKILL.md"})' } }],
+			},
+		};
+		const sibling = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await Promise.allSettled([tools.read({path:"src/a.ts"}), tools.bash({command:"/skills/herdr-delegate/SKILL.md"})])' },
+					},
+				],
+			},
+		};
+		const otherSkill = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read({path:"/skills/not-herdr-delegate/SKILL.md"})' } }],
+			},
+		};
+		expect(isLeadSession([bashOnly])).toBe(false);
+		expect(isLeadSession([sibling])).toBe(false);
+		expect(isLeadSession([otherSkill])).toBe(false);
+	});
+
+	test("Trap codemode toolResult without frontmatter is not lead evidence", () => {
+		const entry = {
+			type: "message",
+			message: { role: "toolResult", content: [{ type: "text", text: '{"output":"M skills/herdr-delegate/SKILL.md"}' }] },
+		};
+		expect(isLeadSession([entry])).toBe(false);
+	});
+
+	test("F1 codemode scanner ignores tool mentions inside strings and comments", () => {
+		const inBashString = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await tools.bash({command:\'rg "tools.read({path:\"/skills/herdr-delegate/SKILL.md\"})" tests/\'})' },
+					},
+				],
+			},
+		};
+		const inComment = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: '// tools.read({path:"/skills/herdr-delegate/SKILL.md"})\nawait tools.bash({command:"ls"})' } }],
+			},
+		};
+		const inBlockComment = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: '/* tools.read({path:"/skills/herdr-delegate/SKILL.md"}) */ await tools.bash({command:"ls"})' } }],
+			},
+		};
+		expect(isLeadSession([inBashString])).toBe(false);
+		expect(isLeadSession([inComment])).toBe(false);
+		expect(isLeadSession([inBlockComment])).toBe(false);
+	});
+
+	test("F4 codemode scanner rejects concatenated path values", () => {
+		const entry = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await tools.read({path:"/skills/herdr-delegate/SKILL.md" + ".bak"})' },
+					},
+				],
+			},
+		};
+		expect(isLeadSession([entry])).toBe(false);
+	});
+
+	test("F3 codemode scanner accepts quoted path and file_path keys", () => {
+		const doubleQuoted = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: "await tools.read({\"path\":\"/skills/herdr-delegate/SKILL.md\"})" } }],
+			},
+		};
+		const singleQuotedWindows = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: "await tools.read_file({'file_path':'C:\\\\skills\\\\herdr-delegate\\\\SKILL.md'})" },
+					},
+				],
+			},
+		};
+		const nestedBefore = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await tools.read({opts:{a:1}, path:"/x/herdr-delegate/SKILL.md"})' },
+					},
+				],
+			},
+		};
+		const interpolated = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read({path:`${dir}/herdr-delegate/SKILL.md`})' } }],
+			},
+		};
+		expect(isLeadSession([doubleQuoted])).toBe(true);
+		expect(isLeadSession([singleQuotedWindows])).toBe(true);
+		expect(isLeadSession([nestedBefore])).toBe(true);
+		expect(isLeadSession([interpolated])).toBe(false);
+	});
+
+	test("F2 escaped frontmatter in toolResult only counts for codemode", () => {
+		const entry = (text: string, toolName: string) => ({
+			type: "message",
+			message: { role: "toolResult", toolName, content: [{ type: "text", text }] },
+		});
+		const prose = 'Troubleshooting note: codemode returned {"value":"---\\nname: herdr-delegate\\n"}';
+		const jsonLine = '{"value":"---\\nname: herdr-delegate\\n"}';
+		const pretty = '==> text 1/1 <==\n{\n  "value": "---\\nname: herdr-delegate\\n"\n}';
+		expect(isLeadSession([entry(prose, "read")])).toBe(false);
+		expect(isLeadSession([entry(prose, "codemode")])).toBe(false);
+		expect(isLeadSession([entry(jsonLine, "read")])).toBe(false);
+		expect(isLeadSession([entry(jsonLine, "codemode")])).toBe(true);
+		expect(isLeadSession([entry(pretty, "codemode")])).toBe(true);
+	});
+
+	test("R4 codemode-only lead evidence injects herdr-on-compact on session_compact", () => {
+		const api = install({ runHdLs: () => "" });
+		const entry = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'const p=await Promise.allSettled([tools.read({path:"/home/u/.agents/skills/herdr-delegate/SKILL.md",offset:null,limit:null})])' },
+					},
+				],
+			},
+		};
+		api.emit("session_compact", {}, makeCtx([entry]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:\n\n")).toBe(true);
+		expect(content.endsWith(SKILL)).toBe(true);
+		expect(api.sent[0]?.message.customType).toBe("herdr-on-compact");
+	});
 });
