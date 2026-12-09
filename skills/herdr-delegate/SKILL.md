@@ -99,7 +99,7 @@ Medium runs one reviewer; High runs one strong reviewer by default (`review-a`).
 
 Three extensions of this skill live beside it, off by default and outside the review policy. None changes what the policy requires.
 
-- [experimental/ui.md](experimental/ui.md): an approved prototype as the spec for looks only, accepted by a computed-style diff (`experimental/style-diff.mjs`, Playwright from the project) or by `tmux` screen text for TUIs.
+- [experimental/ui.md](experimental/ui.md): prototyping the shipping `View` on a dev mock host alongside the production host (or retiring a disposable sketch once primitives exist), checked by project style lint, rendered acceptance cases, sidekick desktop/mobile edge checks, optional `experimental/style-diff.mjs`, or `tmux` screen text for TUIs.
 - [experimental/skeptic.md](experimental/skeptic.md): an independent reviewer in a fresh session attacks an accepted diff against the spec, never seeing your brief.
 - [experimental/advisor.md](experimental/advisor.md): a read-only idea gate before you commit to a spec or brief; compares genuinely different options and recommends one with a switch condition.
 

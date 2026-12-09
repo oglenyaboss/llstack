@@ -2,7 +2,7 @@ Goal: an independent code review of branch <BRANCH> against <BASE>, as a ranked 
 
 Context (read first):
 - Review pack: <path to review-pack.md from scripts/review_pack.py, or "none"> (read first; use tools only for targeted multi-hop checks beyond the pack).
-- Diff under review: `git diff <BASE>...HEAD`; `git log --oneline <BASE>..HEAD` for the commit story. <Generated files, fixtures, prototypes: name them here as "skim, do not review line by line".>
+- Diff under review: `git diff <BASE>...HEAD`; `git log --oneline <BASE>..HEAD` for the commit story. <Generated files, fixtures, disposable sketches: name them here as "skim, do not review line by line". Shipping UI `View` components and shared primitives are never skimmed — review them against the issue and project UI contract.>
 - Risk tier: <low/medium/high from the project's classifier, with the files that set it, or "none">. On high, spend the depth on those files first.
 - Spec / plan / prototype / issue: <paths or issue numbers, or "none">. The issue's decisions and acceptance criteria are the spec for A5.
 - Batch: <a table `issue → commit sha → acceptance criteria`, or "none">. For a batch, A5 runs per commit (`git show <sha>` against its issue), then check seams between commits in the whole diff (A1).
