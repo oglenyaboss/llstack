@@ -948,6 +948,39 @@ def test_note_journal(hd_env: HdEnv) -> None:
     ), entry["ts"]
 
 
+def test_friction_journal(hd_env: HdEnv) -> None:
+    """Record lead-side friction without an agent or a pane."""
+    result = hd_env.hd("friction", "brief gate rejected Removes")
+    assert result.returncode == 0, result.output
+    assert result.output.strip() == f"recorded friction in {hd_env.run_root / 'journal.jsonl'}"
+    entries = hd_env.journal_entries()
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["event"] == "friction"
+    assert entry["text"] == "brief gate rejected Removes"
+    assert entry["project"] == str(hd_env.repo)
+    assert "name" not in entry
+    assert re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}", entry["ts"]
+    ), entry["ts"]
+    assert_no_pane_calls(hd_env)
+
+
+def test_friction_requires_non_blank_text(hd_env: HdEnv) -> None:
+    for argv in (("friction",), ("friction", "  "), ("friction", "a", "b")):
+        result = hd_env.hd(*argv)
+        assert result.returncode == 2
+        assert "hd friction <text>" in result.output
+    assert not (hd_env.run_root / "journal.jsonl").exists()
+
+
+def test_friction_and_rejected_documentation() -> None:
+    delegate = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert 'hd friction "<what got in the way>"' in delegate
+    assert 'event: "rejected"' in delegate
+    assert "without an agent name" in delegate
+
+
 # --- fake CLI contract -----------------------------------------------------
 
 

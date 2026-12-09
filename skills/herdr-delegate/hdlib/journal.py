@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -147,6 +147,25 @@ def journal_ask(
     return event
 
 
+def journal_friction(
+    text: str,
+    *,
+    run_root: str | Path,
+    cwd: str | Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    root = Path(run_root)
+    resolved_cwd = Path.cwd() if cwd is None else cwd
+    event: dict[str, Any] = {
+        "event": "friction",
+        "ts": _timestamp(now),
+        "project": _project(str(resolved_cwd)),
+        "text": text,
+    }
+    _append(root / "journal.jsonl", event)
+    return event
+
+
 def journal_note(
     name: str,
     text: str,
@@ -172,6 +191,38 @@ def journal_note(
         "model": model,
         "brief": _brief(out),
         "text": text,
+    }
+    _append(root / "journal.jsonl", event)
+    return event
+
+
+def journal_rejected(
+    name: str,
+    kind: str,
+    reasons: Sequence[str],
+    *,
+    run_dir: str | Path,
+    run_root: str | Path | None = None,
+    role: str | None = None,
+    cwd: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    directory = Path(run_dir)
+    root = Path(run_root) if run_root is not None else directory.parent
+    resolved_cwd = cwd or _read(directory, name, "cwd") or str(Path.cwd())
+    resolved_role = role or _read(directory, name, "role", "unknown") or "unknown"
+    agent = _read(directory, name, "agent", "pi") or "pi"
+    model = _read(directory, name, "model", f"{agent} default") or f"{agent} default"
+    event: dict[str, Any] = {
+        "event": "rejected",
+        "ts": _timestamp(now),
+        "project": _project(resolved_cwd),
+        "name": name,
+        "role": resolved_role,
+        "agent": agent,
+        "model": model,
+        "kind": kind,
+        "reasons": [line.strip() for line in reasons if line.strip()],
     }
     _append(root / "journal.jsonl", event)
     return event

@@ -87,3 +87,9 @@ def cmd_ls(*, client: HerdrClient) -> str:
 def cmd_note(name: str, text: str) -> str:
     journal.journal_note(name, text, run_dir=environment.run_dir())
     return f"noted in {environment.run_root() / 'journal.jsonl'}"
+
+
+def cmd_friction(text: str) -> str:
+    run_root = environment.run_root()
+    journal.journal_friction(text, run_root=run_root)
+    return f"recorded friction in {run_root / 'journal.jsonl'}"

@@ -522,6 +522,126 @@ def test_cmd_ask_rejects_a_one_line_brief_before_any_dispatch(
     assert not state.exists("w1", "ask-start")
 
 
+def test_cmd_ask_logs_a_rejected_readonly_check(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "sc", role="scout")
+    with pytest.raises(HdError, match="Check: is not allowed for read-only role scout") as raised:
+        make_ask_call(paths, fake, "sc", "Check: `true`", "--no-wait")
+    assert fake.prompts == []
+    assert str(raised.value) == (
+        "Check: is not allowed for read-only role scout; remove Check: from the brief"
+    )
+    assert not state.exists("sc", "ask-start")
+    [event] = journal_events(paths)
+    assert event["event"] == "rejected"
+    assert event["kind"] == "readonly_check"
+    assert event["name"] == "sc"
+    assert event["role"] == "scout"
+    assert event["project"] == str(paths.repo)
+    assert event["reasons"] == [str(raised.value)]
+
+
+def test_cmd_ask_logs_a_rejected_worker_brief(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    brief_file = paths.tmp / "bad.md"
+    brief_file.write_text(
+        "Goal: x. Context: y. Decisions: z. Requirements: R1. Acceptance: a -> b."
+        " Scope: `src/`. Check: `true`\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(HdError, match="missing section"):
+        make_ask_call(paths, fake, "w1", f"@{brief_file}", "--no-wait")
+    assert fake.prompts == []
+    [event] = journal_events(paths)
+    assert event["event"] == "rejected"
+    assert event["kind"] == "worker_brief"
+    assert event["name"] == "w1"
+    assert event["role"] == "worker"
+    assert event["project"] == str(paths.repo)
+    assert "missing section(s) on their own line:" in event["reasons"][0]
+    assert all(reason != "Fix the brief per skills/brief/SKILL.md." for reason in event["reasons"])
+    assert all(reason == reason.strip() and reason for reason in event["reasons"])
+
+
+def test_cmd_ask_logs_a_rejected_tree_exclusivity(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    setup_agent(paths, fake, "w2")
+    state.write_ask_start("w2", int(time.time()))
+    with pytest.raises(HdError, match="active ask in") as raised:
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert fake.prompts == []
+    [event] = journal_events(paths)
+    assert event["event"] == "rejected"
+    assert event["kind"] == "tree_exclusivity"
+    assert event["name"] == "w1"
+    assert event["role"] == "worker"
+    assert event["project"] == str(paths.repo)
+    assert event["reasons"] == [str(raised.value)]
+    assert "w2 (worker)" in event["reasons"][0]
+
+
+def test_cmd_ask_logs_a_rejected_review_gate(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "rv", role="reviewer")
+    root = str(herdr.tree_root(paths.repo))
+    head = git(paths.repo, "rev-parse", "HEAD").strip()
+    branch = git(paths.repo, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
+    gates.record_review_ask(
+        "r0",
+        root,
+        branch,
+        head,
+        "prov/m1",
+        run_dir=paths.run_dir,
+        run_root=paths.run_root,
+    )
+    gates.record_review_done("r1", "prov/m1", run_root=paths.run_root)
+    refusal = gates.check_review_gate(
+        "rv",
+        root,
+        branch,
+        head,
+        "prov/m1",
+        run_root=paths.run_root,
+        alive=lambda target: True,
+    )
+    assert refusal is not None and "already reviewed" in refusal, (
+        root,
+        branch,
+        head,
+        (paths.run_root / "reviews.jsonl").read_text(encoding="utf-8"),
+    )
+    with pytest.raises(HdError, match="already reviewed") as raised:
+        make_ask_call(paths, fake, "rv", "Review HEAD.", "--no-wait")
+    assert fake.prompts == []
+    [event] = journal_events(paths)
+    assert event["event"] == "rejected"
+    assert event["kind"] == "review_gate"
+    assert event["name"] == "rv"
+    assert event["role"] == "reviewer"
+    assert event["project"] == str(paths.repo)
+    assert event["reasons"] == [str(raised.value)]
+    assert "model prov/m1 already reviewed" in event["reasons"][0]
+
+
+def test_cmd_ask_operational_aborts_do_not_log_rejected_events(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "rv", role="reviewer", status="working")
+    with pytest.raises(HdError, match="not ready for input"):
+        make_ask_call(paths, fake, "rv", "Review HEAD.", "--no-wait")
+    assert not (paths.run_root / "journal.jsonl").exists()
+
+    fake.agents[hd_env.target("rv")].status = "idle"
+
+    def busy(*_arguments: Any, **_kwargs: Any) -> gates.ReviewAsk:
+        raise HdError("review lock busy")
+
+    monkeypatch.setattr(gates, "record_review_ask", busy)
+    with pytest.raises(HdError, match="review lock busy"):
+        make_ask_call(paths, fake, "rv", "Review HEAD.", "--no-wait")
+    assert not (paths.run_root / "journal.jsonl").exists()
+    assert fake.prompts == []
+
+
 def _red_fixture(paths: Paths, name: str) -> Path:
     red = paths.run_dir / f"{name}.red"
     (red / "files" / "src").mkdir(parents=True)
