@@ -36,9 +36,10 @@ Medium gets one reviewer. High gets one strong reviewer by default; a second rev
 
 ```sh
 python3 <this skill's directory>/scripts/review_pack.py --base <base branch> --out /tmp/<run>/review-pack.md [--spec <path>]
+python3 <this skill's directory>/scripts/review_pack.py --base <base branch> --worktree --out /tmp/<run>/review-pack.md # pre-commit
 ```
 
-The pack bundles six fixed sections from the committed `<base>...HEAD` snapshot under hard line caps (risk & changed files, commits, recurring findings & spec, risk-ordered diff with `.diff.patch` spill over `--max-diff-lines`, external `git grep` impact map, and `*.md` doc-drift candidates) without generic repo docs or full source dumps. Give each reviewer [references/review-brief.md](references/review-brief.md), filled in with the pack path, and run it with whatever your client offers: a subagent, another agent CLI, or `herdr-delegate` reviewers (`hd spawn <name> reviewer`). Open 1–3 cited `file:line` per reviewer before trusting its findings, then merge them into one row per root cause: finding, severity, who found it, verified.
+The pack bundles six fixed sections from the committed `<base>...HEAD` snapshot under hard line caps (risk & changed files, commits, recurring findings & spec, risk-ordered diff with `.diff.patch` spill over `--max-diff-lines`, external `git grep` impact map, and `*.md` doc-drift candidates) without generic repo docs or full source dumps. Add `--worktree` before commits exist to pack staged, unstaged and non-ignored untracked changes against the merge base without mutating the real git index; omit it to keep the committed snapshot. When a verified `sk` test/build run already covers the change, name its output path in the review brief (`Verification already run:`) so reviewers reuse it instead of re-running full suites that already passed. Give each reviewer [references/review-brief.md](references/review-brief.md), filled in with the pack path, and run it with whatever your client offers: a subagent, another agent CLI, or `herdr-delegate` reviewers (`hd spawn <name> reviewer`). Open 1–3 cited `file:line` per reviewer before trusting its findings, then merge them into one row per root cause: finding, severity, who found it, verified.
 
 ## Act on the tier
 
