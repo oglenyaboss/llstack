@@ -11,8 +11,6 @@ const IDLE_HEADER = "herdr-delegate: you are the lead (no agents currently runni
 const SKILL_USER_BLOCK = /^<skill name="herdr-delegate"(?:\s|>)/;
 const SKILL_READ_PATH = /(?:^|[/\\])herdr-delegate[/\\]SKILL\.md$/;
 const SKILL_TOOL_RESULT = /^---\r?\nname:\s*herdr-delegate\r?\n/m;
-const SKILL_TOOL_RESULT_ESCAPED = /["']---(?:\\r)?\\nname:\s*herdr-delegate(?:\\r)?\\n/;
-const SKILL_CODEMODE_READ = /\btools\s*\.\s*(?:read_file|read)\s*\(\s*\{[^}]*?\b(?:path|file_path)\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])*?)\1/g;
 
 export interface HerdrOnCompactDeps {
 	env?: Record<string, string | undefined>;
@@ -48,12 +46,308 @@ function isExactReadArguments(value: unknown): boolean {
 	);
 }
 
+function isIdStart(ch: string): boolean {
+	return /[A-Za-z_$]/.test(ch);
+}
+
+function isIdChar(ch: string): boolean {
+	return /[A-Za-z0-9_$]/.test(ch);
+}
+
+function isQuote(ch: string | undefined): boolean {
+	return ch === "'" || ch === '"' || ch === "`";
+}
+
+function skipComment(code: string, i: number): number {
+	if (code[i + 1] === "/") {
+		const end = code.indexOf("\n", i + 2);
+		return end === -1 ? code.length : end;
+	}
+	const end = code.indexOf("*/", i + 2);
+	return end === -1 ? code.length : end + 2;
+}
+
+function skipWsAndComments(code: string, i: number): number {
+	for (;;) {
+		while (i < code.length && /\s/.test(code[i])) i++;
+		if (code[i] === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		return i;
+	}
+}
+
+function readIdentifier(code: string, i: number): { name: string; end: number } | null {
+	if (i >= code.length || !isIdStart(code[i])) return null;
+	let j = i + 1;
+	while (j < code.length && isIdChar(code[j])) j++;
+	return { name: code.slice(i, j), end: j };
+}
+
+function decodeEscape(code: string, i: number): { value: string; end: number } {
+	const n = code[i + 1] ?? "";
+	if (!n) return { value: "\\", end: i + 1 };
+	const controls: Record<string, number> = { n: 10, r: 13, t: 9, b: 8, f: 12, v: 11, 0: 0 };
+	if (n in controls) return { value: String.fromCharCode(controls[n]), end: i + 2 };
+	if (n === "x") {
+		const hex = code.slice(i + 2, i + 4);
+		if (/^[0-9a-fA-F]{2}$/.test(hex)) return { value: String.fromCharCode(parseInt(hex, 16)), end: i + 4 };
+	}
+	if (n === "u") {
+		if (code[i + 2] === "{") {
+			const close = code.indexOf("}", i + 3);
+			if (close !== -1) {
+				const hex = code.slice(i + 3, close);
+				if (/^[0-9a-fA-F]+$/.test(hex)) {
+					try {
+						return { value: String.fromCodePoint(parseInt(hex, 16)), end: close + 1 };
+					} catch {
+						return { value: "", end: close + 1 };
+					}
+				}
+			}
+		}
+		const hex = code.slice(i + 2, i + 6);
+		if (/^[0-9a-fA-F]{4}$/.test(hex)) return { value: String.fromCharCode(parseInt(hex, 16)), end: i + 6 };
+	}
+	return { value: n, end: i + 2 };
+}
+
+function skipInterpolation(code: string, i: number): number {
+	let depth = 1;
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		if (isQuote(ch)) {
+			const s = readString(code, i);
+			i = s ? s.end : i + 1;
+			continue;
+		}
+		if (ch === "{") depth++;
+		if (ch === "}") {
+			depth--;
+			i++;
+			if (depth === 0) return i;
+			continue;
+		}
+		i++;
+	}
+	return i;
+}
+
+function readString(code: string, start: number): { value: string; end: number; interpolated: boolean } | null {
+	const quote = code[start];
+	let i = start + 1;
+	let value = "";
+	let interpolated = false;
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "\\") {
+			const d = decodeEscape(code, i);
+			value += d.value;
+			i = d.end;
+			continue;
+		}
+		if (quote === "`" && ch === "$" && code[i + 1] === "{") {
+			interpolated = true;
+			i = skipInterpolation(code, i + 2);
+			continue;
+		}
+		if (ch === quote) return { value, end: i + 1, interpolated };
+		if (quote !== "`" && (code.charCodeAt(i) === 10 || code.charCodeAt(i) === 13)) return null;
+		value += ch;
+		i++;
+	}
+	return null;
+}
+
+function skipValue(code: string, i: number): number {
+	let depth = 0;
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		if (isQuote(ch)) {
+			const s = readString(code, i);
+			i = s ? s.end : i + 1;
+			continue;
+		}
+		if (ch === "{" || ch === "[" || ch === "(") depth++;
+		if (ch === "}" || ch === "]" || ch === ")") {
+			if (depth === 0) return i;
+			depth--;
+		}
+		if (ch === "," && depth === 0) return i;
+		i++;
+	}
+	return i;
+}
+
+function scanReadObject(code: string, start: number): { hit: boolean; end: number } {
+	let i = start + 1;
+	while (i < code.length) {
+		i = skipWsAndComments(code, i);
+		if (i >= code.length) break;
+		if (code[i] === "}") return { hit: false, end: i + 1 };
+		if (code[i] === ",") {
+			i++;
+			continue;
+		}
+		let key: string | null = null;
+		let keyEnd = i;
+		if (isQuote(code[i])) {
+			const s = readString(code, i);
+			if (!s) return { hit: false, end: i + 1 };
+			key = s.value;
+			keyEnd = s.end;
+		} else {
+			const id = readIdentifier(code, i);
+			if (id) {
+				key = id.name;
+				keyEnd = id.end;
+			}
+		}
+		if (key === null) {
+			const next = skipValue(code, i);
+			i = next > i ? next : i + 1;
+			continue;
+		}
+		let j = skipWsAndComments(code, keyEnd);
+		if (code[j] !== ":") {
+			const next = skipValue(code, j);
+			i = next > j ? next : j;
+			continue;
+		}
+		j = skipWsAndComments(code, j + 1);
+		if ((key === "path" || key === "file_path") && isQuote(code[j])) {
+			const s = readString(code, j);
+			if (s && !s.interpolated) {
+				const after = skipWsAndComments(code, s.end);
+				if (code[after] === "," || code[after] === "}") {
+					if (SKILL_READ_PATH.test(s.value)) return { hit: true, end: after };
+					i = after;
+					continue;
+				}
+			}
+			i = skipValue(code, j);
+			continue;
+		}
+		i = skipValue(code, j);
+	}
+	return { hit: false, end: i };
+}
+
 function isCodemodeSkillRead(value: unknown): boolean {
 	if (typeof value !== "string") return false;
-	SKILL_CODEMODE_READ.lastIndex = 0;
-	for (const match of value.matchAll(SKILL_CODEMODE_READ)) {
-		const raw = match[2] ?? "";
-		if (SKILL_READ_PATH.test(raw.replace(/\\([\\/])/g, "$1"))) return true;
+	const code = value;
+	let i = 0;
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) {
+			i = skipComment(code, i);
+			continue;
+		}
+		if (isQuote(ch)) {
+			const s = readString(code, i);
+			i = s ? s.end : i + 1;
+			continue;
+		}
+		if (isIdStart(ch)) {
+			const id = readIdentifier(code, i);
+			if (!id) {
+				i++;
+				continue;
+			}
+			if (id.name !== "tools") {
+				i = id.end;
+				continue;
+			}
+			if (i > 0 && /[A-Za-z0-9_$.]/.test(code[i - 1])) {
+				i = id.end;
+				continue;
+			}
+			let j = skipWsAndComments(code, id.end);
+			if (code[j] === "?" && code[j + 1] === ".") j += 2;
+			else if (code[j] === ".") j++;
+			else {
+				i = id.end;
+				continue;
+			}
+			j = skipWsAndComments(code, j);
+			const method = readIdentifier(code, j);
+			if (!method || (method.name !== "read" && method.name !== "read_file")) {
+				i = id.end;
+				continue;
+			}
+			j = skipWsAndComments(code, method.end);
+			if (code[j] !== "(") {
+				i = method.end;
+				continue;
+			}
+			j = skipWsAndComments(code, j + 1);
+			if (code[j] !== "{") {
+				i = j;
+				continue;
+			}
+			const obj = scanReadObject(code, j);
+			if (obj.hit) return true;
+			i = obj.end > j ? obj.end : j + 1;
+			continue;
+		}
+		i++;
+	}
+	return false;
+}
+
+function decodedHasSkill(value: unknown): boolean {
+	const stack: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
+	while (stack.length) {
+		const top = stack.pop();
+		if (!top) break;
+		const { value: current, depth } = top;
+		if (typeof current === "string") {
+			if (SKILL_TOOL_RESULT.test(current)) return true;
+			continue;
+		}
+		if (depth > 20 || !current || typeof current !== "object") continue;
+		if (Array.isArray(current)) {
+			for (const item of current) stack.push({ value: item, depth: depth + 1 });
+			continue;
+		}
+		for (const item of Object.values(current as Record<string, unknown>)) stack.push({ value: item, depth: depth + 1 });
+	}
+	return false;
+}
+
+function parseHasSkill(text: string): boolean {
+	try {
+		return decodedHasSkill(JSON.parse(text) as unknown);
+	} catch {
+		return false;
+	}
+}
+
+function hasCodemodeSkillResult(message: Record<string, unknown>): boolean {
+	if (message.toolName !== "codemode") return false;
+	for (const text of textParts(message.content)) {
+		if (!text.includes("herdr-delegate")) continue;
+		const lines = text.split(/\r?\n/);
+		for (let li = 0; li < lines.length; li++) {
+			const trimmed = lines[li].trim();
+			if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith('"')) {
+				if (parseHasSkill(trimmed)) return true;
+				if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+					const rest = lines.slice(li).join("\n").trim();
+					if (rest !== trimmed && parseHasSkill(rest)) return true;
+				}
+			}
+		}
 	}
 	return false;
 }
@@ -66,7 +360,7 @@ export function isLeadSession(entries: unknown[]): boolean {
 		const message = asRecord(item.message);
 		if (!message) continue;
 		if (message.role === "user" && hasTextMatch(message.content, SKILL_USER_BLOCK)) return true;
-		if (message.role === "toolResult" && (hasTextMatch(message.content, SKILL_TOOL_RESULT) || hasTextMatch(message.content, SKILL_TOOL_RESULT_ESCAPED))) return true;
+		if (message.role === "toolResult" && (hasTextMatch(message.content, SKILL_TOOL_RESULT) || hasCodemodeSkillResult(message))) return true;
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
 		for (const block of message.content) {
 			const part = asRecord(block);

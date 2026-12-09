@@ -332,6 +332,7 @@ describe("herdr-on-compact", () => {
 			type: "message",
 			message: {
 				role: "toolResult",
+				toolName: "codemode",
 				content: [{ type: "text", text: '==> text 1/2 <==\n{"status":"fulfilled","value":"---\\nname: herdr-delegate\\ndescription: \\"Lead mode\\""}' }],
 			},
 		};
@@ -339,6 +340,7 @@ describe("herdr-on-compact", () => {
 			type: "message",
 			message: {
 				role: "toolResult",
+				toolName: "codemode",
 				content: [{ type: "text", text: '{"status":"fulfilled","value":"---\\r\\nname: herdr-delegate\\r\\ndescription: x"}' }],
 			},
 		};
@@ -426,6 +428,118 @@ describe("herdr-on-compact", () => {
 			message: { role: "toolResult", content: [{ type: "text", text: '{"output":"M skills/herdr-delegate/SKILL.md"}' }] },
 		};
 		expect(isLeadSession([entry])).toBe(false);
+	});
+
+	test("F1 codemode scanner ignores tool mentions inside strings and comments", () => {
+		const inBashString = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await tools.bash({command:\'rg "tools.read({path:\"/skills/herdr-delegate/SKILL.md\"})" tests/\'})' },
+					},
+				],
+			},
+		};
+		const inComment = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: '// tools.read({path:"/skills/herdr-delegate/SKILL.md"})\nawait tools.bash({command:"ls"})' } }],
+			},
+		};
+		const inBlockComment = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: '/* tools.read({path:"/skills/herdr-delegate/SKILL.md"}) */ await tools.bash({command:"ls"})' } }],
+			},
+		};
+		expect(isLeadSession([inBashString])).toBe(false);
+		expect(isLeadSession([inComment])).toBe(false);
+		expect(isLeadSession([inBlockComment])).toBe(false);
+	});
+
+	test("F4 codemode scanner rejects concatenated path values", () => {
+		const entry = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await tools.read({path:"/skills/herdr-delegate/SKILL.md" + ".bak"})' },
+					},
+				],
+			},
+		};
+		expect(isLeadSession([entry])).toBe(false);
+	});
+
+	test("F3 codemode scanner accepts quoted path and file_path keys", () => {
+		const doubleQuoted = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: "await tools.read({\"path\":\"/skills/herdr-delegate/SKILL.md\"})" } }],
+			},
+		};
+		const singleQuotedWindows = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: "await tools.read_file({'file_path':'C:\\\\skills\\\\herdr-delegate\\\\SKILL.md'})" },
+					},
+				],
+			},
+		};
+		const nestedBefore = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await tools.read({opts:{a:1}, path:"/x/herdr-delegate/SKILL.md"})' },
+					},
+				],
+			},
+		};
+		const interpolated = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read({path:`${dir}/herdr-delegate/SKILL.md`})' } }],
+			},
+		};
+		expect(isLeadSession([doubleQuoted])).toBe(true);
+		expect(isLeadSession([singleQuotedWindows])).toBe(true);
+		expect(isLeadSession([nestedBefore])).toBe(true);
+		expect(isLeadSession([interpolated])).toBe(false);
+	});
+
+	test("F2 escaped frontmatter in toolResult only counts for codemode", () => {
+		const entry = (text: string, toolName: string) => ({
+			type: "message",
+			message: { role: "toolResult", toolName, content: [{ type: "text", text }] },
+		});
+		const prose = 'Troubleshooting note: codemode returned {"value":"---\\nname: herdr-delegate\\n"}';
+		const jsonLine = '{"value":"---\\nname: herdr-delegate\\n"}';
+		const pretty = '==> text 1/1 <==\n{\n  "value": "---\\nname: herdr-delegate\\n"\n}';
+		expect(isLeadSession([entry(prose, "read")])).toBe(false);
+		expect(isLeadSession([entry(prose, "codemode")])).toBe(false);
+		expect(isLeadSession([entry(jsonLine, "read")])).toBe(false);
+		expect(isLeadSession([entry(jsonLine, "codemode")])).toBe(true);
+		expect(isLeadSession([entry(pretty, "codemode")])).toBe(true);
 	});
 
 	test("R4 codemode-only lead evidence injects herdr-on-compact on session_compact", () => {
