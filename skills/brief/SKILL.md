@@ -52,7 +52,7 @@ The executor gets right what the brief names and misses what it leaves out, so c
 
 Every claim in the executor's report is unverified until you see its evidence. Done when:
 
-- you ran Check yourself and saw exit 0 and the expected output; the executor's own run is a claim, not evidence;
+- you ran Check yourself and saw exit 0 and the expected output, or verified a harness-run check gate (such as `hd`'s `--- check`); the executor's own run is a claim, not evidence;
 - the diff touches no file outside Scope;
 - you read the diff against the brief: every R has its hunk, every Acceptance case its passing test unchanged from the brief, every called API exists, every assumption the executor reports is one you would make.
 
