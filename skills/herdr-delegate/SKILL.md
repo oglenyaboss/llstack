@@ -9,7 +9,7 @@ You are the **lead**: you decide, brief, and verify; agents in Herdr panes execu
 
 Driver: `hd` in this skill's directory; the commands below call it `hd`. Run it bare for usage.
 
-Client launch-and-wait recipes before the first `hd ask`: Codex CLI (`functions.exec`) reads [clients/codex.md](clients/codex.md); `pi` (`pi-bg-bash` / `pi -p`) reads [clients/pi.md](clients/pi.md); Antigravity CLI and other clients launch through their shell tool, retain the background task handle, and wait for its completion message before handling step 4.
+Client launch-and-wait recipes before the first `hd ask`: Codex CLI (`functions.exec`) reads [clients/codex.md](clients/codex.md); `pi` (`pi-bg-bash` / `pi -p`) reads [clients/pi.md](clients/pi.md); Antigravity CLI and other clients launch through their shell tool, handle foreground results directly, and when a call continues in the background retain its task handle and use its completion notification or wait operation before handling step 4.
 
 ## Who does what
 
