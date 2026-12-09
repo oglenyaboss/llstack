@@ -15,6 +15,7 @@ Exit codes: 0 on success, 1 on runtime/git errors, 2 on usage errors.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import os
 import re
@@ -310,6 +311,17 @@ def _worktree_index_env(root: Path) -> Iterator[dict[str, str]]:
         filtered = [path for path in untracked.split(b"\0") if path]
         filtered = [path for path in filtered if _embedded_has_head(root, path)]
         if filtered:
+            add_env = {
+                key: value
+                for key, value in env.items()
+                if key
+                not in (
+                    "GIT_GLOB_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS",
+                    "GIT_ICASE_PATHSPECS",
+                    "GIT_LITERAL_PATHSPECS",
+                )
+            }
             _git_bytes(
                 [
                     "--literal-pathspecs",
@@ -320,7 +332,7 @@ def _worktree_index_env(root: Path) -> Iterator[dict[str, str]]:
                     "--pathspec-file-nul",
                 ],
                 root,
-                env=env,
+                env=add_env,
                 input_data=b"\0".join(filtered) + b"\0",
             )
             if real_stat is not None:
@@ -332,8 +344,23 @@ def _embedded_has_head(root: Path, rel_path: bytes) -> bool:
     if not rel_path.endswith(b"/"):
         return True
     nested = root / os.fsdecode(rel_path)
+    nested_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+        )
+    }
     try:
-        output = _git_bytes(["rev-parse", "--verify", "-q", "HEAD"], nested, allow_one=True)
+        output = _git_bytes(
+            ["rev-parse", "--verify", "-q", "HEAD"], nested, allow_one=True, env=nested_env
+        )
     except GitError:
         return False
     return bool(output.strip())
@@ -344,42 +371,38 @@ def _read_worktree_file(root: Path, rel_path: str) -> bytes | None:
     parts = rel.parts
     if not parts or rel.is_absolute() or any(part == ".." for part in parts):
         return None
-    try:
-        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return None
-    try:
-        for part in parts[:-1]:
-            try:
-                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError:
-                return None
-            os.close(dir_fd)
-            dir_fd = next_fd
+    cur = root
+    for part in parts[:-1]:
+        cur = cur / part
         try:
-            file_fd = os.open(
-                parts[-1],
-                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
-                dir_fd=dir_fd,
-            )
-        except OSError:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
             return None
-        try:
-            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-                return None
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(file_fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        except OSError:
+        except OSError as error:
+            raise RuntimeError(f"cannot read {rel_path}: {error}") from error
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             return None
-        finally:
-            os.close(file_fd)
+    leaf = cur / parts[-1]
+    try:
+        file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None
+        raise RuntimeError(f"cannot read {rel_path}: {error}") from error
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(file_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as error:
+        raise RuntimeError(f"cannot read {rel_path}: {error}") from error
     finally:
-        os.close(dir_fd)
+        os.close(file_fd)
 
 
 def _read_head_blob(root: Path, rel_path: str) -> bytes | None:
@@ -1038,7 +1061,7 @@ def main() -> None:
         worktree_dirty = False
         if options.worktree:
             worktree_dirty = bool(
-                _git_bytes(["diff", "--name-only", "HEAD", "--"], root, env=git_env).strip()
+                _git_bytes(["diff", "--name-only", "-z", "HEAD", "--"], root, env=git_env)
             )
         out_path = _resolve_output(cwd, options.out) if options.out is not None else None
         changed: set[str] = set()

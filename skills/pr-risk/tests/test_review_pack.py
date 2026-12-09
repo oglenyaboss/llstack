@@ -1194,3 +1194,79 @@ def test_worktree_r5_clean_tree_omits_working_tree_note(tmp_path: Path) -> None:
     sec2 = section(result.stdout, 2)
     assert "committed change" in sec2
     assert "(includes working tree changes)" not in sec2
+
+
+def test_worktree_permission_searchable_dir_tiers_applied(tmp_path: Path) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root ignores permission bits")
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "committed change")
+    github = repo / ".github"
+    os.chmod(github, 0o111)
+    try:
+        result = run_cli(["--base", "main", "--worktree"], repo)
+    finally:
+        os.chmod(github, 0o755)
+    assert result.returncode == 0, result.stderr
+    assert "Tier: high" in section(result.stdout, 1)
+
+
+def test_worktree_permission_unreadable_tiers_fails_loudly(tmp_path: Path) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root ignores permission bits")
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "committed change")
+    tiers_path = repo / ".github" / "risk-tiers.yml"
+    os.chmod(tiers_path, 0o000)
+    try:
+        result = run_cli(["--base", "main", "--worktree"], repo)
+    finally:
+        os.chmod(tiers_path, 0o644)
+    assert result.returncode == 1
+    assert "cannot read .github/risk-tiers.yml" in result.stderr
+    assert "unclassified" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"GIT_GLOB_PATHSPECS": "1"}, {"GIT_ICASE_PATHSPECS": "1"}],
+)
+def test_worktree_r3_inherited_pathspec_env_vars(tmp_path: Path, extra: Mapping[str, str]) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    (repo / "normal.py").write_text("NEW = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo, extra=extra)
+    assert result.returncode == 0, result.stderr
+    assert "- `normal.py`" in section(result.stdout, 1)
+
+
+def test_worktree_r4_outer_git_env_does_not_spoof_unborn_nested_head(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    inner = repo / "inner"
+    inner.mkdir()
+    git(inner, "init", "-q", "-b", "main")
+    (inner / "file.txt").write_text("x\n", encoding="utf-8")
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    result = run_cli(
+        ["--base", "main", "--worktree"],
+        repo,
+        extra={"GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "- `src/app.py`" in section(result.stdout, 1)
+    assert "- `inner`" not in section(result.stdout, 1)
+
+
+def test_worktree_r5_whitespace_filename_marks_working_tree_dirty(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "committed change")
+    (repo / " ").write_text("SPACE = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    sec2 = section(result.stdout, 2)
+    assert "committed change" in sec2
+    assert "(includes working tree changes)" in sec2
