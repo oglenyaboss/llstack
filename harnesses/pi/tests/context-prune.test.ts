@@ -194,7 +194,7 @@ describe("context-prune", () => {
 
 	test("R5 rejects a second checkpoint in the same turn", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-dup-")));
-		const ctx = makeCtx();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
 		expect((await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx)).isError).toBeFalsy();
 		const second = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
 		expect(second.isError).toBe(true);
@@ -233,14 +233,14 @@ describe("context-prune", () => {
 
 	test("R7 discards queued checkpoint on aborted outcome", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-abort-")));
-		const ctx = makeCtx();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
 		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
 		expect(api.emit("turn_end", { outcome: "aborted", messageEntryId: "m1", entries: [] }, ctx)).toBeUndefined();
 	});
 
 	test("R7 discards queued checkpoint on stopReason length", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-length-")));
-		const ctx = makeCtx();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
 		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
 		expect(
 			api.emit(
@@ -253,7 +253,7 @@ describe("context-prune", () => {
 
 	test("R7 skips queued checkpoint when a compaction draft is already present", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-prior-")));
-		const ctx = makeCtx();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
 		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
 		expect(
 			api.emit(
@@ -266,7 +266,7 @@ describe("context-prune", () => {
 
 	test("R7 skips queued checkpoint when messageEntryId is missing", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-noid-")));
-		const ctx = makeCtx();
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
 		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
 		expect(api.emit("turn_end", { outcome: "completed", entries: [] }, ctx)).toBeUndefined();
 	});
@@ -497,23 +497,24 @@ describe("context-prune", () => {
 			{ role, summary: "c".repeat(136_000) },
 			{ role: "bashExecution", command: "b".repeat(40_000), output: "o".repeat(56_000), excludeFromContext: false },
 			{ role: "bashExecution", command: "b".repeat(40_000), output: "o".repeat(56_000), excludeFromContext: true },
-			{ role: "user", content: "u".repeat(96_000) },
+			{ role: "user", content: "u".repeat(176_000) },
 		];
 		for (const role of ["compactionSummary", "branchSummary"]) {
 			const api = install(mkdtempSync(join(tmpdir(), `cp-summary-${role}-`)));
-			const ctx = makeCtx({ tokens: 100_000, projection: [{ messages: messages(role) }] });
+			const ctx = makeCtx({ tokens: 120_000, projection: [{ messages: messages(role) }] });
 			const result = await callTool(api, "context_checkpoint", { handoff: "h".repeat(4_000) }, ctx);
 			expect(result.isError).toBeFalsy();
 			expect(result.details?.estRetainedTokens).toBe(22_000);
-			expect(result.details?.estSavedTokens).toBe(78_000);
+			expect(result.details?.estSavedTokens).toBe(98_000);
 		}
 	});
 
 	test("F4 skips a proposed checkpoint when a large toolResult survives the kept turn", async () => {
 		const logDir = mkdtempSync(join(tmpdir(), "cp-kept-turn-"));
 		const api = install(logDir);
-		const ctx = makeCtx({ tokens: 100_000, projection: LARGE_PROJECTION });
-		await callTool(api, "context_checkpoint", { handoff: "h".repeat(40_000) }, ctx);
+		const ctx = makeCtx({ tokens: 140_000, projection: LARGE_PROJECTION });
+		const queued = await callTool(api, "context_checkpoint", { handoff: "h".repeat(40_000) }, ctx);
+		expect(queued.isError).toBeFalsy();
 		const draft = api.emitTurnEnd(
 			{
 				outcome: "completed",
@@ -613,5 +614,114 @@ describe("context-prune", () => {
 		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
 		expect(String(patched.messages[1]?.content)).toContain("SKILL BODY");
 		expect(api.sent.length).toBe(1);
+	});
+
+	test("R1 rejects a checkpoint saving ~71k tokens and queues one saving >=80k", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r1-")));
+		const low = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 85_000, projection: projection("p".repeat(340_000)) }));
+		expect(low.isError).toBe(true);
+		expect(low.details?.reason).toBe("low_roi_checkpoint");
+		expect(low.details?.estSavedTokens).toBe(70_990);
+		const high = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 100_000, projection: projection("p".repeat(400_000)) }));
+		expect(high.isError).toBeUndefined();
+		expect(high.details?.ok).toBe(true);
+		expect(high.details?.estSavedTokens).toBe(85_990);
+	});
+
+	test("R2 tool guidance gates on high context and queued result bars a repeat call", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r2-")));
+		const tool = api.tools.get("context_checkpoint") ?? {};
+		const guidelines = (tool.promptGuidelines as string[]).join("\n");
+		expect(guidelines).not.toContain("once per turn");
+		expect(String(tool.description)).not.toContain("once per turn");
+		expect(String(tool.description)).toContain("[ctx: ...]");
+		expect(String(tool.description)).toContain("do not call on small contexts");
+		expect(guidelines).toContain("[ctx: ...]");
+		expect(guidelines).toContain("never again right after a checkpoint");
+		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION }));
+		const text = (queued.content as Array<{ text?: string }>)[0]?.text ?? "";
+		expect(text).toContain("Do not call context_checkpoint again on the next turn.");
+	});
+
+	test("R3 discards a queued checkpoint on stopReason error and aborted", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-r3-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		for (const stopReason of ["error", "aborted"]) {
+			const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+			expect(queued.isError).toBeFalsy();
+			const result = api.emit("turn_end", { outcome: "completed", message: { role: "assistant", stopReason }, messageEntryId: "m1", entries: [] }, ctx);
+			expect(result).toBeUndefined();
+		}
+		const discarded = logs(logDir).filter((record) => record.event === "checkpoint_discarded");
+		expect(discarded.some((record) => record.reason === "stop_reason_error")).toBe(true);
+		expect(discarded.some((record) => record.reason === "stop_reason_aborted")).toBe(true);
+	});
+
+	test("R4 session_tree restores counters and discards a pending checkpoint", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-r4-"));
+		const api = install(logDir);
+		const branch = Array.from({ length: 5 }, () => assistantTurn(0.1));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch, sessionId: "tree-session" });
+		api.emit("session_start", { reason: "session_start" }, ctx);
+		api.emit("turn_end", { outcome: "completed", entries: [] }, ctx);
+		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(queued.isError).toBeFalsy();
+		const newBranch = [
+			assistantTurn(0.25),
+			{ type: "message", message: { role: "assistant", usage: { input: 90_000, cacheRead: 10_000, cacheWrite: 0, output: 100, cost: 0.25 } } },
+		];
+		const nextCtx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch: newBranch, sessionId: "tree-session" });
+		api.emit("session_tree", {}, nextCtx);
+		const patch = api.emit("tool_result", { toolName: "bash", content: [{ type: "text", text: "x" }] }, makeCtx({ tokens: null, contextWindow: 500_000, branch: newBranch, sessionId: "tree-session" })) as Record<string, unknown>;
+		expect(lastText(patch)).toContain("[ctx: 100k/484k");
+		const records = logs(logDir);
+		expect(records.some((record) => record.event === "checkpoint_discarded" && record.turnIndex === 6 && record.reason === "session_tree")).toBe(true);
+		const tree = records.find((record) => record.event === "session_tree");
+		expect(tree?.turnIndex).toBe(2);
+		expect(tree?.restoredTurns).toBe(2);
+		expect(tree?.restoredCost).toBe(0.5);
+		api.emit("turn_end", { outcome: "completed", entries: [], message: { role: "assistant", usage: { input: 400, cacheRead: 0, cacheWrite: 0, output: 100, cost: 0.25 } } }, nextCtx);
+		const metrics = logs(logDir).filter((record) => record.event === "turn_metrics");
+		const last = metrics[metrics.length - 1];
+		expect(last?.turnIndex).toBe(3);
+		expect(last?.cumCost).toBe(0.5);
+	});
+
+	test("F1 session_tree back to a branch counts aborted assistant turns in restoredTurns", () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-f1-"));
+		const api = install(logDir);
+		const branch = [assistantTurn(0.25), assistantTurn(99, "aborted"), assistantTurn(0.25)];
+		const otherBranch = [assistantTurn(0.1)];
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch, sessionId: "f1-session" });
+		const otherCtx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, branch: otherBranch, sessionId: "f1-session" });
+		api.emit("session_start", { reason: "session_start" }, ctx);
+		api.emit("session_tree", {}, otherCtx);
+		api.emit("session_tree", {}, ctx);
+		const trees = logs(logDir).filter((record) => record.event === "session_tree");
+		const tree = trees[trees.length - 1];
+		expect(tree?.restoredTurns).toBe(3);
+		expect(tree?.restoredCost).toBe(0.5);
+		api.emit("turn_end", { outcome: "completed", entries: [], message: { role: "assistant", usage: { input: 400, cacheRead: 0, cacheWrite: 0, output: 100, cost: 0.25 } } }, ctx);
+		const metrics = logs(logDir).filter((record) => record.event === "turn_metrics");
+		const last = metrics[metrics.length - 1];
+		expect(last?.turnIndex).toBe(4);
+		expect(last?.cumCost).toBe(0.5);
+	});
+
+	test("R5 session_compact discards a pending checkpoint and stays quiet without one", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-r5-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION, sessionId: "compact-session" });
+		api.emit("session_compact", {}, ctx);
+		let records = logs(logDir);
+		expect(records.some((record) => record.event === "native_compaction")).toBe(true);
+		expect(records.filter((record) => record.event === "checkpoint_discarded").length).toBe(0);
+		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(queued.isError).toBeFalsy();
+		api.emit("session_compact", {}, ctx);
+		records = logs(logDir);
+		expect(records.some((record) => record.event === "checkpoint_discarded" && record.reason === "native_compaction")).toBe(true);
+		expect(records.filter((record) => record.event === "native_compaction").length).toBe(2);
 	});
 });

@@ -63,7 +63,7 @@ export interface ContextPruneDeps {
 
 const DEFAULT_LOG_DIR = join(homedir(), ".pi", "agent", "context-prune-logs");
 const DEFAULT_RESERVE_TOKENS = 16_384;
-const MIN_SAVED_TOKENS = 40_000;
+const MIN_SAVED_TOKENS = 80_000;
 const MAX_RETAINED_TO_SAVED_RATIO = 0.85;
 const MIN_BASE_OVERHEAD_TOKENS = 10_000;
 const MAX_BASE_OVERHEAD_TOKENS = 40_000;
@@ -299,8 +299,8 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				if (entry?.type !== "message") continue;
 				const msg = entry.message;
 				if (msg?.role !== "assistant") continue;
-				if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 				turns += 1;
+				if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 				const snap = parseUsage(msg);
 				if (snap) {
 					cost += snap.cost;
@@ -385,7 +385,17 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 		});
 
 		pi.on("session_tree", (_event, ctx) => {
-			lastUsage = null;
+			if (pendingCheckpoint) {
+				writeLog("checkpoint_discarded", {
+					turnIndex: turnCounter,
+					reason: "session_tree",
+					handoff: pendingCheckpoint.handoff,
+				});
+			}
+			const restored = restoreSessionCounters(ctx);
+			turnCounter = restored.turns;
+			cumCost = restored.cost;
+			lastUsage = restored.usage;
 			pendingCheckpoint = null;
 			proposedCheckpoint = null;
 			lastApplied = null;
@@ -394,6 +404,8 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				turnIndex: turnCounter,
 				leafId: ctx.sessionManager.getLeafId?.() ?? null,
 				model: ctx.model?.id ?? null,
+				restoredTurns: turnCounter,
+				restoredCost: Math.round(cumCost * 10000) / 10000,
 			});
 		});
 
@@ -410,6 +422,13 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 		});
 
 		pi.on("session_compact", (event, ctx) => {
+			if (pendingCheckpoint) {
+				writeLog("checkpoint_discarded", {
+					turnIndex: turnCounter,
+					reason: "native_compaction",
+					handoff: pendingCheckpoint.handoff,
+				});
+			}
 			pendingCheckpoint = null;
 			proposedCheckpoint = null;
 			lastApplied = null;
@@ -454,12 +473,12 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			label: "Context Checkpoint",
 			executionMode: "sequential",
 			description:
-				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Defer the call only if a live parallel task still depends on unrecorded raw output from earlier turns.",
+				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Call only when context is high (once the [ctx: ...] meter appears or after a heavy phase) and a checkpoint would save substantial context; do not call on small contexts or right after a recent checkpoint. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Defer the call if a live parallel task still depends on unrecorded raw output from earlier turns.",
 			promptSnippet: "Checkpoint the earlier conversation into a structured handoff with a native compaction at turn end",
 			promptGuidelines: [
+				"Call context_checkpoint only when context is high (once the [ctx: ...] meter appears or after a heavy phase of work), not on routine or small-context turns and never again right after a checkpoint was already queued or applied.",
 				"Before calling context_checkpoint, write handoff as a structured handoff that carries the current goal and binding constraints, completed work (PRs/SHAs/branches), every open or parallel lane on one line with agent/worktree/PR/brief and payload paths/next step, and the active skill paths needed to continue.",
-				"Call context_checkpoint to replace everything before the current turn with that handoff via a native compaction entry at turn end; raw history stays on disk and can still be read from files.",
-				"Defer context_checkpoint only if a live parallel task still depends on unrecorded raw output from earlier turns; otherwise checkpoint once per turn when the handoff is complete.",
+				"Defer context_checkpoint if a live parallel task still depends on unrecorded raw output from earlier turns; raw history stays on disk and can still be read from files.",
 			],
 			parameters: {
 				type: "object",
@@ -542,7 +561,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 					content: [
 						{
 							type: "text",
-							text: `Queued checkpoint replacing everything before this turn: ~${formatK(estRetainedTokens)} retained, ~${formatK(estSavedTokens)} saved. The native compaction entry is emitted at turn end; raw history stays on disk.`,
+							text: `Queued checkpoint replacing everything before this turn: ~${formatK(estRetainedTokens)} retained, ~${formatK(estSavedTokens)} saved. The native compaction entry is emitted at turn end; raw history stays on disk. Do not call context_checkpoint again on the next turn.`,
 						},
 					],
 					details: { ok: true, ctxBefore, estRetainedTokens, estSavedTokens },
@@ -649,10 +668,10 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			pendingCheckpoint = null;
 
 			const stopReason = (event.message as { stopReason?: string } | undefined)?.stopReason;
-			if (outcome !== "completed" || stopReason === "length") {
+			if (outcome !== "completed" || stopReason === "length" || stopReason === "error" || stopReason === "aborted") {
 				writeLog("checkpoint_discarded", {
 					turnIndex: turnCounter,
-					reason: stopReason === "length" ? "stop_reason_length" : `turn_outcome_${outcome}`,
+					reason: stopReason === "length" || stopReason === "error" || stopReason === "aborted" ? `stop_reason_${stopReason}` : `turn_outcome_${outcome}`,
 					handoff: queued.handoff,
 				});
 				return;
