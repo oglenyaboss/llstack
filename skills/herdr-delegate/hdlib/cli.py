@@ -27,6 +27,7 @@ USAGE = (
             "hd stop <name>",
             "hd resume <name> [--cwd DIR] [--model M] [--thinking T]",
             "hd note <name> <text>",
+            "hd friction <text>",
             "hd wt create <name> [--base REF] [--branch BRANCH] [--path DIR] [--no-setup]",
             "hd wt setup <name>",
             "hd wt ls",
@@ -185,6 +186,10 @@ def dispatch(
         if len(arguments) < 2 or not arguments[0] or not arguments[1]:
             usage()
         return inspector.cmd_note(arguments[0], arguments[1])
+    if command == "friction":
+        if len(arguments) != 1 or not arguments[0].strip():
+            usage()
+        return inspector.cmd_friction(arguments[0])
     usage()
 
 

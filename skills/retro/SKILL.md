@@ -16,6 +16,7 @@ The user has asked for a **retrospective**. You are diagnosing friction in codin
    - Respect past `rejected` items and their `reason` rather than re-proposing them unless new evidence changes the call.
 
 3. Read the primary sources for the session the user specifies (defaulting to the current session). Inspect lead reasoning, decisions, user corrections, and brief-vs-worker fault attribution yourself from targeted slices of the session logs; delegate only mechanical repo/config audits (scripts, CI, hooks, docs inventory) to a scout.
+   - For a target that used `hd`, also read its slice of `${XDG_CACHE_HOME:-$HOME/.cache}/herdr-delegate/journal.jsonl` when present: `ask` gate signals plus `note`, `friction`, and `rejected` events. Match `project` against the target checkout and any worktree paths used in that session, even if those worktrees have since been removed, because `hd` records each checkout's Git toplevel as `project`. Repeated `rejected` kinds or clustered `friction` texts are friction evidence; they are not by themselves proof of a defect.
 
 4. **Diagnose (Phase 1)** using the lenses in Reference (`Project` and `Workflow & harness`):
    - **Targeted retro** (the user named a specific problem): trace its root cause from the logs with concrete evidence and proceed directly to step 5; mention any major incidental findings in one line at the end.
@@ -48,7 +49,7 @@ Done when the agreed changes (if any) are verified and the retro-log line is app
 - **Automated checks**: are there automated checks that could catch errors the agent made? Linting, typing, tests, filesystem linters? Read the repo's own check command first (`package.json`/build-tool `lint`/`check` scripts, CI workflow), so an unwired or silently broken check is the finding, not a reinvention. A repo with no **guardrail** (no pre-commit/pre-push hook and no CI job running its check command) is itself a finding. _Use when_ the agent made a mistake an automated check could have caught, or the repo has no guardrail at all.
 - **Coding standards**: should the **reviewer agent** be given a new rule, or an existing rule removed or clarified? Classify the violation first: mechanical ones (fixed syntactic pattern, banned API, import shape, file-location rule) belong in Phase 2's deterministic check layer; reserve `CODING_STANDARDS.md` for genuine **judgement calls** no guardrail can replace. _Use when_ the reviewer agent failed to catch a mistake.
 - **Global AGENTS.md**: should steering instructions move to coding standards or automated checks instead? _Use when_ `AGENTS.md` is large in the repo or global scope.
-- **No-ops**: look for instructions in steering files that do not change behavior versus the model's default. _Use when_ steering files are large or redundant.
+- **No-ops**: look for instructions in steering files that do not change behavior versus the model's default. _Use when_ steering files are large or redundant. Also run an unhobbling/pruning check: remove or simplify rules, gates, or model-specific patches that no longer catch the defect they were added for or mainly add friction, and confirm the original defect is still covered elsewhere.
 - **Information access**: look for missing read-only access to runtime truth (dev/prod logs, deploy status, third-party specs). _Use when_ a crucial fact was unavailable to the agent.
 
 ### Lenses: Workflow & harness
@@ -56,6 +57,7 @@ Done when the agreed changes (if any) are verified and the retro-log line is app
 - **Orchestration & boundaries**: unnecessary confirmation stops, crossed boundaries (e.g. skipped review or unapproved deploys), brief/decomposition defects, serial execution where subtasks were independent, or heavy ceremony on trivial edits. _Use when_ the loop stalled, skipped a gate, or mis-scoped delegated work.
 - **Latency, cost & model fit**: wall-clock waits, long sequential read/retry/tool loops, truncated bulk reads, context bloat or compaction/pricing cliffs, full-suite checks inside tight iteration loops, or a model poorly matched to its role. _Use when_ the session burned turns, wall-clock time, or tokens without proportional progress.
 - **Tooling & environment**: bugs in harness scripts, wrappers, or hooks; missing local dependencies or config; duplicate CI/local checks. _Use when_ the toolchain itself caused friction or false failures.
+- **Unhobbling & pruning**: check whether each rule, gate, or model-specific patch still catches the defect it was added for; remove or simplify any that stop catching defects or mainly add friction, using journal `rejected`/`friction` events and a check that the defect stays covered. _Use when_ a gate or steering rule keeps firing without preventing defects, or a fix for an old model-specific failure survives after the model changes.
 
 ### Implementation vs Review
 

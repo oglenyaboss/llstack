@@ -68,6 +68,33 @@ def _usage() -> NoReturn:
     usage()
 
 
+def _log_rejected(
+    name: str,
+    kind: str,
+    reasons: Sequence[str],
+    *,
+    run_dir: Path,
+    run_root: Path,
+    role: str,
+    cwd: str | None = None,
+) -> None:
+    try:
+        journal.journal_rejected(
+            name,
+            kind,
+            reasons,
+            run_dir=run_dir,
+            run_root=run_root,
+            role=role,
+            cwd=cwd,
+        )
+    except OSError as error:
+        print(
+            f"hd: warning: failed to record rejection in journal: {error}",
+            file=sys.stderr,
+        )
+
+
 def _kind(name: str) -> str:
     return state.read_kind(name)
 
@@ -302,7 +329,18 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     check = briefs.extract_check(brief)
     red_field = briefs.extract_red(brief)
     role = state.read_role(name) or "unknown"
-    briefs.validate_readonly_brief(role, brief)
+    try:
+        briefs.validate_readonly_brief(role, brief)
+    except HdError as error:
+        _log_rejected(
+            name,
+            "readonly_check",
+            [str(error)],
+            run_dir=directory,
+            run_root=environment.run_root(),
+            role=role,
+        )
+        raise
 
     if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
         prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
@@ -338,7 +376,24 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         brief_from_file=brief_from_file,
         already_validated=state.brief_validated(name),
     ):
-        briefs.validate_worker_brief(brief, check)
+        try:
+            briefs.validate_worker_brief(brief, check)
+        except HdError as error:
+            reasons = [
+                line.strip()
+                for line in str(error).splitlines()
+                if line.strip() and line.strip() != "Fix the brief per skills/brief/SKILL.md."
+            ]
+            _log_rejected(
+                name,
+                "worker_brief",
+                reasons,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                role=role,
+                cwd=cwd,
+            )
+            raise
     head = _git(cwd, "rev-parse", "HEAD")
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD") if head else ""
     if not branch:
@@ -354,13 +409,25 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             alive=_alive_name(client),
         )
         if refusal:
+            _log_rejected(
+                name,
+                "tree_exclusivity",
+                [refusal],
+                run_dir=directory,
+                run_root=run_root,
+                role=role,
+                cwd=cwd,
+            )
             raise HdError(refusal)
         if role == "reviewer" and state.read_slot(name) != "skeptic" and head:
             root = str(herdr.tree_root(cwd))
             model = state.read_model(name)
 
+            review_refusal: str | None = None
+
             def gate() -> str | None:
-                return gates.check_review_gate(
+                nonlocal review_refusal
+                review_refusal = gates.check_review_gate(
                     name,
                     root,
                     branch,
@@ -369,17 +436,31 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                     run_root=run_root,
                     alive=_alive_target(client),
                 )
+                return review_refusal
 
-            gates.record_review_ask(
-                name,
-                root,
-                branch,
-                head,
-                model,
-                run_dir=directory,
-                run_root=run_root,
-                gate=gate,
-            )
+            try:
+                gates.record_review_ask(
+                    name,
+                    root,
+                    branch,
+                    head,
+                    model,
+                    run_dir=directory,
+                    run_root=run_root,
+                    gate=gate,
+                )
+            except HdError:
+                if review_refusal:
+                    _log_rejected(
+                        name,
+                        "review_gate",
+                        [review_refusal],
+                        run_dir=directory,
+                        run_root=run_root,
+                        role=role,
+                        cwd=cwd,
+                    )
+                raise
         else:
             state.remove(name, "review-id")
         state.write_ask_start(name, int(time.time()))

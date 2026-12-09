@@ -1246,6 +1246,19 @@ def test_cmd_note_appends_a_compact_journal_event(paths: Paths) -> None:
     assert event["project"] == str(paths.repo)
 
 
+def test_cmd_friction_appends_a_compact_journal_event(paths: Paths) -> None:
+    line = inspect.cmd_friction("brief gate rejected Removes")
+    assert line == f"recorded friction in {paths.run_root / 'journal.jsonl'}"
+    raw = (paths.run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    assert '"event": ' not in raw
+    event = json.loads(raw)
+    assert event["event"] == "friction"
+    assert event["text"] == "brief gate rejected Removes"
+    assert event["project"] == str(paths.repo)
+    assert "name" not in event
+    assert not list(paths.run_dir.glob("*.role"))
+
+
 def test_print_result_prints_the_reply_and_ctx(
     paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
 ) -> None:
@@ -1471,6 +1484,37 @@ def test_cli_dispatches_result_diff_peek_and_note(
     assert capsys.readouterr().out == "tracked.txt\n"
     cli.main(["note", "w1", "root cause"], client=fake_herdr, zcode=NullZCodeAdapter())
     assert capsys.readouterr().out == f"noted in {paths.run_root / 'journal.jsonl'}\n"
+
+
+def test_cli_dispatches_friction_without_spawning_an_agent(
+    paths: Paths,
+    fake_herdr: FakeHerdr,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(
+        ["friction", "brief gate rejected Removes"],
+        client=fake_herdr,
+        zcode=NullZCodeAdapter(),
+    )
+    assert capsys.readouterr().out == (f"recorded friction in {paths.run_root / 'journal.jsonl'}\n")
+    assert fake_herdr.matching("agent", "prompt") == []
+    assert not list(paths.run_dir.glob("*.role"))
+    raw = (paths.run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    assert json.loads(raw)["text"] == "brief gate rejected Removes"
+
+
+def test_cli_friction_requires_one_non_blank_text_argument(
+    paths: Paths,
+    fake_herdr: FakeHerdr,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for argv in (["friction"], ["friction", "   "], ["friction", "a", "b"]):
+        with pytest.raises(SystemExit) as raised:
+            cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+        assert raised.value.code == 2
+        assert capsys.readouterr().out == cli.USAGE
+        assert "hd friction <text>" in cli.USAGE
+    assert not (paths.run_root / "journal.jsonl").exists()
 
 
 @pytest.mark.parametrize(

@@ -1427,6 +1427,85 @@ def test_journal_note_appends_note_event(tmp_path: Path) -> None:
     assert line == event
 
 
+def test_journal_friction_appends_a_compact_event_with_explicit_cwd(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    run_root = tmp_path / "root"
+    now = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=2)))
+    event = journal.journal_friction(
+        "gate blocked trivial edit", run_root=run_root, cwd=repo, now=now
+    )
+    assert event["event"] == "friction"
+    assert event["text"] == "gate blocked trivial edit"
+    assert event["project"] == str(repo)
+    assert event["ts"] == "2025-01-02T03:04:05+0200"
+    assert "name" not in event
+    raw = (run_root / "journal.jsonl").read_text(encoding="utf-8")
+    assert '"event": ' not in raw
+    assert json.loads(raw.splitlines()[-1]) == event
+
+
+def test_journal_rejected_appends_a_compact_event_from_run_state(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    (run_dir / "w1.cwd").write_text(f"{repo}\n", encoding="utf-8")
+    now = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=2)))
+    event = journal.journal_rejected(
+        "w1",
+        "worker_brief",
+        ["  missing Scope:  ", "", " Check: stub "],
+        run_dir=run_dir,
+        run_root=run_root,
+        now=now,
+    )
+    assert event["event"] == "rejected"
+    assert event["ts"] == "2025-01-02T03:04:05+0200"
+    assert event["project"] == str(repo)
+    assert event["name"] == "w1"
+    assert event["role"] == "worker"
+    assert event["agent"] == "pi"
+    assert event["model"] == "prov/m1"
+    assert event["kind"] == "worker_brief"
+    assert event["reasons"] == ["missing Scope:", "Check: stub"]
+    raw = (run_root / "journal.jsonl").read_text(encoding="utf-8")
+    assert '"event": ' not in raw
+    assert json.loads(raw.splitlines()[-1]) == event
+
+
+def test_journal_rejected_empty_overrides_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = init_repo(tmp_path)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    (run_dir / "w1.cwd").write_text(f"{repo}\n", encoding="utf-8")
+    event = journal.journal_rejected(
+        "w1",
+        "worker_brief",
+        ["gated"],
+        run_dir=run_dir,
+        run_root=run_root,
+        role="",
+        cwd="",
+    )
+    assert event["role"] == "worker"
+    assert event["project"] == str(repo)
+
+    (run_dir / "w1.cwd").unlink()
+    monkeypatch.chdir(tmp_path)
+    fallback = journal.journal_rejected(
+        "w1",
+        "worker_brief",
+        ["gated"],
+        run_dir=run_dir,
+        run_root=run_root,
+        role="",
+        cwd="",
+    )
+    assert fallback["role"] == "worker"
+    assert fallback["project"] == str(tmp_path)
+
+
 def test_journal_ask_strips_status_whitespace(tmp_path: Path) -> None:
     run_root = tmp_path / "root"
     run_dir = _journal_state(run_root / "p0", "w1")
