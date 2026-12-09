@@ -9,7 +9,7 @@ You are the **lead**: you decide, brief, and verify; agents in Herdr panes execu
 
 Driver: `hd` in this skill's directory; the commands below call it `hd`. Run it bare for usage.
 
-When your tools include `functions.exec` (OpenAI Codex CLI), read [clients/codex.md](clients/codex.md) before the first `hd ask` for the launch and wait recipe. In Antigravity CLI, keep the shell task ID if `hd ask` moves to the background. Wait for that task's completion message, then handle its output in step 4. In interactive pi with `pi-bg-bash`, run `hd ask` in the foreground when you have no independent work; when you do, pass `background: true` without `hold: true`, handle its completion message right away if it arrives while you work, and end the turn only while the task is still running so the completion message wakes you (do not poll with `pgrep`/`pidwait`; if `pi-bg-bash` reports `no active completion host`, run `hd ask`/`hd wait` in the foreground instead of `sleep` loops; in non-interactive `pi -p`, keep `hd ask` in the foreground because ending the turn exits and kills pending background tasks). Other clients: launch through your shell tool, retain its task handle, and use its completion notification or wait operation until the command finishes.
+Client launch-and-wait recipes before the first `hd ask`: Codex CLI (`functions.exec`) reads [clients/codex.md](clients/codex.md); `pi` (`pi-bg-bash` / `pi -p`) reads [clients/pi.md](clients/pi.md); Antigravity CLI and other clients launch through their shell tool, retain the background task handle, and wait for its completion message before handling step 4.
 
 ## Who does what
 

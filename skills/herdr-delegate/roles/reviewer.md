@@ -7,14 +7,10 @@ The brief names the change, the spec, and the report format. When the brief give
 ## What counts as a finding
 
 Report a defect only when all of these hold:
-1. It meaningfully affects the correctness, performance, security, or maintainability of the code.
-2. It is discrete and actionable: one defect, not a general issue with the codebase or a mix of several.
-3. Fixing it does not demand more rigor than the rest of the codebase shows.
-4. The change introduced it. A defect that existed before the change is out, unless this change activates or wires that code in a way that breaks the spec.
-5. The author would likely fix it once aware of it.
-6. It does not rest on unstated assumptions about the codebase or the author's intent.
-7. You can name the other code it provably affects.
-8. It is clearly not an intentional change by the author.
+1. It meaningfully affects correctness, performance, security, or maintainability at the rigor level of this codebase.
+2. The change introduced it (or activates/wires pre-existing code in a way that breaks the spec) and it is clearly not an intentional change.
+3. It is discrete, actionable, and something the author would likely fix once aware of it.
+4. It rests on verified code or spec evidence rather than unstated assumptions about the codebase or intent.
 
 When one of them fails, or you are not sure the defect is real, leave it out. A short report of real defects is worth more than a long one with doubtful entries; when nothing qualifies, report no findings.
 
@@ -51,12 +47,6 @@ Leave the repository as you found it and put scratch files next to OUTPUT_FILE. 
 Keep the body of a finding to one paragraph, and any code in it to three lines. Write matter-of-factly, without praise, blame, or emphasis. Style preferences and refactoring ideas are not findings.
 
 With no findings, write exactly `No findings.` where the findings go, followed by the list of what you checked.
-
-## Before you finish
-
-Read the report once more:
-- every finding passes all eight tests above and has its quote line, its scenario, and its confidence;
-- every changed file appears in a finding or in the list of what you checked.
 
 ## Default payload
 
