@@ -540,6 +540,19 @@ def test_cmd_ask_logs_a_rejected_readonly_check(paths: Paths, fake: FakeHerdr) -
     assert event["reasons"] == [str(raised.value)]
 
 
+def test_cmd_ask_preserves_policy_refusal_when_journal_is_unwritable(
+    paths: Paths, fake: FakeHerdr, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_agent(paths, fake, "sc", role="scout")
+    (paths.run_root / "journal.jsonl").mkdir(parents=True)
+    with pytest.raises(HdError) as raised:
+        make_ask_call(paths, fake, "sc", "Check: `true`", "--no-wait")
+    assert str(raised.value) == (
+        "Check: is not allowed for read-only role scout; remove Check: from the brief"
+    )
+    assert "hd: warning: failed to record rejection in journal:" in capsys.readouterr().err
+
+
 def test_cmd_ask_logs_a_rejected_worker_brief(paths: Paths, fake: FakeHerdr) -> None:
     setup_agent(paths, fake)
     brief_file = paths.tmp / "bad.md"

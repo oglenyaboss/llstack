@@ -68,6 +68,33 @@ def _usage() -> NoReturn:
     usage()
 
 
+def _log_rejected(
+    name: str,
+    kind: str,
+    reasons: Sequence[str],
+    *,
+    run_dir: Path,
+    run_root: Path,
+    role: str,
+    cwd: str | None = None,
+) -> None:
+    try:
+        journal.journal_rejected(
+            name,
+            kind,
+            reasons,
+            run_dir=run_dir,
+            run_root=run_root,
+            role=role,
+            cwd=cwd,
+        )
+    except OSError as error:
+        print(
+            f"hd: warning: failed to record rejection in journal: {error}",
+            file=sys.stderr,
+        )
+
+
 def _kind(name: str) -> str:
     return state.read_kind(name)
 
@@ -305,7 +332,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     try:
         briefs.validate_readonly_brief(role, brief)
     except HdError as error:
-        journal.journal_rejected(
+        _log_rejected(
             name,
             "readonly_check",
             [str(error)],
@@ -357,7 +384,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                 for line in str(error).splitlines()
                 if line.strip() and line.strip() != "Fix the brief per skills/brief/SKILL.md."
             ]
-            journal.journal_rejected(
+            _log_rejected(
                 name,
                 "worker_brief",
                 reasons,
@@ -382,7 +409,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             alive=_alive_name(client),
         )
         if refusal:
-            journal.journal_rejected(
+            _log_rejected(
                 name,
                 "tree_exclusivity",
                 [refusal],
@@ -424,7 +451,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                 )
             except HdError:
                 if review_refusal:
-                    journal.journal_rejected(
+                    _log_rejected(
                         name,
                         "review_gate",
                         [review_refusal],

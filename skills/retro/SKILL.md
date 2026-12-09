@@ -16,7 +16,7 @@ The user has asked for a **retrospective**. You are diagnosing friction in codin
    - Respect past `rejected` items and their `reason` rather than re-proposing them unless new evidence changes the call.
 
 3. Read the primary sources for the session the user specifies (defaulting to the current session). Inspect lead reasoning, decisions, user corrections, and brief-vs-worker fault attribution yourself from targeted slices of the session logs; delegate only mechanical repo/config audits (scripts, CI, hooks, docs inventory) to a scout.
-   - For a target that used `hd`, also read its slice (matching `project`) of `~/.cache/herdr-delegate/journal.jsonl` when present: `ask` gate signals plus `note`, `friction`, and `rejected` events. Repeated `rejected` kinds or clustered `friction` texts are friction evidence; they are not by themselves proof of a defect.
+   - For a target that used `hd`, also read its slice of `${XDG_CACHE_HOME:-$HOME/.cache}/herdr-delegate/journal.jsonl` when present: `ask` gate signals plus `note`, `friction`, and `rejected` events. Match `project` against the target checkout and any worktree paths used in that session, even if those worktrees have since been removed, because `hd` records each checkout's Git toplevel as `project`. Repeated `rejected` kinds or clustered `friction` texts are friction evidence; they are not by themselves proof of a defect.
 
 4. **Diagnose (Phase 1)** using the lenses in Reference (`Project` and `Workflow & harness`):
    - **Targeted retro** (the user named a specific problem): trace its root cause from the logs with concrete evidence and proceed directly to step 5; mention any major incidental findings in one line at the end.
