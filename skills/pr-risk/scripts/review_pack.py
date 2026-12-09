@@ -19,6 +19,7 @@ import fnmatch
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -300,19 +301,85 @@ def _worktree_index_env(root: Path) -> Iterator[dict[str, str]]:
         real_index = Path(raw_index)
         if not real_index.is_absolute():
             real_index = root / real_index
+        real_stat: os.stat_result | None = None
         if real_index.is_file():
-            shutil.copyfile(real_index, tmp_index)
+            real_stat = real_index.stat()
+            shutil.copy2(real_index, tmp_index)
         env: dict[str, str] = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
         untracked = _git_bytes(["ls-files", "--others", "--exclude-standard", "-z"], root, env=env)
-        filtered = [path for path in untracked.split(b"\0") if path and not path.endswith(b"/")]
+        filtered = [path for path in untracked.split(b"\0") if path]
+        filtered = [path for path in filtered if _embedded_has_head(root, path)]
         if filtered:
             _git_bytes(
-                ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                [
+                    "--literal-pathspecs",
+                    "add",
+                    "-N",
+                    "--sparse",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
                 root,
                 env=env,
                 input_data=b"\0".join(filtered) + b"\0",
             )
+            if real_stat is not None:
+                os.utime(tmp_index, ns=(real_stat.st_atime_ns, real_stat.st_mtime_ns))
         yield env
+
+
+def _embedded_has_head(root: Path, rel_path: bytes) -> bool:
+    if not rel_path.endswith(b"/"):
+        return True
+    nested = root / os.fsdecode(rel_path)
+    try:
+        output = _git_bytes(["rev-parse", "--verify", "-q", "HEAD"], nested, allow_one=True)
+    except GitError:
+        return False
+    return bool(output.strip())
+
+
+def _read_worktree_file(root: Path, rel_path: str) -> bytes | None:
+    rel = Path(rel_path)
+    parts = rel.parts
+    if not parts or rel.is_absolute() or any(part == ".." for part in parts):
+        return None
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                return None
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            file_fd = os.open(
+                parts[-1],
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=dir_fd,
+            )
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                return None
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(file_fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except OSError:
+            return None
+        finally:
+            os.close(file_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _read_head_blob(root: Path, rel_path: str) -> bytes | None:
@@ -380,10 +447,10 @@ def load_tier_table(
 ) -> tuple[Mapping[str, Sequence[re.Pattern[str]]], str | None]:
     if not options.config_explicit:
         if options.worktree:
-            wt_path = root / options.config
-            if not wt_path.is_file():
+            blob = _read_worktree_file(root, options.config)
+            if blob is None:
                 return {}, f"unclassified (no {TIERS_FILE})"
-            raw = wt_path.read_bytes()
+            raw = blob
         else:
             blob = _read_head_blob(root, options.config)
             if blob is None:
@@ -607,6 +674,7 @@ def _grep_matches(
     args: Sequence[str],
     excluded: set[str],
     env: Mapping[str, str] | None = None,
+    strip_head_prefix: bool = True,
 ) -> list[GrepMatch]:
     output = _git(args, cwd, allow_one=True, env=env)
     matches: list[GrepMatch] = []
@@ -626,7 +694,7 @@ def _grep_matches(
         number = output[path_end + 1 : number_end]
         text = output[text_start:text_end]
         pos = text_end + 1 if text_end < len(output) else len(output)
-        if path.startswith("HEAD:"):
+        if strip_head_prefix and path.startswith("HEAD:"):
             path = path[5:]
         if path in excluded or is_noisy(path):
             continue
@@ -667,12 +735,12 @@ def build_risk_section(
     return "\n".join(lines)
 
 
-def build_commits_section(log: str, worktree: bool = False) -> str:
+def build_commits_section(log: str, worktree: bool = False, worktree_dirty: bool = False) -> str:
     lines = ["## 2. Commits", ""]
     commits = log.strip().splitlines()
     if commits:
         lines.extend(["```text", *commits, "```"])
-        if worktree:
+        if worktree and worktree_dirty:
             lines.extend(["", "(includes working tree changes)"])
     elif worktree:
         lines.append("none (working tree changes only)")
@@ -709,8 +777,7 @@ def _file_block(path: Path, inline_limit: int) -> list[str]:
 def build_context_section(root: Path, spec_path: Path | None, worktree: bool = False) -> str:
     lines = ["## 3. Recurring Findings & Spec", "", "Recurring findings:"]
     if worktree:
-        recurring_path = root / RECURRING_FILE
-        recurring = recurring_path.read_bytes() if recurring_path.is_file() else None
+        recurring = _read_worktree_file(root, RECURRING_FILE)
     else:
         recurring = _read_head_blob(root, RECURRING_FILE)
     if recurring is not None:
@@ -800,6 +867,7 @@ def build_impact_section(
                 ],
                 changed,
                 env=env,
+                strip_head_prefix=False,
             )
         else:
             matches = _grep_matches(
@@ -877,7 +945,7 @@ def build_doc_drift_section(
                 "--",
                 "*.md",
             ]
-            found = _grep_matches(cwd, grep_args, changed, env=env)
+            found = _grep_matches(cwd, grep_args, changed, env=env, strip_head_prefix=False)
         else:
             grep_args = [
                 "--attr-source=HEAD",
@@ -967,13 +1035,18 @@ def main() -> None:
                 ["--attr-source=HEAD", "diff", "--stat", "-M", merge_base, "HEAD", "--"], root
             )
         log = _git(["log", "--oneline", f"{merge_base}..HEAD", "--"], root)
+        worktree_dirty = False
+        if options.worktree:
+            worktree_dirty = bool(
+                _git_bytes(["diff", "--name-only", "HEAD", "--"], root, env=git_env).strip()
+            )
         out_path = _resolve_output(cwd, options.out) if options.out is not None else None
         changed: set[str] = set()
         for entry in entries:
             changed.update(entry.paths)
         sections = [
             build_risk_section(label, classification, stat, excluded),
-            build_commits_section(log, worktree=options.worktree),
+            build_commits_section(log, worktree=options.worktree, worktree_dirty=worktree_dirty),
             build_context_section(root, spec_path, worktree=options.worktree),
             build_diff_section(chunks, options.max_diff_lines, out_path),
         ]

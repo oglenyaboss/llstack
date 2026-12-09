@@ -982,17 +982,26 @@ def test_worktree_r3_reads_tiers_and_recurring_from_working_tree(tmp_path: Path)
 def test_worktree_r4_linked_worktree_with_empty_untracked_file(tmp_path: Path) -> None:
     repo = temp_repo(tmp_path)
     commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, ".gitignore", "forced.py\n", "ignore forced.py")
     commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
     linked = tmp_path / "linked-wt"
     git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
     (linked / "src" / "empty.py").write_bytes(b"")
     (linked / "src" / "real.py").write_text("REAL = 1\n", encoding="utf-8")
+    (linked / "forced.py").write_text("FORCED = 1\n", encoding="utf-8")
+    git(linked, "add", "-f", "--", "forced.py")
+    linked_index_rel = Path(git(linked, "rev-parse", "--git-path", "index").strip())
+    linked_index = linked_index_rel if linked_index_rel.is_absolute() else linked / linked_index_rel
+    linked_index_before = linked_index.read_bytes()
 
     result = run_cli(["--base", "main", "--worktree"], linked)
     assert result.returncode == 0, result.stderr
     risk = section(result.stdout, 1)
     assert "- `src/empty.py`" in risk
     assert "- `src/real.py`" in risk
+    assert "- `forced.py`" in risk
+    assert "diff --git a/forced.py b/forced.py" in section(result.stdout, 4)
+    assert linked_index.read_bytes() == linked_index_before
 
 
 def test_worktree_r5_rejects_equals_value_and_default_ignores_working_tree(
@@ -1026,3 +1035,162 @@ def test_worktree_commits_section_notes_working_tree_changes_with_commits(
     sec2 = section(result.stdout, 2)
     assert "committed change" in sec2
     assert "(includes working tree changes)" in sec2
+
+
+def test_worktree_r1_symlinked_recurring_file_is_ignored(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    outside = tmp_path / "outside-recurring.md"
+    outside.write_text("OUTSIDE_RECURRING_MARKER\n", encoding="utf-8")
+    (repo / "docs" / "agents").mkdir(parents=True)
+    (repo / "docs" / "agents" / "recurring-findings.md").symlink_to(outside)
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "OUTSIDE_RECURRING_MARKER" not in result.stdout
+    recurring = section(result.stdout, 3).split("Spec:", 1)[0]
+    assert "none" in recurring
+
+
+def test_worktree_r1_symlinked_tiers_and_recurring_parent_dir_are_ignored(
+    tmp_path: Path,
+) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    git(repo, "checkout", "-q", "-b", "f")
+    outside_tiers = tmp_path / "outside-tiers.yml"
+    outside_tiers.write_text('high: ["src/**"]\nOUTSIDE_TIERS_MARKER\n', encoding="utf-8")
+    (repo / ".github").mkdir()
+    (repo / ".github" / "risk-tiers.yml").symlink_to(outside_tiers)
+    outside_agents = tmp_path / "outside-agents"
+    outside_agents.mkdir()
+    (outside_agents / "recurring-findings.md").write_text(
+        "OUTSIDE_AGENTS_MARKER\n", encoding="utf-8"
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "agents").symlink_to(outside_agents)
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "OUTSIDE_AGENTS_MARKER" not in result.stdout
+    assert "OUTSIDE_TIERS_MARKER" not in result.stdout
+    assert "unclassified" in section(result.stdout, 1)
+    recurring = section(result.stdout, 3).split("Spec:", 1)[0]
+    assert "none" in recurring
+
+
+def test_worktree_r2_racy_same_size_edit_is_detected_with_and_without_untracked(
+    tmp_path: Path,
+) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    git(repo, "config", "core.trustctime", "false")
+    path = repo / "base"
+    path.write_text("BASE\n", encoding="utf-8")
+    past_ns = path.stat().st_mtime_ns - 60_000_000_000
+    os.utime(path, ns=(past_ns, past_ns))
+    git(repo, "add", "--", "base")
+    git(repo, "commit", "-q", "-m", "base")
+    index_path = repo / ".git" / "index"
+    os.utime(index_path, ns=(past_ns, past_ns))
+    path.write_text("EDIT\n", encoding="utf-8")
+    os.utime(path, ns=(past_ns, past_ns))
+    assert git(repo, "diff", "HEAD", "--name-only").strip() == "base"
+
+    without_untracked = run_cli(["--base", "main", "--worktree"], repo)
+    assert without_untracked.returncode == 0, without_untracked.stderr
+    assert "-BASE" in section(without_untracked.stdout, 4)
+    assert "+EDIT" in section(without_untracked.stdout, 4)
+
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "new_mod.py").write_text("NEW = 1\n", encoding="utf-8")
+    with_untracked = run_cli(["--base", "main", "--worktree"], repo)
+    assert with_untracked.returncode == 0, with_untracked.stderr
+    assert "-BASE" in section(with_untracked.stdout, 4)
+    assert "+EDIT" in section(with_untracked.stdout, 4)
+
+
+def test_worktree_r3_literal_pathspec_filename_is_packed(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    (repo / ":(new).py").write_text("NEW = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "- `:(new).py`" in section(result.stdout, 1)
+    assert "diff --git a/:(new).py b/:(new).py" in section(result.stdout, 4)
+
+
+def test_worktree_r3_sparse_checkout_outside_cone_is_packed(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, "inside/keep.py", "KEEP = 1\n", "inside base")
+    commit_file(repo, "outside/base.py", "BASE = 1\n", "outside base")
+    git(repo, "sparse-checkout", "init", "--cone")
+    git(repo, "sparse-checkout", "set", "inside")
+    (repo / "outside").mkdir(exist_ok=True)
+    (repo / "outside" / "new.py").write_text("NEW = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "- `outside/new.py`" in section(result.stdout, 1)
+    assert "diff --git a/outside/new.py b/outside/new.py" in section(result.stdout, 4)
+
+
+def test_worktree_r3_nested_git_repo_is_packed_as_gitlink(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    inner = repo / "inner"
+    inner.mkdir()
+    git(inner, "init", "-q", "-b", "main")
+    commit_file(inner, "x.txt", "x\n", "inner commit")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "- `inner`" in section(result.stdout, 1)
+    sec4 = section(result.stdout, 4)
+    assert "diff --git a/inner b/inner" in sec4
+    assert "new file mode 160000" in sec4
+    assert "Subproject commit" in sec4
+
+
+def test_worktree_r3_empty_nested_repo_does_not_break_packing(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    inner = repo / "inner"
+    inner.mkdir()
+    git(inner, "init", "-q", "-b", "main")
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert "- `src/app.py`" in section(result.stdout, 1)
+    assert "- `inner`" not in section(result.stdout, 1)
+
+
+def test_worktree_r4_head_colon_filenames_are_not_mangled(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "seed.py", "SEED = 1\n", "seed")
+    (repo / "HEAD:changed.py").write_text(
+        "def head_prefix_symbol():\n    return 1\n", encoding="utf-8"
+    )
+    (repo / "HEAD:changed.md").write_text("head_prefix_symbol mentioned\n", encoding="utf-8")
+    git(repo, "--literal-pathspecs", "add", "--", "HEAD:changed.py", "HEAD:changed.md")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    impact = section(result.stdout, 5)
+    assert "`head_prefix_symbol` — 0 external usages" in impact
+    assert "HEAD:changed.py:" not in impact
+    assert "changed.md" not in section(result.stdout, 6)
+
+
+def test_worktree_r5_clean_tree_omits_working_tree_note(tmp_path: Path) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "committed change")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    sec2 = section(result.stdout, 2)
+    assert "committed change" in sec2
+    assert "(includes working tree changes)" not in sec2
