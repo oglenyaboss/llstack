@@ -40,7 +40,7 @@ State an absence as ABSENT: `string`, where the string occurs nowhere in the rep
 
 ## Working tree
 
-Leave the repository as you found it and put scratch files next to OUTPUT_FILE. Read the review pack first when the brief supplies one, then inspect only the files and multi-hop call chains your hypotheses require. When `codemode` is available, batch independent file reads and `rg` searches into one `Promise.all` call rather than one tool call per turn. Use `bash` for `rg`, `git diff`, `git log`, and to run scenarios and tests; installing packages, changing config, and committing are out. hd lists every repository file that changed during your turn.
+Leave the repository as you found it and put scratch files next to OUTPUT_FILE. Read the review pack first when the brief supplies one, then inspect only the files and multi-hop call chains your hypotheses require. When the brief supplies a verified `sk` test/build run, do not re-run full suites that already passed — run only targeted repro scripts or single-file checks needed to prove a finding. When `codemode` is available, batch independent file reads and `rg` searches into one `Promise.all` call rather than one tool call per turn. Use `bash` for `rg`, `git diff`, `git log`, and to run scenarios and tests; installing packages, changing config, and committing are out. hd lists every repository file that changed during your turn.
 
 ## Writing
 

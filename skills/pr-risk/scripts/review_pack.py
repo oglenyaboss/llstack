@@ -2,22 +2,28 @@
 """Build a compact, hard-budgeted review context pack in six fixed sections.
 
     python3 <skill dir>/scripts/review_pack.py [--base <ref>] [--config <path>]
-        [--out <path>] [--spec <path>] [--max-diff-lines <N>] [--help]
+        [--out <path>] [--spec <path>] [--max-diff-lines <N>] [--worktree] [--help]
 
-The diff is always taken against `git merge-base HEAD <base>` using the
-committed branch snapshot (`<merge_base>...HEAD`); working-tree edits are
-ignored. Noisy and generated files are listed but never lined out in the diff
-or used for impact searches. Exit codes: 0 on success, 1 on runtime/git errors,
-2 on usage errors.
+The diff is always taken against `git merge-base HEAD <base>`. By default it
+is the committed branch snapshot (`<merge_base>...HEAD`); working-tree edits
+are ignored. With `--worktree` it also packs staged, unstaged and
+non-ignored untracked changes against the merge base, using a temporary
+copy of the index so the real index is never mutated. Noisy and generated
+files are listed but never lined out in the diff or used for impact searches.
+Exit codes: 0 on success, 1 on runtime/git errors, 2 on usage errors.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
+import shutil
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,7 +44,7 @@ from risk import (  # noqa: E402
 RECURRING_FILE = "docs/agents/recurring-findings.md"
 
 USAGE = f"""usage: python3 review_pack.py [--base <ref>] [--config <path>] [--out <path>]
-                               [--spec <path>] [--max-diff-lines <N>] [--help]
+                               [--spec <path>] [--max-diff-lines <N>] [--worktree] [--help]
 
   --base <ref>          ref to compare HEAD against (default: origin/HEAD)
   --config <path>       tier table; a relative path is read from the project root
@@ -46,6 +52,9 @@ USAGE = f"""usage: python3 review_pack.py [--base <ref>] [--config <path>] [--ou
   --out <path>          write the pack to this file instead of stdout
   --spec <path>         spec / plan to include in section 3
   --max-diff-lines <N>  inline diff budget (default: 800)
+  --worktree            include staged, unstaged and non-ignored untracked
+                        changes against the merge base without mutating the
+                        real git index
   --help                print this and exit
 
 Prints six fixed sections. Exit 0 on success, 1 on runtime/git errors, 2 on
@@ -142,6 +151,7 @@ class Options:
     spec: str | None
     max_diff_lines: int
     help: bool
+    worktree: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,6 +201,7 @@ def parse_args(argv: Sequence[str]) -> Options:
         spec=None,
         max_diff_lines=800,
         help=False,
+        worktree=False,
     )
     index = 0
     while index < len(argv):
@@ -199,6 +210,12 @@ def parse_args(argv: Sequence[str]) -> Options:
             options.help = True
             index += 1
             continue
+        if arg == "--worktree":
+            options.worktree = True
+            index += 1
+            continue
+        if arg.startswith("--worktree="):
+            raise UsageError(f"--worktree takes no value\n\n{USAGE}")
         match = OPTION.fullmatch(arg)
         if match is None:
             raise UsageError(f'unknown argument "{arg}"\n\n{USAGE}')
@@ -236,9 +253,22 @@ def parse_args(argv: Sequence[str]) -> Options:
     return options
 
 
-def _git_bytes(args: Sequence[str], cwd: Path, allow_one: bool = False) -> bytes:
+def _git_bytes(
+    args: Sequence[str],
+    cwd: Path,
+    allow_one: bool = False,
+    env: Mapping[str, str] | None = None,
+    input_data: bytes | None = None,
+) -> bytes:
     try:
-        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False)
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            env=dict(env) if env is not None else None,
+            input=input_data,
+        )
     except OSError as error:
         raise GitError(str(error)) from error
     stderr = result.stderr.decode("utf-8", "replace")
@@ -250,8 +280,39 @@ def _git_bytes(args: Sequence[str], cwd: Path, allow_one: bool = False) -> bytes
     return result.stdout
 
 
-def _git(args: Sequence[str], cwd: Path, allow_one: bool = False) -> str:
-    return _git_bytes(args, cwd, allow_one).decode("utf-8", "replace")
+def _git(
+    args: Sequence[str],
+    cwd: Path,
+    allow_one: bool = False,
+    env: Mapping[str, str] | None = None,
+    input_data: bytes | None = None,
+) -> str:
+    return _git_bytes(args, cwd, allow_one, env=env, input_data=input_data).decode(
+        "utf-8", "replace"
+    )
+
+
+@contextmanager
+def _worktree_index_env(root: Path) -> Iterator[dict[str, str]]:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_index = Path(tmp_dir) / "index"
+        raw_index = _git(["rev-parse", "--git-path", "index"], root).strip()
+        real_index = Path(raw_index)
+        if not real_index.is_absolute():
+            real_index = root / real_index
+        if real_index.is_file():
+            shutil.copyfile(real_index, tmp_index)
+        env: dict[str, str] = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+        untracked = _git_bytes(["ls-files", "--others", "--exclude-standard", "-z"], root, env=env)
+        filtered = [path for path in untracked.split(b"\0") if path and not path.endswith(b"/")]
+        if filtered:
+            _git_bytes(
+                ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                root,
+                env=env,
+                input_data=b"\0".join(filtered) + b"\0",
+            )
+        yield env
 
 
 def _read_head_blob(root: Path, rel_path: str) -> bytes | None:
@@ -318,9 +379,16 @@ def load_tier_table(
     root: Path, options: Options
 ) -> tuple[Mapping[str, Sequence[re.Pattern[str]]], str | None]:
     if not options.config_explicit:
-        raw = _read_head_blob(root, options.config)
-        if raw is None:
-            return {}, f"unclassified (no {TIERS_FILE})"
+        if options.worktree:
+            wt_path = root / options.config
+            if not wt_path.is_file():
+                return {}, f"unclassified (no {TIERS_FILE})"
+            raw = wt_path.read_bytes()
+        else:
+            blob = _read_head_blob(root, options.config)
+            if blob is None:
+                return {}, f"unclassified (no {TIERS_FILE})"
+            raw = blob
         return load_tiers(raw.decode("utf-8", "replace"), options.config), None
     path = Path(options.config)
     if not path.is_absolute():
@@ -331,11 +399,23 @@ def load_tier_table(
     return load_tiers(text, options.config), None
 
 
-def changed_entries(root: Path, merge_base: str) -> list[ChangedEntry]:
-    output = _git(
-        ["--attr-source=HEAD", "diff", "--numstat", "-z", "-M", merge_base, "HEAD", "--"],
-        root,
-    )
+def changed_entries(
+    root: Path,
+    merge_base: str,
+    worktree: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> list[ChangedEntry]:
+    if worktree:
+        output = _git(
+            ["diff", "--numstat", "-z", "-M", merge_base, "--"],
+            root,
+            env=env,
+        )
+    else:
+        output = _git(
+            ["--attr-source=HEAD", "diff", "--numstat", "-z", "-M", merge_base, "HEAD", "--"],
+            root,
+        )
     fields = output.split("\0")
     entries: list[ChangedEntry] = []
     index = 0
@@ -395,10 +475,25 @@ def _partition_full_diff(raw_diff: bytes) -> list[bytes]:
 
 
 def collect_diff_chunks(
-    cwd: Path, merge_base: str, entries: Sequence[tuple[ChangedEntry, str]]
+    cwd: Path,
+    merge_base: str,
+    entries: Sequence[tuple[ChangedEntry, str]],
+    worktree: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> list[DiffChunk]:
-    raw_diff = _git_bytes(
-        [
+    if worktree:
+        diff_args = [
+            "diff",
+            "-U3",
+            "-M",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            merge_base,
+            "--",
+        ]
+    else:
+        diff_args = [
             "--attr-source=HEAD",
             "diff",
             "-U3",
@@ -409,9 +504,8 @@ def collect_diff_chunks(
             merge_base,
             "HEAD",
             "--",
-        ],
-        cwd,
-    )
+        ]
+    raw_diff = _git_bytes(diff_args, cwd, env=env)
     blocks = _partition_full_diff(raw_diff)
     if len(blocks) != len(entries):
         raise RuntimeError(
@@ -508,8 +602,13 @@ def ranked_symbols(chunks: Sequence[DiffChunk]) -> list[str]:
     return symbols
 
 
-def _grep_matches(cwd: Path, args: Sequence[str], excluded: set[str]) -> list[GrepMatch]:
-    output = _git(args, cwd, allow_one=True)
+def _grep_matches(
+    cwd: Path,
+    args: Sequence[str],
+    excluded: set[str],
+    env: Mapping[str, str] | None = None,
+) -> list[GrepMatch]:
+    output = _git(args, cwd, allow_one=True, env=env)
     matches: list[GrepMatch] = []
     pos = 0
     while pos < len(output):
@@ -568,11 +667,15 @@ def build_risk_section(
     return "\n".join(lines)
 
 
-def build_commits_section(log: str) -> str:
+def build_commits_section(log: str, worktree: bool = False) -> str:
     lines = ["## 2. Commits", ""]
     commits = log.strip().splitlines()
     if commits:
         lines.extend(["```text", *commits, "```"])
+        if worktree:
+            lines.extend(["", "(includes working tree changes)"])
+    elif worktree:
+        lines.append("none (working tree changes only)")
     else:
         lines.append("none")
     return "\n".join(lines)
@@ -603,9 +706,13 @@ def _file_block(path: Path, inline_limit: int) -> list[str]:
     return _text_block(str(path), path.read_bytes(), inline_limit)
 
 
-def build_context_section(root: Path, spec_path: Path | None) -> str:
+def build_context_section(root: Path, spec_path: Path | None, worktree: bool = False) -> str:
     lines = ["## 3. Recurring Findings & Spec", "", "Recurring findings:"]
-    recurring = _read_head_blob(root, RECURRING_FILE)
+    if worktree:
+        recurring_path = root / RECURRING_FILE
+        recurring = recurring_path.read_bytes() if recurring_path.is_file() else None
+    else:
+        recurring = _read_head_blob(root, RECURRING_FILE)
     if recurring is not None:
         lines.extend(_text_block(RECURRING_FILE, recurring, RECURRING_INLINE_LIMIT))
     else:
@@ -663,7 +770,11 @@ def build_diff_section(chunks: Sequence[DiffChunk], budget: int, out_path: Path 
 
 
 def build_impact_section(
-    cwd: Path, chunks: Sequence[DiffChunk], changed: set[str]
+    cwd: Path,
+    chunks: Sequence[DiffChunk],
+    changed: set[str],
+    worktree: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[str, list[str]]:
     symbols = ranked_symbols(chunks)
     lines = ["## 5. External Impact Map", ""]
@@ -671,25 +782,45 @@ def build_impact_section(
         lines.append("none")
         return "\n".join(lines), symbols
     for symbol in symbols:
-        matches = _grep_matches(
-            cwd,
-            [
-                "--attr-source=HEAD",
-                "-c",
-                "core.quotePath=false",
-                "grep",
-                "-z",
-                "-n",
-                "-I",
-                "-F",
-                "-w",
-                "-e",
-                symbol,
-                "HEAD",
-                "--",
-            ],
-            changed,
-        )
+        if worktree:
+            matches = _grep_matches(
+                cwd,
+                [
+                    "-c",
+                    "core.quotePath=false",
+                    "grep",
+                    "-z",
+                    "-n",
+                    "-I",
+                    "-F",
+                    "-w",
+                    "-e",
+                    symbol,
+                    "--",
+                ],
+                changed,
+                env=env,
+            )
+        else:
+            matches = _grep_matches(
+                cwd,
+                [
+                    "--attr-source=HEAD",
+                    "-c",
+                    "core.quotePath=false",
+                    "grep",
+                    "-z",
+                    "-n",
+                    "-I",
+                    "-F",
+                    "-w",
+                    "-e",
+                    symbol,
+                    "HEAD",
+                    "--",
+                ],
+                changed,
+            )
         matches.sort(key=lambda match: (match.path, match.line_no))
         lines.append(f"`{symbol}` — {len(matches)} external usages")
         for match in matches[:MATCHES_PER_SYMBOL]:
@@ -721,15 +852,34 @@ def _doc_needles(entries: Sequence[ChangedEntry], symbols: Sequence[str]) -> lis
 
 
 def build_doc_drift_section(
-    cwd: Path, entries: Sequence[ChangedEntry], symbols: Sequence[str], changed: set[str]
+    cwd: Path,
+    entries: Sequence[ChangedEntry],
+    symbols: Sequence[str],
+    changed: set[str],
+    worktree: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> str:
     lines = ["## 6. Doc Drift Candidates", ""]
     seen: set[tuple[str, int]] = set()
     matches: list[GrepMatch] = []
     for needle in _doc_needles(entries, symbols):
-        found = _grep_matches(
-            cwd,
-            [
+        if worktree:
+            grep_args = [
+                "-c",
+                "core.quotePath=false",
+                "grep",
+                "-z",
+                "-n",
+                "-I",
+                "-F",
+                "-e",
+                needle,
+                "--",
+                "*.md",
+            ]
+            found = _grep_matches(cwd, grep_args, changed, env=env)
+        else:
+            grep_args = [
                 "--attr-source=HEAD",
                 "-c",
                 "core.quotePath=false",
@@ -743,9 +893,8 @@ def build_doc_drift_section(
                 "HEAD",
                 "--",
                 "*.md",
-            ],
-            changed,
-        )
+            ]
+            found = _grep_matches(cwd, grep_args, changed)
         for match in found:
             if match.path.startswith("docs/research/"):
                 continue
@@ -784,50 +933,70 @@ def main() -> None:
         raise RuntimeError(f"cannot compare against base {options.base}: {error}") from error
     if not merge_base:
         raise RuntimeError(f"cannot compare against base {options.base}: no merge base")
-    try:
-        entries = changed_entries(root, merge_base)
-    except GitError as error:
-        raise RuntimeError(f"cannot compare against base {options.base}: {error}") from error
-    if not entries:
-        raise RuntimeError("empty diff: nothing to pack")
-    tiered = [(entry, entry_tier(entry, tiers)) for entry in entries]
-    chunks = collect_diff_chunks(root, merge_base, tiered)
-    chunks.sort(key=lambda chunk: (ORDER.index(chunk.tier), chunk.path))
-    ranked = sorted(tiered, key=lambda item: (ORDER.index(item[1]), item[0].label))
-    tier_label = next(tier for tier in ORDER if any(item[1] == tier for item in tiered))
-    label = tier_label if unclassified_label is None else unclassified_label
-    classification = Classification(
-        tier=label,
-        files={
-            tier: [entry.label for entry, entry_tier in ranked if entry_tier == tier]
-            for tier in ORDER
-        },
-    )
-    excluded = [entry.label for entry, _tier in ranked if entry_is_noisy(entry)]
-    code_entries = [(entry, tier) for entry, tier in ranked if not entry_is_noisy(entry)]
-    stat = _git(["--attr-source=HEAD", "diff", "--stat", "-M", merge_base, "HEAD", "--"], root)
-    log = _git(["log", "--oneline", f"{merge_base}..HEAD", "--"], root)
-    out_path = _resolve_output(cwd, options.out) if options.out is not None else None
-    changed: set[str] = set()
-    for entry in entries:
-        changed.update(entry.paths)
-    sections = [
-        build_risk_section(label, classification, stat, excluded),
-        build_commits_section(log),
-        build_context_section(root, spec_path),
-        build_diff_section(chunks, options.max_diff_lines, out_path),
-    ]
-    impact, symbols = build_impact_section(root, chunks, changed)
-    sections.append(impact)
-    sections.append(
-        build_doc_drift_section(root, [entry for entry, _ in code_entries], symbols, changed)
-    )
-    pack = "\n\n".join(sections) + "\n"
-    if out_path is None:
-        sys.stdout.write(pack)
-    else:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(pack, encoding="utf-8")
+    with ExitStack() as stack:
+        git_env: Mapping[str, str] | None = (
+            stack.enter_context(_worktree_index_env(root)) if options.worktree else None
+        )
+        try:
+            entries = changed_entries(root, merge_base, worktree=options.worktree, env=git_env)
+        except GitError as error:
+            raise RuntimeError(f"cannot compare against base {options.base}: {error}") from error
+        if not entries:
+            raise RuntimeError("empty diff: nothing to pack")
+        tiered = [(entry, entry_tier(entry, tiers)) for entry in entries]
+        chunks = collect_diff_chunks(
+            root, merge_base, tiered, worktree=options.worktree, env=git_env
+        )
+        chunks.sort(key=lambda chunk: (ORDER.index(chunk.tier), chunk.path))
+        ranked = sorted(tiered, key=lambda item: (ORDER.index(item[1]), item[0].label))
+        tier_label = next(tier for tier in ORDER if any(item[1] == tier for item in tiered))
+        label = tier_label if unclassified_label is None else unclassified_label
+        classification = Classification(
+            tier=label,
+            files={
+                tier: [entry.label for entry, entry_tier in ranked if entry_tier == tier]
+                for tier in ORDER
+            },
+        )
+        excluded = [entry.label for entry, _tier in ranked if entry_is_noisy(entry)]
+        code_entries = [(entry, tier) for entry, tier in ranked if not entry_is_noisy(entry)]
+        if options.worktree:
+            stat = _git(["diff", "--stat", "-M", merge_base, "--"], root, env=git_env)
+        else:
+            stat = _git(
+                ["--attr-source=HEAD", "diff", "--stat", "-M", merge_base, "HEAD", "--"], root
+            )
+        log = _git(["log", "--oneline", f"{merge_base}..HEAD", "--"], root)
+        out_path = _resolve_output(cwd, options.out) if options.out is not None else None
+        changed: set[str] = set()
+        for entry in entries:
+            changed.update(entry.paths)
+        sections = [
+            build_risk_section(label, classification, stat, excluded),
+            build_commits_section(log, worktree=options.worktree),
+            build_context_section(root, spec_path, worktree=options.worktree),
+            build_diff_section(chunks, options.max_diff_lines, out_path),
+        ]
+        impact, symbols = build_impact_section(
+            root, chunks, changed, worktree=options.worktree, env=git_env
+        )
+        sections.append(impact)
+        sections.append(
+            build_doc_drift_section(
+                root,
+                [entry for entry, _ in code_entries],
+                symbols,
+                changed,
+                worktree=options.worktree,
+                env=git_env,
+            )
+        )
+        pack = "\n\n".join(sections) + "\n"
+        if out_path is None:
+            sys.stdout.write(pack)
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(pack, encoding="utf-8")
 
 
 def _run() -> None:

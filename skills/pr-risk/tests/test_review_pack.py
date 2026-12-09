@@ -869,3 +869,160 @@ def test_r7_untracked_head_file_does_not_break_pack_generation(tmp_path: Path) -
     pack = result.stdout
     assert "src/a.py" in section(pack, 1)
     assert "diff --git a/src/a.py b/src/a.py" in section(pack, 4)
+
+
+def test_worktree_r1_packs_staged_unstaged_and_untracked_excluding_ignored(
+    tmp_path: Path,
+) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, ".gitignore", "ignored.py\n", "ignore ignored.py")
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    git(repo, "checkout", "-q", "-b", "f")
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / "src" / "staged.py").write_text("STAGED = 1\n", encoding="utf-8")
+    git(repo, "add", "--", "src/staged.py")
+    (repo / "src" / "new_mod.py").write_text("def compute_tax():\n    return 1\n", encoding="utf-8")
+    (repo / "ignored.py").write_text("IGNORED = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    pack = result.stdout
+    positions = [pack.index(heading) for heading in HEADINGS]
+    assert positions == sorted(positions)
+    risk = section(pack, 1)
+    assert "Tier: high" in risk
+    for path in ("src/app.py", "src/staged.py", "src/new_mod.py"):
+        assert f"- `{path}`" in risk
+    assert "ignored.py" not in risk
+    sec4 = section(pack, 4)
+    for path in ("src/app.py", "src/staged.py", "src/new_mod.py"):
+        assert f"diff --git a/{path} b/{path}" in sec4
+    assert "+def compute_tax():" in sec4
+    assert "ignored.py" not in sec4
+    assert "none (working tree changes only)" in section(pack, 2)
+
+
+def test_worktree_r2_does_not_mutate_real_index(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    (repo / "src" / "new_mod.py").write_text("NEW = 1\n", encoding="utf-8")
+    index_path = repo / ".git" / "index"
+    index_before = index_path.read_bytes()
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    assert index_path.read_bytes() == index_before
+    status = git(repo, "status", "--porcelain")
+    assert "?? src/new_mod.py" in status.splitlines()
+    assert not any(line.startswith(" A") for line in status.splitlines())
+
+
+def test_worktree_r3_searches_live_tree_in_impact_and_doc_drift(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "lib/caller.py", "VALUE = 1\nunique_wt_helper()\n", "caller base")
+    commit_file(repo, "docs/guide.md", "guide\nunique_wt_helpers are handy.\n", "guide base")
+    commit_file(repo, "lib/in_diff.py", "VALUE = 1\n", "in-diff base")
+    commit_file(repo, "docs/changed.md", "changed guide\n", "changed base")
+    git(repo, "checkout", "-q", "-b", "f")
+    commit_file(repo, "lib/caller.py", "VALUE = 1\n", "remove helper call")
+    commit_file(repo, "docs/guide.md", "guide\n", "remove helper mention")
+    (repo / "lib" / "caller.py").write_text("VALUE = 1\nunique_wt_helper()\n", encoding="utf-8")
+    (repo / "docs" / "guide.md").write_text(
+        "guide\nunique_wt_helpers are handy.\n", encoding="utf-8"
+    )
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "new_mod.py").write_text(
+        "def unique_wt_helper():\n    return 1\n", encoding="utf-8"
+    )
+    (repo / "lib" / "in_diff.py").write_text("VALUE = 1\nunique_wt_helper()\n", encoding="utf-8")
+    (repo / "docs" / "changed.md").write_text(
+        "changed guide\nunique_wt_helper too.\n", encoding="utf-8"
+    )
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    pack = result.stdout
+    impact = section(pack, 5)
+    assert "`unique_wt_helper` — 1 external usages" in impact
+    assert "lib/caller.py" in impact
+    assert "lib/in_diff.py" not in impact
+    assert "src/new_mod.py" not in impact
+    drift = section(pack, 6)
+    assert "docs/guide.md" in drift
+    assert "docs/changed.md" not in drift
+
+
+def test_worktree_r3_reads_tiers_and_recurring_from_working_tree(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "docs/agents/recurring-findings.md", "COMMITTED_NOTE\n", "recurring")
+    commit_file(repo, "src/a.py", "VALUE = 1\n", "source base")
+    git(repo, "checkout", "-q", "-b", "f")
+    (repo / "src" / "a.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / ".github" / "risk-tiers.yml").write_text(
+        'high: []\nlow:\n  - "src/**"\n', encoding="utf-8"
+    )
+    (repo / "docs" / "agents" / "recurring-findings.md").write_text(
+        "LOCAL_NOTE\n", encoding="utf-8"
+    )
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    pack = result.stdout
+    low_block = section(pack, 1).split("\nlow:\n", 1)[1]
+    assert "- `src/a.py`" in low_block
+    context = section(pack, 3)
+    assert "LOCAL_NOTE" in context
+    assert "COMMITTED_NOTE" not in context
+
+
+def test_worktree_r4_linked_worktree_with_empty_untracked_file(tmp_path: Path) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    linked = tmp_path / "linked-wt"
+    git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+    (linked / "src" / "empty.py").write_bytes(b"")
+    (linked / "src" / "real.py").write_text("REAL = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], linked)
+    assert result.returncode == 0, result.stderr
+    risk = section(result.stdout, 1)
+    assert "- `src/empty.py`" in risk
+    assert "- `src/real.py`" in risk
+
+
+def test_worktree_r5_rejects_equals_value_and_default_ignores_working_tree(
+    tmp_path: Path,
+) -> None:
+    repo = temp_repo(tmp_path)
+    commit_file(repo, ".github/risk-tiers.yml", TIERS, "tiers")
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "app base")
+    git(repo, "checkout", "-q", "-b", "f")
+    (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / "src" / "new_mod.py").write_text("NEW = 1\n", encoding="utf-8")
+
+    rejected = run_cli(["--worktree=1", "--base", "main"], repo)
+    assert rejected.returncode == 2
+    assert "usage: python3 review_pack.py" in rejected.stderr
+
+    default = run_cli(["--base", "main"], repo)
+    assert default.returncode == 1
+    assert "empty diff" in default.stderr
+
+
+def test_worktree_commits_section_notes_working_tree_changes_with_commits(
+    tmp_path: Path,
+) -> None:
+    repo = repo_with_tiers(tmp_path)
+    commit_file(repo, "src/app.py", "VALUE = 1\n", "committed change")
+    (repo / "src" / "new_mod.py").write_text("NEW = 1\n", encoding="utf-8")
+
+    result = run_cli(["--base", "main", "--worktree"], repo)
+    assert result.returncode == 0, result.stderr
+    sec2 = section(result.stdout, 2)
+    assert "committed change" in sec2
+    assert "(includes working tree changes)" in sec2
