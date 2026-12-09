@@ -11,6 +11,8 @@ const IDLE_HEADER = "herdr-delegate: you are the lead (no agents currently runni
 const SKILL_USER_BLOCK = /^<skill name="herdr-delegate"(?:\s|>)/;
 const SKILL_READ_PATH = /(?:^|[/\\])herdr-delegate[/\\]SKILL\.md$/;
 const SKILL_TOOL_RESULT = /^---\r?\nname:\s*herdr-delegate\r?\n/m;
+const SKILL_TOOL_RESULT_ESCAPED = /["']---(?:\\r)?\\nname:\s*herdr-delegate(?:\\r)?\\n/;
+const SKILL_CODEMODE_READ = /\btools\s*\.\s*(?:read_file|read)\s*\(\s*\{[^}]*?\b(?:path|file_path)\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])*?)\1/g;
 
 export interface HerdrOnCompactDeps {
 	env?: Record<string, string | undefined>;
@@ -46,6 +48,16 @@ function isExactReadArguments(value: unknown): boolean {
 	);
 }
 
+function isCodemodeSkillRead(value: unknown): boolean {
+	if (typeof value !== "string") return false;
+	SKILL_CODEMODE_READ.lastIndex = 0;
+	for (const match of value.matchAll(SKILL_CODEMODE_READ)) {
+		const raw = match[2] ?? "";
+		if (SKILL_READ_PATH.test(raw.replace(/\\([\\/])/g, "$1"))) return true;
+	}
+	return false;
+}
+
 export function isLeadSession(entries: unknown[]): boolean {
 	for (const entry of entries) {
 		const item = asRecord(entry);
@@ -54,13 +66,13 @@ export function isLeadSession(entries: unknown[]): boolean {
 		const message = asRecord(item.message);
 		if (!message) continue;
 		if (message.role === "user" && hasTextMatch(message.content, SKILL_USER_BLOCK)) return true;
-		if (message.role === "toolResult" && hasTextMatch(message.content, SKILL_TOOL_RESULT)) return true;
+		if (message.role === "toolResult" && (hasTextMatch(message.content, SKILL_TOOL_RESULT) || hasTextMatch(message.content, SKILL_TOOL_RESULT_ESCAPED))) return true;
 		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
 		for (const block of message.content) {
 			const part = asRecord(block);
 			if (part?.type !== "toolCall") continue;
-			if (part.name !== "read" && part.name !== "read_file") continue;
-			if (isExactReadArguments(part.arguments)) return true;
+			if ((part.name === "read" || part.name === "read_file") && isExactReadArguments(part.arguments)) return true;
+			if (part.name === "codemode" && isCodemodeSkillRead(asRecord(part.arguments)?.code)) return true;
 		}
 	}
 	return false;

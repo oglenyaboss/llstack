@@ -326,4 +326,128 @@ describe("herdr-on-compact", () => {
 		expect(isLeadSession([toolResult])).toBe(true);
 		expect(isLeadSession([readFile])).toBe(true);
 	});
+
+	test("R1 codemode toolResult with JSON-escaped frontmatter is lead evidence", () => {
+		const lf = {
+			type: "message",
+			message: {
+				role: "toolResult",
+				content: [{ type: "text", text: '==> text 1/2 <==\n{"status":"fulfilled","value":"---\\nname: herdr-delegate\\ndescription: \\"Lead mode\\""}' }],
+			},
+		};
+		const crlf = {
+			type: "message",
+			message: {
+				role: "toolResult",
+				content: [{ type: "text", text: '{"status":"fulfilled","value":"---\\r\\nname: herdr-delegate\\r\\ndescription: x"}' }],
+			},
+		};
+		expect(isLeadSession([lf])).toBe(true);
+		expect(isLeadSession([crlf])).toBe(true);
+	});
+
+	test("R2 codemode tools.read of the skill is lead evidence", () => {
+		const entry = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'const p=await Promise.allSettled([tools.read({path:"/home/u/.agents/skills/herdr-delegate/SKILL.md",offset:null,limit:null})])' },
+					},
+				],
+			},
+		};
+		expect(isLeadSession([entry])).toBe(true);
+		const windows = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read_file({file_path:"C:\\\\skills\\\\herdr-delegate\\\\SKILL.md"})' } }],
+			},
+		};
+		expect(isLeadSession([windows])).toBe(true);
+		const singleQuoted = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: "await tools.read({path:'/x/herdr-delegate/SKILL.md'})" } }],
+			},
+		};
+		expect(isLeadSession([singleQuoted])).toBe(true);
+		const backtick = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read({path:`/x/herdr-delegate/SKILL.md`})' } }],
+			},
+		};
+		expect(isLeadSession([backtick])).toBe(true);
+	});
+
+	test("R3 codemode non-read and unrelated paths are not lead evidence", () => {
+		const bashOnly = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.bash({command:"git diff -- /skills/herdr-delegate/SKILL.md"})' } }],
+			},
+		};
+		const sibling = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'await Promise.allSettled([tools.read({path:"src/a.ts"}), tools.bash({command:"/skills/herdr-delegate/SKILL.md"})])' },
+					},
+				],
+			},
+		};
+		const otherSkill = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", name: "codemode", arguments: { code: 'await tools.read({path:"/skills/not-herdr-delegate/SKILL.md"})' } }],
+			},
+		};
+		expect(isLeadSession([bashOnly])).toBe(false);
+		expect(isLeadSession([sibling])).toBe(false);
+		expect(isLeadSession([otherSkill])).toBe(false);
+	});
+
+	test("Trap codemode toolResult without frontmatter is not lead evidence", () => {
+		const entry = {
+			type: "message",
+			message: { role: "toolResult", content: [{ type: "text", text: '{"output":"M skills/herdr-delegate/SKILL.md"}' }] },
+		};
+		expect(isLeadSession([entry])).toBe(false);
+	});
+
+	test("R4 codemode-only lead evidence injects herdr-on-compact on session_compact", () => {
+		const api = install({ runHdLs: () => "" });
+		const entry = {
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						name: "codemode",
+						arguments: { code: 'const p=await Promise.allSettled([tools.read({path:"/home/u/.agents/skills/herdr-delegate/SKILL.md",offset:null,limit:null})])' },
+					},
+				],
+			},
+		};
+		api.emit("session_compact", {}, makeCtx([entry]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:\n\n")).toBe(true);
+		expect(content.endsWith(SKILL)).toBe(true);
+		expect(api.sent[0]?.message.customType).toBe("herdr-on-compact");
+	});
 });
