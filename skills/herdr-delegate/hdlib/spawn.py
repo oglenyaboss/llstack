@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import uuid
 from collections.abc import Sequence
@@ -235,6 +236,11 @@ def record_spawn(
     if not keep_ask_state:
         state.close_ask(name)
         state.remove(name, "brief-validated")
+        state.clear_critic_disposition(name)
+        state.clear_critic_porcelain(name)
+        state.remove(name, "red-exit")
+        state.remove(name, "red-out")
+        shutil.rmtree(environment.run_dir() / f"{name}.red", ignore_errors=True)
         state.write_failed_streak(name, 0)
     state.write_role(name, role)
     state.write_slot(name, slot)
@@ -401,8 +407,31 @@ def _cmd_spawn(
     if not role_file.is_file():
         raise HdError(f"no role file: {role_file}")
     tools = config.role_tools(resolved.role)
+    designer_top: Path | None = None
     if resolved.role == "designer":
-        wt.require_non_primary_worktree(directory)
+        designer_top = wt.require_non_primary_worktree(directory)
+    if resolved.role == "designer" and session and resolved.harness == "pi":
+        session_cwd = _pi_session_cwd(session)
+        if not session_cwd and not keep_ask_state:
+            raise HdError(
+                f"designer spawn --session {session}: could not read the session cwd;"
+                f" --cwd {directory} requires a session pinned to the same worktree"
+            )
+        if session_cwd:
+            try:
+                session_top = wt.require_non_primary_worktree(session_cwd)
+            except HdError as error:
+                raise HdError(
+                    f"designer spawn rejects --session pinned to {session_cwd},"
+                    f" not the requested worktree {directory}: {error}"
+                ) from error
+            if designer_top is None or Path(os.path.realpath(session_top)) != Path(
+                os.path.realpath(designer_top)
+            ):
+                raise HdError(
+                    f"designer spawn rejects --session pinned to {session_cwd},"
+                    f" not the requested worktree {directory}"
+                )
     extensions = pi_extension_args(resolved)
     validate_slot_models(path, slot, resolved, entries, extensions)
     for label, entry_harness, entry_model in entries:

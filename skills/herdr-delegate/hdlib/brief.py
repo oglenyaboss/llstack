@@ -124,8 +124,13 @@ def validate_designer_brief(brief: str) -> None:
             raise HdError(f"Scope path {path} is not allowed for designer: absolute paths")
         if ".." in path.split("/"):
             raise HdError(f"Scope path {path} is not allowed for designer: parent escapes")
-        normalized = path[2:] if path.startswith("./") else path
-        if normalized in (".", "", "*", "**", "**/*"):
+        normalized = path
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        if normalized in (".", ""):
+            raise HdError(f"Scope path {path} is not allowed for designer: whole-repo wildcard")
+        first_segment = normalized.split("/", 1)[0]
+        if any(character in first_segment for character in "*?[]"):
             raise HdError(f"Scope path {path} is not allowed for designer: whole-repo wildcard")
     if any(CHECK_LINE.match(line) for line in lines):
         report = _validate_check(brief, extract_check(brief))

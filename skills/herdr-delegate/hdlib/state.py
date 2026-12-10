@@ -431,6 +431,49 @@ def write_claims(name: str, claims: str) -> None:
     write_raw(name, "claims", claims)
 
 
+def write_critic_disposition(name: str, kind: str, reason: str) -> None:
+    payload = json.dumps({"kind": kind, "reason": reason}, ensure_ascii=False)
+    write(name, "critic-disposition", payload)
+
+
+def read_critic_disposition(name: str) -> tuple[str, str] | None:
+    if not exists(name, "critic-disposition"):
+        return None
+    value = read(name, "critic-disposition")
+    try:
+        parsed: Any = json.loads(value)
+    except json.JSONDecodeError:
+        lines = value.splitlines()
+        if lines:
+            return lines[0], "\n".join(lines[1:])
+        return None
+    if isinstance(parsed, dict):
+        kind = parsed.get("kind")
+        reason = parsed.get("reason")
+        if isinstance(kind, str) and kind and isinstance(reason, str):
+            return kind, reason
+    return None
+
+
+def clear_critic_disposition(name: str) -> None:
+    remove(name, "critic-disposition")
+
+
+def write_critic_porcelain(name: str, value: str) -> None:
+    path(name, "critic-porcelain").write_bytes(value.encode("utf-8", "surrogateescape"))
+
+
+def read_critic_porcelain(name: str) -> str | None:
+    target = path(name, "critic-porcelain")
+    if not target.is_file():
+        return None
+    return target.read_bytes().decode("utf-8", "surrogateescape")
+
+
+def clear_critic_porcelain(name: str) -> None:
+    remove(name, "critic-porcelain")
+
+
 def tried_models(name: str) -> list[str]:
     return [*read_tried(name), read_model(name)]
 

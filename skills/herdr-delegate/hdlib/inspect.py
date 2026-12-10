@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,32 @@ def screen_tail(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     return _agent_read(name, 40, client=client).stdout
 
 
+_STATUS_LINE = re.compile(r"^\s*(?:status|статус)\s*:", re.IGNORECASE)
+
+
+def rewrite_status_failed(text: str) -> str:
+    rewritten: list[str] = []
+    replaced = False
+    for line in text.splitlines():
+        if _STATUS_LINE.match(line):
+            if not replaced:
+                rewritten.append("STATUS: failed")
+                replaced = True
+        else:
+            rewritten.append(line)
+    if not replaced:
+        rewritten.insert(0, "STATUS: failed")
+    return "\n".join(rewritten)
+
+
+def apply_critic_disposition(name: str, text: str) -> str:
+    disposition = state.read_critic_disposition(name)
+    if disposition is None:
+        return text
+    kind, reason = disposition
+    return f"{rewrite_status_failed(text)}\n--- critic: {kind} ({reason})"
+
+
 def print_result(
     name: str, *, client: HerdrClient, zcode: ZCodeAdapter, show_unsettled: bool = True
 ) -> str:
@@ -51,12 +78,12 @@ def print_result(
         result = f"STATUS: no_reply\n--- screen tail:\n{tail}"
         if unsettled:
             result += f"\n[unsettled — run hd wait {name}]"
-        return result
+        return apply_critic_disposition(name, result)
     ctx = zcode.ctx(name) if kind == "zcode" else state.agent_ctx(name, client)
     result = f"{text}\nctx={ctx}"
     if unsettled:
         result += f"\n[unsettled — run hd wait {name}]"
-    return result
+    return apply_critic_disposition(name, result)
 
 
 def cmd_diff(name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:

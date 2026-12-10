@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import hdlib.brief as briefs
 import hdlib.config as config
 import hdlib.herdr as herdr
+import hdlib.reply as reply
 import hdlib.verify as verify
 import hdlib.wt as wt
 import pytest
@@ -505,3 +507,278 @@ def test_copied_skill_loads_designer_and_ui_critic(hd_env: HdEnv) -> None:
     assert f"--append-system-prompt {copy / 'roles' / 'designer.md'}" in hd_env.start_args("d1")
     spawn_ok(hd_env, "uc", "uc", executable=copy / "hd")
     assert f"--append-system-prompt {copy / 'roles' / 'ui-critic.md'}" in hd_env.start_args("uc")
+
+
+def test_designer_spawn_rejects_primary_pinned_session(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    linked = linked_worktree(hd_env)
+    main_session = hd_env.root / "main-session.jsonl"
+    main_session.write_text(
+        json.dumps({"type": "session", "cwd": str(hd_env.repo)}) + "\n", encoding="utf-8"
+    )
+    refused = hd_env.hd("spawn", "d1", "des", "--cwd", str(linked), "--session", str(main_session))
+    assert refused.returncode != 0, refused.output
+    assert "--session" in refused.output
+    assert hd_env.pane_calls() == 0
+    linked_session = hd_env.root / "linked-session.jsonl"
+    linked_session.write_text(
+        json.dumps({"type": "session", "cwd": str(linked)}) + "\n", encoding="utf-8"
+    )
+    spawned = spawn_ok(hd_env, "d1", "des", "--cwd", str(linked), "--session", str(linked_session))
+    assert "role=designer" in spawned
+
+
+def test_ui_critic_failed_settlement_replays_on_wait_and_result(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    spawn_ok(hd_env, "uc", "uc")
+    done_turn(hd_env, payload=False)
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    assert "STATUS: failed" in answered.output
+    assert "STATUS: done" not in answered.output
+    assert "--- critic: invalid" in answered.output
+    waited = hd_env.hd("wait", "uc")
+    assert waited.returncode == 0, waited.output
+    assert "STATUS: failed" in waited.output
+    assert "STATUS: done" not in waited.output
+    assert "--- critic: invalid" in waited.output
+    result = hd_env.hd("result", "uc")
+    assert result.returncode == 0, result.output
+    assert "STATUS: failed" in result.output
+    assert "STATUS: done" not in result.output
+    assert "--- critic: invalid" in result.output
+    done_turn(hd_env, payload=True)
+    again = hd_env.hd("ask", "uc", "Critique again.")
+    assert again.returncode == 0, again.output
+    assert "STATUS: done" in again.output
+    assert "--- critic:" not in again.output
+
+
+def test_ui_critic_needs_decision_edit_rewrites_status(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    spawn_ok(hd_env, "uc", "uc")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "write_payload(target)\n"
+        "Path('src/evil.txt').write_text('evil\\n', encoding='utf-8')\n"
+        "turn(session, 'STATUS: needs_decision\\nQUESTION: q?')\n",
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    assert reply.status_line(answered.output) == "STATUS: failed"
+    assert "STATUS: needs_decision" not in answered.output
+    assert "QUESTION: q?" in answered.output
+    assert "--- critic: invalid" in answered.output
+
+
+def test_diff_changed_strict_subdir_relative_and_quote(hd_env: HdEnv) -> None:
+    assert hd_env.git("config", "diff.relative", "true").returncode == 0
+    base = herdr.snapshot_tree(hd_env.repo)
+    assert base
+    (hd_env.repo / "src" / "a.txt").write_text("changed\n", encoding="utf-8")
+    assert verify.diff_changed_strict(hd_env.repo / "src", base) == ["src/a.txt"]
+    (hd_env.repo / "src" / 'quote"file').write_text("quoted\n", encoding="utf-8")
+    assert verify.diff_changed_strict(hd_env.repo / "src", base) == [
+        "src/a.txt",
+        'src/quote"file',
+    ]
+
+
+def test_designer_quote_filename_scope(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    linked = linked_worktree(hd_env)
+    spawn_ok(hd_env, "d1", "des", "--cwd", str(linked))
+    done_turn(
+        hd_env,
+        extra="Path('src/quote\"file').write_text('proposal\\n', encoding='utf-8')\n",
+    )
+    answered = hd_env.hd("ask", "d1", 'Goal: x\nScope: `src/quote"file`', cwd=linked)
+    assert answered.returncode == 0, answered.output
+    assert "--- scope: 1 changed, 0 outside Scope" in answered.output
+    assert "--- autofix" not in answered.output
+    assert hd_env.prompt_calls() == 1
+
+
+def test_ui_critic_staged_index_mutation_fails_closed(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    spawn_ok(hd_env, "uc", "uc")
+    done_turn(
+        hd_env,
+        extra=(
+            "Path('src/a.txt').write_text('staged\\n', encoding='utf-8')\n"
+            "subprocess.run(['git', 'add', 'src/a.txt'], check=True)\n"
+            "Path('src/a.txt').write_text('base\\n', encoding='utf-8')\n"
+        ),
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    assert "STATUS: failed" in answered.output
+    assert "STATUS: done" not in answered.output
+    assert "--- critic: invalid" in answered.output
+    assert last_ask(hd_env, "uc")["status"] == "STATUS: invalid"
+
+
+def test_ui_critic_submodule_dirty_fails_closed(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    subsrc = hd_env.root / "subsrc"
+    subsrc.mkdir()
+    assert hd_env.git("init", "-q", cwd=subsrc).returncode == 0
+    (subsrc / "sub.txt").write_text("sub\n", encoding="utf-8")
+    assert hd_env.git("add", "sub.txt", cwd=subsrc).returncode == 0
+    committed = hd_env.git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "init",
+        cwd=subsrc,
+    )
+    assert committed.returncode == 0, committed.stderr
+    added = hd_env.git(
+        "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(subsrc), "kit"
+    )
+    assert added.returncode == 0, added.stderr
+    linked_commit = hd_env.git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "add kit",
+    )
+    assert linked_commit.returncode == 0, linked_commit.stderr
+    spawn_ok(hd_env, "uc", "uc")
+    done_turn(
+        hd_env,
+        extra="Path('kit/sub.txt').write_text('dirty\\n', encoding='utf-8')\n",
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    assert "STATUS: failed" in answered.output
+    assert "STATUS: done" not in answered.output
+    assert "--- critic: invalid" in answered.output
+
+
+def test_validate_designer_brief_glob_prefixes() -> None:
+    briefs.validate_designer_brief("Goal: x\nScope: `src/views/**`")
+    briefs.validate_designer_brief("Goal: x\nScope: `src/a.tsx`")
+    for pattern in ("?*", "***", "*/a.ts", "./*", "*", "**", "**/*"):
+        with pytest.raises(HdError):
+            briefs.validate_designer_brief(f"Goal: x\nScope: `{pattern}`")
+
+
+def test_resolve_slot_rejects_non_string_model(tmp_path: Path) -> None:
+    for bad_model in (False, 123):
+        cfg = {
+            "default": {"harness": "pi", "model": "prov/cheap"},
+            "slots": {"des": {"role": "designer", "model": bad_model}},
+        }
+        with pytest.raises(HdError, match="requires an explicit model"):
+            config.resolve_slot(cfg, "des", env={"HOME": str(tmp_path)})
+        cfg["slots"] = {"uc": {"role": "ui-critic", "model": bad_model}}
+        with pytest.raises(HdError, match="requires an explicit model"):
+            config.resolve_slot(cfg, "uc", env={"HOME": str(tmp_path)})
+
+
+def test_ui_critic_provider_error_journals_and_flags_edit(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    spawn_ok(hd_env, "uc", "uc")
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "Path('src/evil.txt').write_text('evil\\n', encoding='utf-8')\n"
+        "turn(session, 'partial', 'error', 'overloaded')\n",
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    assert "overloaded" in answered.output
+    assert "--- critic: invalid" in answered.output
+    assert "--- scope: 1 changed, 1 outside Scope" in answered.output
+    assert hd_env.prompt_calls() == 2
+    entry = last_ask(hd_env, "uc")
+    assert entry["role"] == "ui-critic"
+    assert entry["changed"] == ["src/evil.txt"]
+
+
+def test_sk_auto_spawn_designer_validates_scope(hd_env: HdEnv) -> None:
+    write_models(hd_env)
+    hd_env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {
+                "sidekick": {
+                    "role": "designer",
+                    "harness": "pi",
+                    "model": "prov/strong",
+                    "fallback": [],
+                }
+            },
+        }
+    )
+    linked = linked_worktree(hd_env)
+    refused = hd_env.hd("ask", "sk", "Continue.", cwd=linked)
+    assert refused.returncode != 0, refused.output
+    assert last_rejected(hd_env)["kind"] == "designer_brief"
+
+
+def test_designer_journal_records_changed(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    linked = linked_worktree(hd_env)
+    spawn_ok(hd_env, "d1", "des", "--cwd", str(linked))
+    done_turn(
+        hd_env,
+        extra=(
+            "Path('src').mkdir(exist_ok=True)\n"
+            "Path('src/a.tsx').write_text('proposal\\n', encoding='utf-8')\n"
+        ),
+    )
+    answered = hd_env.hd("ask", "d1", "Goal: x\nScope: `src/a.tsx`", cwd=linked)
+    assert answered.returncode == 0, answered.output
+    assert "--- scope: 1 changed, 0 outside Scope" in answered.output
+    assert last_ask(hd_env, "d1")["changed"] == ["src/a.tsx"]
+
+
+def test_designer_reused_name_ignores_stale_red(hd_env: HdEnv) -> None:
+    ui_config(hd_env)
+    linked = linked_worktree(hd_env)
+    spawn_ok(hd_env, "d1", "des", "--cwd", str(linked))
+    (hd_env.run_dir / "d1.red-exit").write_text("0\n", encoding="utf-8")
+    (hd_env.run_dir / "d1.red-out").write_text("stale\n", encoding="utf-8")
+    done_turn(
+        hd_env,
+        extra=(
+            "Path('src').mkdir(exist_ok=True)\n"
+            "Path('src/a.tsx').write_text('proposal\\n', encoding='utf-8')\n"
+        ),
+    )
+    answered = hd_env.hd("ask", "d1", "Goal: x\nScope: `src/a.tsx`", cwd=linked)
+    assert answered.returncode == 0, answered.output
+    assert "--- autofix" not in answered.output
+    assert hd_env.prompt_calls() == 1
+    assert not hd_env.has_state("d1.red-exit")
+    assert last_ask(hd_env, "d1")["red_exit"] is None
+
+
+def test_ui_docs_contracts() -> None:
+    designer = (SKILL / "roles" / "designer.md").read_text(encoding="utf-8")
+    assert "no files outside the worktree except the assigned OUTPUT_FILE." in designer
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    for kind in ("designer_worktree", "designer_brief", "ui_critic_brief"):
+        assert kind in skill, f"SKILL.md: missing rejected kind {kind}"
+    assert "ZCode (standard roles" in skill
+    assert "experimental UI roles are pi-only" in skill
+    root = SKILL.parents[1]
+    install = (root / "INSTALL.md").read_text(encoding="utf-8")
+    assert "ZCode (standard roles" in install
+    assert "experimental UI roles are pi-only" in install
+    assert "worker brief's Check" in install
+    ui = (SKILL / "experimental" / "ui.md").read_text(encoding="utf-8")
+    assert "within the calling lead pane's run directory" in ui

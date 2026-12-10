@@ -26,7 +26,7 @@ Strict for every proposal, pre-code first:
 6. Proper aspect/contain: plans, diagrams, and floorplans keep their aspect with `contain`; photos use their natural aspect and `cover` cropping deliberately. Never stretch either.
 7. Visible editing affordances: when a screen edits, the affordance (button, menu, drag handle, focus ring) is visible and reachable, not hover-only or keyboard-only-hidden.
 8. Screen-local unexported candidate primitives only: build any needed primitive inside the candidate screen file, unexported, so it cannot leak. Never edit the shared UI kit/tokens/prod hosts — never edit shared UI kit, shared design tokens, or production host shells, routes, or save contracts. If the candidate needs one, stop (`STATUS: needs_decision`) and hand back the gap.
-9. Never commit/push: leave all work uncommitted in the worktree. No commits, no pushes, no branches promoted, no files outside the worktree.
+9. Never commit/push: leave all work uncommitted in the worktree. No commits, no pushes, no branches promoted, no files outside the worktree except the assigned OUTPUT_FILE.
 
 Composition choices (layout grid, density, ordering, grouping) are yours to make and defend in the notes; do not stop for them. Product behavior (new fetches, business mappings, permission rules) is not yours to invent.
 

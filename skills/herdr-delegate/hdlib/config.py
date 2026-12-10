@@ -151,17 +151,24 @@ def resolve_slot(
     )
     resolved_role = _string(role)
     strict_pin = resolved_role in STRICT_PIN_ROLES
+    strict_model: str | None = None
     if strict_pin:
-        if not _string(configured.get("model")).strip():
+        raw_model = configured.get("model")
+        if not isinstance(raw_model, str) or not raw_model.strip():
             raise HdError(
                 f"slot {slot}: role {resolved_role} requires an explicit model in its slot"
                 " config (cannot inherit default.model)"
             )
+        strict_model = raw_model.strip()
         configured_fallback = configured.get("fallback")
         if isinstance(configured_fallback, list) and configured_fallback:
             raise HdError(f"slot {slot}: role {resolved_role} does not allow a fallback chain")
     base_harness = _first(configured.get("harness"), defaults.get("harness"))
-    base_model = _first(configured.get("model"), defaults.get("model"))
+    base_model: Any = (
+        strict_model
+        if strict_model is not None
+        else _first(configured.get("model"), defaults.get("model"))
+    )
     base_thinking = _first(configured.get("thinking"), defaults.get("thinking"))
     pi_extensions = _strings(
         _first(configured.get("pi_extensions"), defaults.get("pi_extensions"), [])

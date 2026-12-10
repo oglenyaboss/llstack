@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -273,6 +274,12 @@ def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
     raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
 
 
+def _clear_red_artifacts(name: str) -> None:
+    state.remove(name, "red-exit")
+    state.remove(name, "red-out")
+    shutil.rmtree(environment.run_dir() / f"{name}.red", ignore_errors=True)
+
+
 def _restore_interrupted_red(name: str, cwd: str) -> list[str]:
     directory = environment.run_dir()
     red = directory / f"{name}.red"
@@ -329,6 +336,9 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     check = briefs.extract_check(brief)
     red_field = briefs.extract_red(brief)
     role = state.read_role(name) or "unknown"
+    if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
+        prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
+        role = state.read_role(name) or "unknown"
     try:
         briefs.validate_readonly_brief(role, brief)
     except HdError as error:
@@ -380,10 +390,6 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                 cwd=designer_cwd,
             )
             raise
-
-    if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
-        prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
-        role = state.read_role(name) or "unknown"
 
     if role == "sidekick":
         check = ""
@@ -516,6 +522,10 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         state.remove(name, "gates-s")
         state.remove(name, "provider-errors")
         state.remove(name, "archived-provider-errors")
+        state.clear_critic_disposition(name)
+        state.clear_critic_porcelain(name)
+        if role != "worker":
+            _clear_red_artifacts(name)
         state.touch_brief_validated(name)
 
     out = directory / f"{name}-{seq:02d}.md"
@@ -537,6 +547,13 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     except HdError:
         tree = ""
     state.write_base(name, tree)
+    if role == "ui-critic":
+        try:
+            state.write_critic_porcelain(name, verify.git_porcelain_strict(cwd))
+        except HdError:
+            state.clear_critic_porcelain(name)
+    if role != "worker":
+        _clear_red_artifacts(name)
     offset = 0
     if session and Path(session).is_file():
         offset = Path(session).read_bytes().count(b"\n")
@@ -938,6 +955,106 @@ def settle_ask(
             ]
             if skip:
                 lines.append(skip)
+            if state.read_role(name) == "ui-critic":
+                critic_kind_p: str | None = None
+                critic_reason_p = ""
+                critic_cwd = state.read_cwd(name)
+                critic_base = state.read_base(name)
+                critic_start_head = state.read_head(name)
+                critic_cur_head = _git_stdout(critic_cwd, "rev-parse", "HEAD")[1]
+                critic_scope = ""
+                critic_changed: list[str] = []
+                porcelain_cur_p: str | None = None
+                porcelain_start = state.read_critic_porcelain(name)
+                if not critic_base:
+                    critic_kind_p = "inconclusive"
+                    critic_reason_p = "missing base snapshot"
+                    state.remove(name, "changed")
+                    state.remove(name, "outside")
+                elif (
+                    not critic_start_head
+                    or not critic_cur_head
+                    or critic_start_head != critic_cur_head
+                ):
+                    critic_kind_p = "inconclusive"
+                    if critic_start_head and critic_cur_head:
+                        critic_reason_p = (
+                            f"HEAD moved ({critic_start_head[:7]}..{critic_cur_head[:7]})"
+                        )
+                    else:
+                        critic_reason_p = "missing or moved HEAD"
+                    state.remove(name, "changed")
+                    state.remove(name, "outside")
+                else:
+                    try:
+                        critic_changed = verify.diff_changed_strict(critic_cwd, critic_base)
+                    except HdError as diff_error_p:
+                        critic_kind_p = "inconclusive"
+                        critic_reason_p = str(diff_error_p)
+                        state.remove(name, "changed")
+                        state.remove(name, "outside")
+                    else:
+                        (directory / f"{name}.changed").write_text(
+                            "".join(f"{path}\n" for path in critic_changed), encoding="utf-8"
+                        )
+                        (directory / f"{name}.outside").write_text(
+                            "".join(f"{path}\n" for path in critic_changed), encoding="utf-8"
+                        )
+                        critic_scope = (
+                            f"--- scope: {len(critic_changed)} changed,"
+                            f" {len(critic_changed)} outside Scope"
+                        )
+                        if critic_changed:
+                            critic_scope += "\n" + "\n".join(critic_changed)
+                        try:
+                            porcelain_cur_p = verify.git_porcelain_strict(critic_cwd)
+                        except HdError as porcelain_error_p:
+                            critic_kind_p = "inconclusive"
+                            critic_reason_p = str(porcelain_error_p)
+                        else:
+                            if porcelain_start is None:
+                                critic_kind_p = "inconclusive"
+                                critic_reason_p = "missing critic porcelain snapshot"
+                if critic_kind_p is None and critic_changed:
+                    critic_kind_p = "invalid"
+                    critic_reason_p = f"{len(critic_changed)} file(s) changed during ui-critic ask"
+                if (
+                    critic_kind_p is None
+                    and porcelain_start is not None
+                    and porcelain_cur_p is not None
+                    and porcelain_cur_p != porcelain_start
+                ):
+                    critic_kind_p = "invalid"
+                    critic_reason_p = "ui-critic modified git index or submodule state"
+                if critic_kind_p is not None:
+                    if not critic_scope:
+                        critic_scope = f"--- scope: unverifiable ({critic_reason_p})"
+                    lines[0] = "STATUS: failed"
+                    lines.append(critic_scope)
+                    lines.append(f"--- critic: {critic_kind_p} ({critic_reason_p})")
+                    state.write_critic_disposition(name, critic_kind_p, critic_reason_p)
+                archived_p = state.read_archived_provider_errors(name)
+                session_p = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+                state.write_provider_errors(
+                    name,
+                    [
+                        *archived_p,
+                        *[reply.sanitize_provider_error(item) for item in session_p],
+                    ],
+                )
+                journal.journal_ask(
+                    name,
+                    None,
+                    run_dir=directory,
+                    run_root=environment.run_root(),
+                    reply=text,
+                    ctx=_ctx(name, client, zcode),
+                    status_override=(
+                        f"STATUS: {critic_kind_p}"
+                        if critic_kind_p is not None
+                        else "STATUS: provider_error"
+                    ),
+                )
             return Settlement("\n".join(lines), True)
         state.touch_retried(name)
         _close_turn_model_time(name, _error_ts(name, client, zcode))
@@ -1041,6 +1158,17 @@ def settle_ask(
             state.remove(name, "outside")
             changed = []
             outside = []
+        porcelain_start = state.read_critic_porcelain(name)
+        porcelain_cur: str | None = None
+        porcelain_error: str | None = None
+        if base:
+            try:
+                porcelain_cur = verify.git_porcelain_strict(cwd)
+            except HdError as porcelain_exc:
+                porcelain_error = str(porcelain_exc)
+            else:
+                if porcelain_start is None:
+                    porcelain_error = "missing critic porcelain snapshot"
         critic_failure: tuple[str, str] | None = None
         if reply.reply_done(text) and not payload_ok:
             critic_failure = ("invalid", "OUTPUT_FILE is missing or empty")
@@ -1054,13 +1182,22 @@ def settle_ask(
             critic_failure = ("inconclusive", head_reason)
         elif diff_error is not None:
             critic_failure = ("inconclusive", diff_error)
+        elif porcelain_error is not None:
+            critic_failure = ("inconclusive", porcelain_error)
         elif changed:
             critic_failure = (
                 "invalid",
                 f"{len(changed)} file(s) changed during ui-critic ask",
             )
+        elif (
+            porcelain_start is not None
+            and porcelain_cur is not None
+            and porcelain_cur != porcelain_start
+        ):
+            critic_failure = ("invalid", "ui-critic modified git index or submodule state")
         if critic_failure is not None:
             critic_kind, critic_reason = critic_failure
+            state.write_critic_disposition(name, critic_kind, critic_reason)
             critic_block = f"--- critic: {critic_kind} ({critic_reason})"
             if not scope_block:
                 scope_block = f"--- scope: unverifiable ({critic_reason})"
@@ -1177,6 +1314,8 @@ def settle_ask(
     red_files: list[str] = []
     _tests, red_files = verify.red_candidates(changed)
     red_rc: int | None = None
+    if role in ("ui-critic", "designer"):
+        _clear_red_artifacts(name)
     try:
         if role not in ("ui-critic", "designer"):
             red_rc = verify.run_red(
@@ -1377,20 +1516,7 @@ def settle_ask(
             )
     result_text = inspect.print_result(name, client=client, zcode=zcode, show_unsettled=False)
     if critic_kind is not None:
-        rewritten: list[str] = []
-        replaced_status = False
-        for line in result_text.splitlines():
-            stripped = line.strip()
-            lowered = stripped.lower()
-            is_status = lowered.startswith("status:") or lowered.startswith("статус:")
-            if is_status and ("done" in lowered or "готово" in lowered):
-                rewritten.append("STATUS: failed")
-                replaced_status = True
-            else:
-                rewritten.append(line)
-        if not replaced_status and "STATUS: failed" not in "\n".join(rewritten):
-            rewritten.insert(0, "STATUS: failed")
-        result_text = "\n".join(rewritten)
+        critic_block = ""
     parts.append(result_text)
     timing_block = ""
     submit_ts = state.read_submit_ts(name)

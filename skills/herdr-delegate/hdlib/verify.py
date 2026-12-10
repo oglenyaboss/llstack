@@ -274,16 +274,20 @@ def _write_lines(path: Path, values: Sequence[str]) -> None:
 
 
 def _diff_changed(cwd: str | Path, base: str) -> list[str]:
+    root = herdr.tree_root(cwd)
     completed = subprocess.run(
         [
             "git",
             "-C",
-            str(cwd),
+            str(root),
+            "-c",
+            "diff.relative=false",
             "-c",
             "core.quotePath=false",
             "diff",
             "--no-renames",
             "--name-only",
+            "-z",
             base,
             herdr.snapshot_tree(cwd),
         ],
@@ -292,7 +296,7 @@ def _diff_changed(cwd: str | Path, base: str) -> list[str]:
     if completed.returncode != 0:
         return []
     return [
-        line.decode("utf-8", "surrogateescape") for line in completed.stdout.split(b"\n") if line
+        part.decode("utf-8", "surrogateescape") for part in completed.stdout.split(b"\x00") if part
     ]
 
 
@@ -305,16 +309,20 @@ def diff_changed_strict(cwd: str | Path, base: str) -> list[str]:
         raise HdError(f"git snapshot failed in {cwd}: {error}") from error
     if not current:
         raise HdError(f"git snapshot failed in {cwd}: not a git tree")
+    root = herdr.tree_root(cwd)
     completed = subprocess.run(
         [
             "git",
             "-C",
-            str(cwd),
+            str(root),
+            "-c",
+            "diff.relative=false",
             "-c",
             "core.quotePath=false",
             "diff",
             "--no-renames",
             "--name-only",
+            "-z",
             base,
             current,
         ],
@@ -324,8 +332,32 @@ def diff_changed_strict(cwd: str | Path, base: str) -> list[str]:
         detail = completed.stderr.decode("utf-8", errors="replace").strip()
         raise HdError(f"git diff failed in {cwd}: {detail or 'exit ' + str(completed.returncode)}")
     return [
-        line.decode("utf-8", "surrogateescape") for line in completed.stdout.split(b"\n") if line
+        part.decode("utf-8", "surrogateescape") for part in completed.stdout.split(b"\x00") if part
     ]
+
+
+def git_porcelain_strict(cwd: str | Path) -> str:
+    root = herdr.tree_root(cwd)
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "diff.relative=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="surrogateescape").strip()
+        raise HdError(
+            f"git status failed in {cwd}: {detail or 'exit ' + str(completed.returncode)}"
+        )
+    return completed.stdout.decode("utf-8", "surrogateescape")
 
 
 def run_scope(
@@ -350,6 +382,8 @@ def run_scope(
             return []
         cwd = _read(directory, name, "cwd") or cwd or os.getcwd()
         changed = _diff_changed(cwd, base)
+        _write_lines(directory / f"{name}.changed", changed)
+    elif directory is not None and name is not None:
         _write_lines(directory / f"{name}.changed", changed)
     if scope is None:
         if directory is None or name is None:

@@ -241,18 +241,19 @@ def render(stats: Stats) -> str:
     strong_line = (
         f"- **{cheap_pct}%** ran on cheap models. The rest ran on strong models: {strong}."
     )
+    agent_label = "an agent" if stats.designers or stats.ui_critics else "a worker"
     lines = [
         f"`hd` writes one line per task to a local journal. From {start_str} to {end_str}:",
         "",
         delegated,
         strong_line,
         (
-            f'- **{stats.autofixed}** times a worker said "done" and a gate disagreed, '
+            f'- **{stats.autofixed}** times {agent_label} said "done" and a gate disagreed, '
             f"so `hd` sent the task back. That is {autofix_pct}% of the {stats.autofix_total} "
             "tasks since auto-return shipped."
         ),
         (
-            f"- **{stats.decisions}** times a worker stopped and asked for a decision "
+            f"- **{stats.decisions}** times {agent_label} stopped and asked for a decision "
             "instead of guessing."
         ),
         (
