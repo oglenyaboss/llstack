@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, state, wt
+from . import config, herdr, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
@@ -237,10 +236,11 @@ def record_spawn(
         state.close_ask(name)
         state.remove(name, "brief-validated")
         state.clear_critic_disposition(name)
-        state.clear_critic_porcelain(name)
+        state.clear_critic_state(name)
         state.remove(name, "red-exit")
         state.remove(name, "red-out")
-        shutil.rmtree(environment.run_dir() / f"{name}.red", ignore_errors=True)
+        state.remove(name, "check-exit")
+        state.remove(name, "check-out")
         state.write_failed_streak(name, 0)
     state.write_role(name, role)
     state.write_slot(name, slot)
@@ -410,6 +410,8 @@ def _cmd_spawn(
     designer_top: Path | None = None
     if resolved.role == "designer":
         designer_top = wt.require_non_primary_worktree(directory)
+    if session and resolved.harness == "pi":
+        session = str(Path(session).resolve())
     if resolved.role == "designer" and session and resolved.harness == "pi":
         session_cwd = _pi_session_cwd(session)
         if not session_cwd and not keep_ask_state:
@@ -419,14 +421,14 @@ def _cmd_spawn(
             )
         if session_cwd:
             try:
-                session_top = wt.require_non_primary_worktree(session_cwd)
+                wt.require_non_primary_worktree(session_cwd)
             except HdError as error:
                 raise HdError(
                     f"designer spawn rejects --session pinned to {session_cwd},"
                     f" not the requested worktree {directory}: {error}"
                 ) from error
-            if designer_top is None or Path(os.path.realpath(session_top)) != Path(
-                os.path.realpath(designer_top)
+            if designer_top is None or Path(os.path.realpath(session_cwd)) != Path(
+                os.path.realpath(directory)
             ):
                 raise HdError(
                     f"designer spawn rejects --session pinned to {session_cwd},"
@@ -441,6 +443,21 @@ def _cmd_spawn(
     if resolved.role == "researcher" and pi_count and not resolved.pi_extensions:
         raise HdError(f"slot {slot} runs researcher on pi without pi_extensions in {path}")
     fallback = fallback_text(resolved.fallback)
+    if not keep_ask_state:
+        red = environment.run_dir() / f"{name}.red"
+        if (red / "list").is_file():
+            if not state.exists(name, "cwd"):
+                raise HdError(
+                    f"cannot spawn {name}: interrupted red run at {red} has no recorded cwd;"
+                    " backup left intact"
+                )
+            old_cwd = state.read_cwd(name)
+            if not Path(old_cwd).is_dir():
+                raise HdError(
+                    f"cannot spawn {name}: interrupted red run at {red} recorded cwd"
+                    f" {old_cwd} is not a directory; backup left intact"
+                )
+            verify.restore_red(herdr.tree_root(old_cwd), red)
     if resolved.harness == "zcode":
 
         def place(target: str) -> str:

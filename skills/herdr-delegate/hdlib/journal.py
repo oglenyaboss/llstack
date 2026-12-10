@@ -20,12 +20,29 @@ def _read(run_dir: Path, name: str, suffix: str, default: str = "") -> str:
         return default
 
 
+def _decode_line_list(data: bytes) -> list[str]:
+    if data.startswith(b"\x00"):
+        body = data[1:]
+        if not body:
+            return []
+        parts = body.split(b"\x00")
+        if parts and parts[-1] == b"":
+            parts.pop()
+        return [part.decode("utf-8", "replace") for part in parts]
+    text = data.decode("utf-8", "replace")
+    if not text:
+        return []
+    core = text[:-1] if text.endswith("\n") else text
+    if not core:
+        return []
+    return core.split("\n")
+
+
 def _lines(run_dir: Path, name: str, suffix: str) -> list[str]:
     try:
         target = run_dir / f"{name}.{suffix}"
         if suffix in ("scope", "changed", "outside"):
-            with target.open(encoding="utf-8", errors="replace", newline="\n") as handle:
-                return [line.removesuffix("\n") for line in handle]
+            return _decode_line_list(target.read_bytes())
         return target.read_text(encoding="utf-8").splitlines()
     except OSError:
         return []

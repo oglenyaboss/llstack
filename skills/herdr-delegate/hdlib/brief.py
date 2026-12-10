@@ -130,7 +130,9 @@ def validate_designer_brief(brief: str) -> None:
         if normalized in (".", ""):
             raise HdError(f"Scope path {path} is not allowed for designer: whole-repo wildcard")
         first_segment = normalized.split("/", 1)[0]
-        if any(character in first_segment for character in "*?[]"):
+        if first_segment in (".", "..") or any(
+            character in first_segment for character in "*?[]()\\"
+        ):
             raise HdError(f"Scope path {path} is not allowed for designer: whole-repo wildcard")
     if any(CHECK_LINE.match(line) for line in lines):
         report = _validate_check(brief, extract_check(brief))

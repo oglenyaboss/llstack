@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -274,10 +273,17 @@ def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
     raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
 
 
+def _display_path(value: str) -> str:
+    return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _display_paths(values: Sequence[str]) -> str:
+    return "\n".join(_display_path(value) for value in values)
+
+
 def _clear_red_artifacts(name: str) -> None:
     state.remove(name, "red-exit")
     state.remove(name, "red-out")
-    shutil.rmtree(environment.run_dir() / f"{name}.red", ignore_errors=True)
 
 
 def _restore_interrupted_red(name: str, cwd: str) -> list[str]:
@@ -522,8 +528,10 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         state.remove(name, "gates-s")
         state.remove(name, "provider-errors")
         state.remove(name, "archived-provider-errors")
+        state.remove(name, "check-exit")
+        state.remove(name, "check-out")
         state.clear_critic_disposition(name)
-        state.clear_critic_porcelain(name)
+        state.clear_critic_state(name)
         if role != "worker":
             _clear_red_artifacts(name)
         state.touch_brief_validated(name)
@@ -549,9 +557,9 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     state.write_base(name, tree)
     if role == "ui-critic":
         try:
-            state.write_critic_porcelain(name, verify.git_porcelain_strict(cwd))
+            state.write_critic_state(name, verify.git_state_fingerprint_strict(cwd))
         except HdError:
-            state.clear_critic_porcelain(name)
+            state.clear_critic_state(name)
     if role != "worker":
         _clear_red_artifacts(name)
     offset = 0
@@ -830,7 +838,7 @@ def _autofix_message(
             f"\n{_tail(directory / f'{name}.check-out', 40)}"
         )
     if outside_fail:
-        scope = " ".join(state.read_scope(name))
+        scope = " ".join(_display_path(value) for value in state.read_scope(name))
         message += (
             f"\nFiles changed outside Scope: {outside.replace(chr(10), ' ')}. Scope: {scope}."
             " Revert those files; if the brief requires them, say so under QUESTION."
@@ -964,8 +972,8 @@ def settle_ask(
                 critic_cur_head = _git_stdout(critic_cwd, "rev-parse", "HEAD")[1]
                 critic_scope = ""
                 critic_changed: list[str] = []
-                porcelain_cur_p: str | None = None
-                porcelain_start = state.read_critic_porcelain(name)
+                fingerprint_cur_p: str | None = None
+                fingerprint_start = state.read_critic_state(name)
                 if not critic_base:
                     critic_kind_p = "inconclusive"
                     critic_reason_p = "missing base snapshot"
@@ -994,35 +1002,31 @@ def settle_ask(
                         state.remove(name, "changed")
                         state.remove(name, "outside")
                     else:
-                        (directory / f"{name}.changed").write_text(
-                            "".join(f"{path}\n" for path in critic_changed), encoding="utf-8"
-                        )
-                        (directory / f"{name}.outside").write_text(
-                            "".join(f"{path}\n" for path in critic_changed), encoding="utf-8"
-                        )
+                        verify._write_lines(directory / f"{name}.changed", critic_changed)
+                        verify._write_lines(directory / f"{name}.outside", critic_changed)
                         critic_scope = (
                             f"--- scope: {len(critic_changed)} changed,"
                             f" {len(critic_changed)} outside Scope"
                         )
                         if critic_changed:
-                            critic_scope += "\n" + "\n".join(critic_changed)
+                            critic_scope += "\n" + _display_paths(critic_changed)
                         try:
-                            porcelain_cur_p = verify.git_porcelain_strict(critic_cwd)
-                        except HdError as porcelain_error_p:
+                            fingerprint_cur_p = verify.git_state_fingerprint_strict(critic_cwd)
+                        except HdError as fingerprint_error_p:
                             critic_kind_p = "inconclusive"
-                            critic_reason_p = str(porcelain_error_p)
+                            critic_reason_p = str(fingerprint_error_p)
                         else:
-                            if porcelain_start is None:
+                            if fingerprint_start is None:
                                 critic_kind_p = "inconclusive"
-                                critic_reason_p = "missing critic porcelain snapshot"
+                                critic_reason_p = "missing critic state snapshot"
                 if critic_kind_p is None and critic_changed:
                     critic_kind_p = "invalid"
                     critic_reason_p = f"{len(critic_changed)} file(s) changed during ui-critic ask"
                 if (
                     critic_kind_p is None
-                    and porcelain_start is not None
-                    and porcelain_cur_p is not None
-                    and porcelain_cur_p != porcelain_start
+                    and fingerprint_start is not None
+                    and fingerprint_cur_p is not None
+                    and fingerprint_cur_p != fingerprint_start
                 ):
                     critic_kind_p = "invalid"
                     critic_reason_p = "ui-critic modified git index or submodule state"
@@ -1033,6 +1037,8 @@ def settle_ask(
                     lines.append(critic_scope)
                     lines.append(f"--- critic: {critic_kind_p} ({critic_reason_p})")
                     state.write_critic_disposition(name, critic_kind_p, critic_reason_p)
+                else:
+                    state.write_critic_disposition(name, "provider_error", error)
                 archived_p = state.read_archived_provider_errors(name)
                 session_p = [] if kind == "zcode" else _provider_errors(name, client, zcode)
                 state.write_provider_errors(
@@ -1144,31 +1150,27 @@ def settle_ask(
                 state.remove(name, "outside")
             else:
                 outside = list(changed)
-                (directory / f"{name}.changed").write_text(
-                    "".join(f"{path}\n" for path in changed), encoding="utf-8"
-                )
-                (directory / f"{name}.outside").write_text(
-                    "".join(f"{path}\n" for path in outside), encoding="utf-8"
-                )
+                verify._write_lines(directory / f"{name}.changed", changed)
+                verify._write_lines(directory / f"{name}.outside", outside)
                 scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
                 if outside:
-                    scope_block += "\n" + "\n".join(outside)
+                    scope_block += "\n" + _display_paths(outside)
         else:
             state.remove(name, "changed")
             state.remove(name, "outside")
             changed = []
             outside = []
-        porcelain_start = state.read_critic_porcelain(name)
-        porcelain_cur: str | None = None
-        porcelain_error: str | None = None
+        fingerprint_start = state.read_critic_state(name)
+        fingerprint_cur: str | None = None
+        fingerprint_error: str | None = None
         if base:
             try:
-                porcelain_cur = verify.git_porcelain_strict(cwd)
-            except HdError as porcelain_exc:
-                porcelain_error = str(porcelain_exc)
+                fingerprint_cur = verify.git_state_fingerprint_strict(cwd)
+            except HdError as fingerprint_exc:
+                fingerprint_error = str(fingerprint_exc)
             else:
-                if porcelain_start is None:
-                    porcelain_error = "missing critic porcelain snapshot"
+                if fingerprint_start is None:
+                    fingerprint_error = "missing critic state snapshot"
         critic_failure: tuple[str, str] | None = None
         if reply.reply_done(text) and not payload_ok:
             critic_failure = ("invalid", "OUTPUT_FILE is missing or empty")
@@ -1182,17 +1184,17 @@ def settle_ask(
             critic_failure = ("inconclusive", head_reason)
         elif diff_error is not None:
             critic_failure = ("inconclusive", diff_error)
-        elif porcelain_error is not None:
-            critic_failure = ("inconclusive", porcelain_error)
+        elif fingerprint_error is not None:
+            critic_failure = ("inconclusive", fingerprint_error)
         elif changed:
             critic_failure = (
                 "invalid",
                 f"{len(changed)} file(s) changed during ui-critic ask",
             )
         elif (
-            porcelain_start is not None
-            and porcelain_cur is not None
-            and porcelain_cur != porcelain_start
+            fingerprint_start is not None
+            and fingerprint_cur is not None
+            and fingerprint_cur != fingerprint_start
         ):
             critic_failure = ("invalid", "ui-critic modified git index or submodule state")
         if critic_failure is not None:
@@ -1213,9 +1215,7 @@ def settle_ask(
             state.remove(name, "outside")
             scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
         else:
-            (directory / f"{name}.changed").write_text(
-                "".join(f"{path}\n" for path in changed), encoding="utf-8"
-            )
+            verify._write_lines(directory / f"{name}.changed", changed)
             outside = verify.run_scope(
                 changed=changed,
                 scope=designer_scope,
@@ -1235,7 +1235,7 @@ def settle_ask(
             else:
                 scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
                 if outside:
-                    scope_block += "\n" + "\n".join(outside)
+                    scope_block += "\n" + _display_paths(outside)
     elif base:
         if (
             role in READONLY_ROLES
@@ -1259,7 +1259,7 @@ def settle_ask(
             base_diverged = True
             scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
             if outside:
-                scope_block += "\n" + "\n".join(outside)
+                scope_block += "\n" + _display_paths(outside)
             scope_block += (
                 f"\n--- scope: HEAD moved externally ({start_head[:7]}..{cur_head[:7]});"
                 " checked uncommitted files against current HEAD;"
@@ -1274,7 +1274,7 @@ def settle_ask(
             if scope or role in READONLY_ROLES:
                 scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
                 if outside:
-                    scope_block += "\n" + "\n".join(outside)
+                    scope_block += "\n" + _display_paths(outside)
             if base_diverged:
                 div_line = (
                     f"--- scope: HEAD diverged from ask start"
@@ -1346,7 +1346,8 @@ def settle_ask(
             )
         else:
             red_block = (
-                f"--- red: Check passes with the implementation reverted: {' '.join(red_files)}"
+                f"--- red: Check passes with the implementation reverted: "
+                f"{' '.join(_display_path(value) for value in red_files)}"
             )
 
     gate_end = int(time.time())
@@ -1354,10 +1355,11 @@ def settle_ask(
 
     rounds = state.read_autofix(name)
     check_exit = state.read(name, "check-exit")
-    outside_text = state.read(name, "outside")
+    outside_paths = state.read_lines(name, "outside")
+    outside_text = _display_paths(outside_paths)
     check_fail = bool(check_exit.strip() and check_exit.strip() != "0")
     outside_fail = bool(
-        outside_text.strip()
+        outside_paths
         and state.read_scope(name)
         and not state.exists(name, "concurrent")
         and not base_diverged

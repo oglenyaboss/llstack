@@ -35,18 +35,19 @@ def screen_tail(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
 _STATUS_LINE = re.compile(r"^\s*(?:status|статус)\s*:", re.IGNORECASE)
 
 
-def rewrite_status_failed(text: str) -> str:
+def rewrite_status_failed(text: str, status: str = "failed") -> str:
     rewritten: list[str] = []
     replaced = False
+    replacement = f"STATUS: {status}"
     for line in text.splitlines():
         if _STATUS_LINE.match(line):
             if not replaced:
-                rewritten.append("STATUS: failed")
+                rewritten.append(replacement)
                 replaced = True
         else:
             rewritten.append(line)
     if not replaced:
-        rewritten.insert(0, "STATUS: failed")
+        rewritten.insert(0, replacement)
     return "\n".join(rewritten)
 
 
@@ -55,7 +56,8 @@ def apply_critic_disposition(name: str, text: str) -> str:
     if disposition is None:
         return text
     kind, reason = disposition
-    return f"{rewrite_status_failed(text)}\n--- critic: {kind} ({reason})"
+    status = "provider_error" if kind == "provider_error" else "failed"
+    return f"{rewrite_status_failed(text, status)}\n--- critic: {kind} ({reason})"
 
 
 def print_result(
