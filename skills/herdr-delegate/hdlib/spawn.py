@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, state, wt
+from . import config, herdr, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
@@ -235,6 +235,12 @@ def record_spawn(
     if not keep_ask_state:
         state.close_ask(name)
         state.remove(name, "brief-validated")
+        state.clear_critic_disposition(name)
+        state.clear_critic_state(name)
+        state.remove(name, "red-exit")
+        state.remove(name, "red-out")
+        state.remove(name, "check-exit")
+        state.remove(name, "check-out")
         state.write_failed_streak(name, 0)
     state.write_role(name, role)
     state.write_slot(name, slot)
@@ -393,6 +399,7 @@ def _cmd_spawn(
     entries = _chain(resolved, slot)
     for label, entry_harness, entry_model in entries:
         config.check_harness(path, label, entry_harness)
+        config.check_role_harness(path, label, resolved.role, entry_harness)
         config.check_codex_role(path, label, resolved.role, entry_harness)
         if not entry_model:
             raise HdError(f"slot {label} has no model in {path}")
@@ -400,6 +407,33 @@ def _cmd_spawn(
     if not role_file.is_file():
         raise HdError(f"no role file: {role_file}")
     tools = config.role_tools(resolved.role)
+    designer_top: Path | None = None
+    if resolved.role == "designer":
+        designer_top = wt.require_non_primary_worktree(directory)
+    if session and resolved.harness == "pi":
+        session = str(Path(session).resolve())
+    if resolved.role == "designer" and session and resolved.harness == "pi":
+        session_cwd = _pi_session_cwd(session)
+        if not session_cwd and not keep_ask_state:
+            raise HdError(
+                f"designer spawn --session {session}: could not read the session cwd;"
+                f" --cwd {directory} requires a session pinned to the same worktree"
+            )
+        if session_cwd:
+            try:
+                wt.require_non_primary_worktree(session_cwd)
+            except HdError as error:
+                raise HdError(
+                    f"designer spawn rejects --session pinned to {session_cwd},"
+                    f" not the requested worktree {directory}: {error}"
+                ) from error
+            if designer_top is None or Path(os.path.realpath(session_cwd)) != Path(
+                os.path.realpath(directory)
+            ):
+                raise HdError(
+                    f"designer spawn rejects --session pinned to {session_cwd},"
+                    f" not the requested worktree {directory}"
+                )
     extensions = pi_extension_args(resolved)
     validate_slot_models(path, slot, resolved, entries, extensions)
     for label, entry_harness, entry_model in entries:
@@ -409,6 +443,21 @@ def _cmd_spawn(
     if resolved.role == "researcher" and pi_count and not resolved.pi_extensions:
         raise HdError(f"slot {slot} runs researcher on pi without pi_extensions in {path}")
     fallback = fallback_text(resolved.fallback)
+    if not keep_ask_state:
+        red = environment.run_dir() / f"{name}.red"
+        if (red / "list").is_file():
+            if not state.exists(name, "cwd"):
+                raise HdError(
+                    f"cannot spawn {name}: interrupted red run at {red} has no recorded cwd;"
+                    " backup left intact"
+                )
+            old_cwd = state.read_cwd(name)
+            if not Path(old_cwd).is_dir():
+                raise HdError(
+                    f"cannot spawn {name}: interrupted red run at {red} recorded cwd"
+                    f" {old_cwd} is not a directory; backup left intact"
+                )
+            verify.restore_red(herdr.tree_root(old_cwd), red)
     if resolved.harness == "zcode":
 
         def place(target: str) -> str:
@@ -571,6 +620,10 @@ def _cmd_resume(
     thinking: str | None = None,
 ) -> str:
     if state.read_kind(name) == "zcode":
+        saved_role = state.read_role(name)
+        if saved_role in config.PI_ONLY_ROLES:
+            saved_slot = state.read(name, "slot", saved_role) or saved_role
+            config.check_role_harness(config.config_path(), saved_slot, saved_role, "zcode")
         path = config.config_path()
         if path.is_file():
             role = state.read_role(name)
@@ -629,6 +682,7 @@ def _cmd_resume(
         saved["model"] = model
     if thinking is not None:
         saved["thinking"] = thinking
+    config.check_role_harness(config.config_path(), slot, role, saved.get("agent") or "pi")
     output = cmd_spawn(
         name,
         slot,
@@ -641,7 +695,7 @@ def _cmd_resume(
         session=session,
         keep_ask_state=True,
     )
-    if saved_fallback:
+    if saved_fallback and role not in config.STRICT_PIN_ROLES:
         state.write_raw(name, "fallback", saved_fallback + "\n")
     return output
 

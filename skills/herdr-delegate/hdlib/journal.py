@@ -20,12 +20,29 @@ def _read(run_dir: Path, name: str, suffix: str, default: str = "") -> str:
         return default
 
 
+def _decode_line_list(data: bytes) -> list[str]:
+    if data.startswith(b"\x00"):
+        body = data[1:]
+        if not body:
+            return []
+        parts = body.split(b"\x00")
+        if parts and parts[-1] == b"":
+            parts.pop()
+        return [part.decode("utf-8", "replace") for part in parts]
+    text = data.decode("utf-8", "replace")
+    if not text:
+        return []
+    core = text[:-1] if text.endswith("\n") else text
+    if not core:
+        return []
+    return core.split("\n")
+
+
 def _lines(run_dir: Path, name: str, suffix: str) -> list[str]:
     try:
         target = run_dir / f"{name}.{suffix}"
         if suffix in ("scope", "changed", "outside"):
-            with target.open(encoding="utf-8", errors="replace", newline="\n") as handle:
-                return [line.removesuffix("\n") for line in handle]
+            return _decode_line_list(target.read_bytes())
         return target.read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
@@ -101,6 +118,7 @@ def journal_ask(
     reply: str = "",
     ctx: str = "",
     now: datetime | None = None,
+    status_override: str | None = None,
 ) -> dict[str, Any]:
     directory = Path(run_dir)
     root = Path(run_root) if run_root is not None else directory.parent
@@ -121,7 +139,7 @@ def journal_ask(
         "model": model,
         "models": [*_lines(directory, name, "tried"), model],
         "fallback_errors": _lines(directory, name, "tried-errors"),
-        "status": _status(reply),
+        "status": status_override if status_override is not None else _status(reply),
         "autofix": int(autofix) if autofix.isdigit() else 0,
         "head": _read(directory, name, "head"),
         "base": _read(directory, name, "base"),

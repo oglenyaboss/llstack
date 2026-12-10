@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
-from . import herdr, state
+from . import config, herdr, state
 from .errors import HdError
 from .locks import REVIEW_TIMEOUT_S, review_lock
 
@@ -48,7 +48,7 @@ def check_tree_exclusivity(
 ) -> str | None:
     directory = Path(run_dir)
     root = str(tree_root(_cwd(directory, name, cwd)))
-    blockers: list[str] = []
+    blockers: list[tuple[str, str]] = []
     for marker in sorted(directory.glob("*.ask-start")):
         other = marker.name[: -len(".ask-start")]
         other_role = _role(directory, other)
@@ -70,19 +70,29 @@ def check_tree_exclusivity(
             continue
         if not alive(other):
             continue
-        if role == "worker" or other_role == "worker":
-            blockers.append(f"{other} ({other_role})")
+        if role in config.EXCLUSIVE_TREE_ROLES or other_role in config.EXCLUSIVE_TREE_ROLES:
+            blockers.append((other, other_role))
     if not blockers:
         return None
-    joined = ", ".join(blockers)
+    joined = ", ".join(f"{other} ({other_role})" for other, other_role in blockers)
     if role == "worker":
         return (
             f"cannot ask worker {name}: active ask in {root} ({joined}); wait for it to"
             f" finish, or run {name} in its own git worktree (--cwd)"
         )
+    if any(other_role == "worker" for _, other_role in blockers):
+        return (
+            f"cannot ask {role} {name}: active worker in {root} ({joined}); wait for it to"
+            " finish, or run the worker in its own git worktree (--cwd)"
+        )
+    if role == "designer":
+        return (
+            f"cannot ask designer {name}: active ask in {root} ({joined}); wait for it to"
+            f" finish, or run {name} in its own git worktree (--cwd)"
+        )
     return (
-        f"cannot ask {role} {name}: active worker in {root} ({joined}); wait for it to"
-        " finish, or run the worker in its own git worktree (--cwd)"
+        f"cannot ask {role} {name}: active designer in {root} ({joined}); wait for it to"
+        " finish, or run the designer in its own git worktree (--cwd)"
     )
 
 

@@ -125,6 +125,61 @@ def test_advisor_ask_counts_in_totals_and_strong_breakdown() -> None:
     )
 
 
+def test_designer_and_ui_critic_count_separately() -> None:
+    records = [
+        {
+            "event": "ask",
+            "ts": "2026-11-09T10:00:00+05:00",
+            "role": "designer",
+            "model": "openai-codex/gpt-6.2-astra",
+            "status": "STATUS: done",
+        },
+        {
+            "event": "ask",
+            "ts": "2026-11-10T10:00:00+05:00",
+            "role": "ui-critic",
+            "model": "openai-codex/gpt-6.2-astra",
+            "status": "STATUS: done",
+        },
+    ]
+    stats = MOD.summarize(records)
+    assert stats.designers == 1
+    assert stats.ui_critics == 1
+    assert stats.strong_designers == 1
+    assert stats.strong_ui_critics == 1
+    assert stats.workers == 0
+    assert stats.reviewers == 0
+    block = MOD.render(stats)
+    assert "1 to designers" in block
+    assert "1 to ui-critics" in block
+
+
+def test_render_ui_roles_use_agent_label() -> None:
+    records = [
+        {
+            "event": "ask",
+            "ts": "2026-11-09T10:00:00+05:00",
+            "role": "designer",
+            "model": "prov/cheap",
+            "status": "STATUS: done",
+            "autofix": 1,
+        },
+        {
+            "event": "ask",
+            "ts": "2026-11-10T10:00:00+05:00",
+            "role": "ui-critic",
+            "model": "prov/cheap",
+            "status": "STATUS: needs_decision",
+            "autofix": 0,
+        },
+    ]
+    block = MOD.render(MOD.summarize(records))
+    assert 'times an agent said "done"' in block
+    assert "times an agent stopped and asked for a decision" in block
+    assert "a worker said" not in block
+    assert "a worker stopped" not in block
+
+
 def test_render_fixture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     journal = tmp_path / "journal.jsonl"
     journal.write_text("\n".join(FIXTURE_LINES) + "\n", encoding="utf-8")

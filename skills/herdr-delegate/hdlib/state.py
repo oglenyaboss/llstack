@@ -25,11 +25,38 @@ def path(name: str, suffix: str) -> Path:
     return environment.run_dir() / f"{name}.{suffix}"
 
 
+def _decode_line_list(data: bytes, errors: str) -> list[str]:
+    if data.startswith(b"\x00"):
+        body = data[1:]
+        if not body:
+            return []
+        parts = body.split(b"\x00")
+        if parts and parts[-1] == b"":
+            parts.pop()
+        return [part.decode("utf-8", errors) for part in parts]
+    text = data.decode("utf-8", errors)
+    if not text:
+        return []
+    core = text[:-1] if text.endswith("\n") else text
+    if not core:
+        return []
+    return core.split("\n")
+
+
+def _encode_line_list(values: Iterable[str]) -> bytes:
+    items = list(values)
+    if any("\n" in value for value in items):
+        return b"\x00" + b"".join(
+            value.encode("utf-8", "surrogateescape") + b"\x00" for value in items
+        )
+    return "".join(f"{value}\n" for value in items).encode("utf-8", "surrogateescape")
+
+
 def read(name: str, suffix: str, default: str = "") -> str:
     try:
         target = path(name, suffix)
         if suffix in _PATH_LISTS:
-            return target.read_bytes().decode("utf-8", errors="surrogateescape").rstrip("\n")
+            return "\n".join(_decode_line_list(target.read_bytes(), "surrogateescape"))
         return target.read_text(encoding="utf-8").rstrip("\n")
     except OSError:
         return default
@@ -44,14 +71,15 @@ def write_raw(name: str, suffix: str, value: str) -> None:
 
 
 def read_lines(name: str, suffix: str) -> list[str]:
-    lines = read(name, suffix)
-    if not lines:
+    try:
+        data = path(name, suffix).read_bytes()
+    except OSError:
         return []
-    return lines.split("\n") if suffix in _PATH_LISTS else lines.splitlines()
+    return _decode_line_list(data, "surrogateescape")
 
 
 def write_lines(name: str, suffix: str, values: Iterable[str]) -> None:
-    write_raw(name, suffix, "".join(f"{value}\n" for value in values))
+    path(name, suffix).write_bytes(_encode_line_list(values))
 
 
 def remove(name: str, suffix: str) -> None:
@@ -429,6 +457,50 @@ def write_concurrent(name: str, names: Sequence[str]) -> None:
 
 def write_claims(name: str, claims: str) -> None:
     write_raw(name, "claims", claims)
+
+
+def write_critic_disposition(name: str, kind: str, reason: str) -> None:
+    payload = json.dumps({"kind": kind, "reason": reason}, ensure_ascii=False)
+    write(name, "critic-disposition", payload)
+
+
+def read_critic_disposition(name: str) -> tuple[str, str] | None:
+    if not exists(name, "critic-disposition"):
+        return None
+    value = read(name, "critic-disposition")
+    try:
+        parsed: Any = json.loads(value)
+    except json.JSONDecodeError:
+        lines = value.splitlines()
+        if lines:
+            return lines[0], "\n".join(lines[1:])
+        return None
+    if isinstance(parsed, dict):
+        kind = parsed.get("kind")
+        reason = parsed.get("reason")
+        if isinstance(kind, str) and kind and isinstance(reason, str):
+            return kind, reason
+    return None
+
+
+def clear_critic_disposition(name: str) -> None:
+    remove(name, "critic-disposition")
+
+
+def write_critic_state(name: str, value: str) -> None:
+    path(name, "critic-state").write_bytes(value.encode("utf-8", "surrogateescape"))
+
+
+def read_critic_state(name: str) -> str | None:
+    target = path(name, "critic-state")
+    if not target.is_file():
+        return None
+    return target.read_bytes().decode("utf-8", "surrogateescape")
+
+
+def clear_critic_state(name: str) -> None:
+    remove(name, "critic-state")
+    remove(name, "critic-porcelain")
 
 
 def tried_models(name: str) -> list[str]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import json
 import os
 import posixpath
 import re
@@ -16,7 +17,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from . import herdr
+from . import config, herdr
 from .errors import HdError
 
 CHECK_TIMEOUT_S = 600.0
@@ -269,21 +270,52 @@ def _read(run_dir: str | Path, name: str, suffix: str) -> str:
         return ""
 
 
+def _decode_line_list(data: bytes) -> list[str]:
+    if data.startswith(b"\x00"):
+        body = data[1:]
+        if not body:
+            return []
+        parts = body.split(b"\x00")
+        if parts and parts[-1] == b"":
+            parts.pop()
+        return [part.decode("utf-8", "surrogateescape") for part in parts]
+    text = data.decode("utf-8", "surrogateescape")
+    if not text:
+        return []
+    core = text[:-1] if text.endswith("\n") else text
+    if not core:
+        return []
+    return core.split("\n")
+
+
+def _encode_line_list(values: Sequence[str]) -> bytes:
+    items = list(values)
+    if any("\n" in value for value in items):
+        return b"\x00" + b"".join(
+            value.encode("utf-8", "surrogateescape") + b"\x00" for value in items
+        )
+    return "".join(f"{value}\n" for value in items).encode("utf-8", "surrogateescape")
+
+
 def _write_lines(path: Path, values: Sequence[str]) -> None:
-    path.write_bytes("".join(f"{value}\n" for value in values).encode("utf-8", "surrogateescape"))
+    path.write_bytes(_encode_line_list(values))
 
 
 def _diff_changed(cwd: str | Path, base: str) -> list[str]:
+    root = herdr.tree_root(cwd)
     completed = subprocess.run(
         [
             "git",
             "-C",
-            str(cwd),
+            str(root),
+            "-c",
+            "diff.relative=false",
             "-c",
             "core.quotePath=false",
             "diff",
             "--no-renames",
             "--name-only",
+            "-z",
             base,
             herdr.snapshot_tree(cwd),
         ],
@@ -292,8 +324,118 @@ def _diff_changed(cwd: str | Path, base: str) -> list[str]:
     if completed.returncode != 0:
         return []
     return [
-        line.decode("utf-8", "surrogateescape") for line in completed.stdout.split(b"\n") if line
+        part.decode("utf-8", "surrogateescape") for part in completed.stdout.split(b"\x00") if part
     ]
+
+
+def diff_changed_strict(cwd: str | Path, base: str) -> list[str]:
+    if not base:
+        raise HdError(f"git diff failed in {cwd}: missing base snapshot")
+    try:
+        current = herdr.snapshot_tree(cwd)
+    except HdError as error:
+        raise HdError(f"git snapshot failed in {cwd}: {error}") from error
+    if not current:
+        raise HdError(f"git snapshot failed in {cwd}: not a git tree")
+    root = herdr.tree_root(cwd)
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "diff.relative=false",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            base,
+            current,
+        ],
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise HdError(f"git diff failed in {cwd}: {detail or 'exit ' + str(completed.returncode)}")
+    return [
+        part.decode("utf-8", "surrogateescape") for part in completed.stdout.split(b"\x00") if part
+    ]
+
+
+def _git_text_strict(repo: Path, *args: str) -> str:
+    completed = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if completed.returncode != 0 or not completed.stdout.strip():
+        detail = completed.stderr.strip()
+        raise HdError(
+            f"git {' '.join(args)} failed in {repo}: "
+            f"{detail or 'exit ' + str(completed.returncode)}"
+        )
+    return completed.stdout.strip()
+
+
+def git_state_fingerprint_strict(cwd: str | Path) -> str:
+    root = herdr.tree_root(cwd)
+    root_write_tree = _git_text_strict(root, "write-tree")
+    entries: list[dict[str, str]] = []
+    visited: set[str] = set()
+
+    def visit(repo: Path, prefix: bytes) -> None:
+        real = os.path.realpath(repo)
+        if real in visited:
+            return
+        visited.add(real)
+        completed = subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.quotePath=false", "ls-files", "-s", "-z"],
+            capture_output=True,
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "surrogateescape").strip()
+            raise HdError(
+                f"git ls-files failed in {repo}: {detail or 'exit ' + str(completed.returncode)}"
+            )
+        for record in completed.stdout.split(b"\x00"):
+            if not record:
+                continue
+            meta, separator, raw_path = record.partition(b"\t")
+            fields = meta.split()
+            if not separator or len(fields) < 2:
+                raise HdError(f"git ls-files returned a malformed entry in {repo}")
+            if fields[0] != b"160000":
+                continue
+            rel_bytes = prefix + raw_path
+            rel_hex = rel_bytes.hex()
+            sub_dir = repo / os.fsdecode(raw_path)
+            if not (sub_dir / ".git").exists():
+                entries.append(
+                    {
+                        "path": rel_hex,
+                        "state": "uninitialized",
+                        "oid": fields[1].decode("ascii", errors="replace"),
+                    }
+                )
+                continue
+            head = _git_text_strict(sub_dir, "rev-parse", "HEAD")
+            write_tree = _git_text_strict(sub_dir, "write-tree")
+            snapshot = herdr.snapshot_tree(sub_dir)
+            if not snapshot:
+                raise HdError(f"git snapshot failed in {sub_dir}: not a git tree")
+            entries.append(
+                {
+                    "path": rel_hex,
+                    "state": "checked-out",
+                    "head": head,
+                    "write_tree": write_tree,
+                    "snapshot_tree": snapshot,
+                }
+            )
+            visit(sub_dir, rel_bytes + b"/")
+
+    visit(root, b"")
+    entries.sort(key=lambda entry: entry["path"])
+    payload = {"root_write_tree": root_write_tree, "submodules": entries}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def run_scope(
@@ -319,12 +461,18 @@ def run_scope(
         cwd = _read(directory, name, "cwd") or cwd or os.getcwd()
         changed = _diff_changed(cwd, base)
         _write_lines(directory / f"{name}.changed", changed)
+    elif directory is not None and name is not None:
+        _write_lines(directory / f"{name}.changed", changed)
     if scope is None:
         if directory is None or name is None:
             raise HdError("run_scope needs a scope or a run_dir and name")
-        scope = [line for line in _read(directory, name, "scope").split("\n") if line]
+        try:
+            scope_data = (directory / f"{name}.scope").read_bytes()
+        except OSError:
+            scope_data = b""
+        scope = [line for line in _decode_line_list(scope_data) if line]
     if directory is not None and name is not None and not scope:
-        if role in ("reviewer", "scout", "advisor"):
+        if role in config.TREE_READONLY_ROLES:
             if not changed:
                 return []
         else:
@@ -380,7 +528,7 @@ def restore_red(root: str | Path, red: str | Path) -> int:
         return 0
     count = 0
     failed = False
-    for line in listing.read_bytes().decode("utf-8", "surrogateescape").split("\n"):
+    for line in _decode_line_list(listing.read_bytes()):
         if not line:
             continue
         if "\t" in line:

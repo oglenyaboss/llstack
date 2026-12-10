@@ -45,7 +45,7 @@ Complex logic goes to a worker when Traps and Acceptance cover its edge cases; y
    Then record the **lesson**: for each `failed`, brief that contradicted the code, diff you rejected, or correction you sent, run `hd note <name> "<root cause in one line>"` — only for recurring or systemic causes (brief gap, model pattern, check/lint gap, tooling bug), not one-off PR domain details.
 6. **Stop.** `hd stop` one-shot agents once accepted. Use context size from `hd ls` to choose a fresh agent for the next brief. Let the current brief finish; if a context limit actually prevents progress, hand off the evidence and all unfinished requirements to a fresh agent. `hd resume <name>` brings a stopped agent back with its context, model, and cwd, for a follow-up on the same task; for Pi, `hd resume <name>` keeps Pi's original cwd (`pi --session` pins it, so `--cwd` cannot change it).
 
-`hd` appends one line per finished ask to `~/.cache/herdr-delegate/journal.jsonl`: status, check exit, Scope, changed and outside-Scope files, brief and payload paths, plus `model_s` (seconds in model turns) and `gates_s` (seconds in gates). Your `hd note` lessons land there too; read the journal for recurring causes before changing how you brief. When a gate, harness, tool, or rule gets in your way on the lead side, run `hd friction "<what got in the way>"`: it records a `friction` event without an agent name, so it works before any agent is spawned. `hd ask` also appends an `event: "rejected"` line for each policy pre-gate refusal (`readonly_check`, `worker_brief`, `tree_exclusivity`, `review_gate`) with the reason; operational aborts such as lock contention, a blocked UI, or prompt failures are not rejections.
+`hd` appends one line per finished ask to `~/.cache/herdr-delegate/journal.jsonl`: status, check exit, Scope, changed and outside-Scope files, brief and payload paths, plus `model_s` (seconds in model turns) and `gates_s` (seconds in gates). Your `hd note` lessons land there too; read the journal for recurring causes before changing how you brief. When a gate, harness, tool, or rule gets in your way on the lead side, run `hd friction "<what got in the way>"`: it records a `friction` event without an agent name, so it works before any agent is spawned. `hd ask` also appends an `event: "rejected"` line for each policy pre-gate refusal (`readonly_check`, `worker_brief`, `tree_exclusivity`, `review_gate`, `designer_worktree`, `designer_brief`, `ui_critic_brief`) with the reason; operational aborts such as lock contention, a blocked UI, or prompt failures are not rejections.
 
 The assigned brief remains the completion criterion while waiting. Elapsed time and other agents finishing are not reasons to shorten it or request an early report. Intervene on a concrete error, a request for a decision, observed work outside the brief, a stalled or ballooning context (e.g., `ctx` approaching or past 200k on `STATUS: still_working` — inspect with `hd peek`, then stop and hand off a narrower brief to a fresh agent if it is looping), or a user instruction. A timeout calls for checking `ctx`, `elapsed`, and progress before continuing the wait.
 
@@ -71,6 +71,8 @@ A scout brief lists its questions and may set `Depth: quick | normal | deep`; wi
 
 For a worker whose Check passes, hd reverts the changed implementation files (not tests, not Markdown) to the ask's start, runs Check (or `Red: <cmd>`, when set to a fast targeted test command) again and expects it to fail, then restores them; a pass goes back to the worker and shows under `--- red`. Add `Red: skip` (accepts an optional reason, e.g. `Red: skip (docs only)` or `Red: skip — refactor`) to a brief whose change keeps behavior, such as a refactor.
 
+Two experimental UI roles sit outside that worker gate (see [experimental/ui.md](experimental/ui.md)). `designer` (experimental, pi-only, non-builtin) is proposal-only: it runs in a dedicated non-primary git worktree (`hd wt create` or `git worktree add`), every ask requires a narrow `Scope:` line, `Red:` is forbidden, `Check:` is optional, and there is no 9-section worker gate or Red replay; it shares worktree exclusivity with `worker`, so no other ask runs in its tree while it is active. Its diff is never merged or cherry-picked directly; after owner approval a gated `worker` reimplements the accepted reference cleanly on the base branch. `ui-critic` (experimental, pi-only, non-builtin) is read-only and on-demand: its brief forbids `Check:`, `Scope:`, and `Red:`, it gets no code `claims` check and no autofix, and its zero-change check fails closed on an empty `OUTPUT_FILE`, a moved `HEAD`, a diff error, or any repo edit.
+
 ## Roles
 
 | role | lifetime | writes code | payload |
@@ -80,6 +82,8 @@ For a worker whose Check passes, hd reverts the changed implementation files (no
 | `scout` | one brief: its questions at a set depth | no | required: code context with file:line |
 | `reviewer` | one review | no | required: findings with file:line and a failure scenario, or `No findings.` |
 | `advisor` | one decision consult, before a spec or brief | no | required: advice with options, a recommendation and a switch condition |
+| `designer` (experimental, pi-only, non-builtin) | one proposal in a non-primary worktree | candidate only, never merged | required: proposal notes with composition choices and an Operate 2026 floor account |
+| `ui-critic` (experimental, pi-only, non-builtin) | one on-demand visual/task critique | no | required: concrete task failures with evidence, or `No task failures observed on the checked scenarios.` |
 | `researcher` | one question | no | required: sourced research brief |
 
 Each `hd ask` hands the agent a fresh OUTPUT_FILE outside the repo for its payload. Code results live in the working tree, knowledge in the payload. Pass a payload to the next agent by path ("Read <path> first") so it bypasses your context.
@@ -99,7 +103,7 @@ Medium runs one reviewer; High runs one strong reviewer by default (`review-a`).
 
 Three extensions of this skill live beside it, off by default and outside the review policy. None changes what the policy requires.
 
-- [experimental/ui.md](experimental/ui.md): prototyping the shipping `View` on a dev mock host alongside the production host (or retiring a disposable sketch once primitives exist), checked by project style lint, rendered acceptance cases, sidekick desktop/mobile edge checks, optional `experimental/style-diff.mjs`, or `tmux` screen text for TUIs.
+- [experimental/ui.md](experimental/ui.md): the Operate 2026 UI playbook — the proposal-only `designer` track for uncertain IA (non-primary worktree, owner-reviewable reference, clean gated `worker` implementation after approval), the settled-IA `ui-worker` slot, the `DESIGN.md` contract, the one task-specific browser smoke, and the optional `ui-critic` task critique — plus prototyping the shipping `View` on a dev mock host alongside the production host (or retiring a disposable sketch once primitives exist), checked by project style lint, rendered acceptance cases, sidekick desktop/mobile edge checks, optional `experimental/style-diff.mjs`, or `tmux` screen text for TUIs.
 - [experimental/skeptic.md](experimental/skeptic.md): an independent reviewer in a fresh session attacks an accepted diff against the spec, never seeing your brief.
 - [experimental/advisor.md](experimental/advisor.md): a read-only idea gate before you commit to a spec or brief; compares genuinely different options and recommends one with a switch condition.
 
@@ -115,7 +119,7 @@ These are documented limits, not security boundaries. Hand a brief to an agent o
 
 ## Requirements
 
-`python3` 3.9+, `bash` (for each brief's Check, red, and Scope matching), and `git` 2.31+. Herdr, with the lead running inside a pane (`HERDR_ENV=1`), and any Herdr integration its executor needs. An executor on `PATH`: pi (every role), Codex (scouts, reviewers and workers), or ZCode (every role after [its one-time setup](executors/zcode.md)). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real Herdr panes have been on Linux.
+`python3` 3.9+, `bash` (for each brief's Check, red, and Scope matching), and `git` 2.31+. Herdr, with the lead running inside a pane (`HERDR_ENV=1`), and any Herdr integration its executor needs. An executor on `PATH`: pi (every role), Codex (scouts, reviewers and workers), or ZCode (standard roles after [its one-time setup](executors/zcode.md); experimental UI roles are pi-only). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real Herdr panes have been on Linux.
 
 The harness, model and thinking come from the [config file](#configuration); `PI_CODING_AGENT_DIR` points at pi's agent directory. For ZCode, the model is `providerId/modelId`, thinking needs model support, and provider keys stay in its personal config; [executors/zcode.md](executors/zcode.md) has its private profile and limits. Per agent: `hd spawn <name> <slot> --agent codex --model M --thinking T --cwd DIR`.
 
@@ -132,13 +136,19 @@ The harness, model and thinking come from the [config file](#configuration); `PI
                    "pi_extensions": ["~/path/to/pi-web-access/index.ts"]},
     "advisor": {"role": "advisor", "harness": "pi", "model": "<model>",
                  "thinking": "high", "fallback": []},
+    "designer": {"role": "designer", "harness": "pi", "model": "<model>",
+                 "fallback": []},
+    "ui-critic": {"role": "ui-critic", "harness": "pi", "model": "<model>",
+                  "fallback": []},
+    "ui-worker": {"role": "worker", "harness": "pi", "model": "<model>",
+                  "fallback": []},
     "skeptic": {"role": "reviewer", "harness": "codex", "model": "<model>"}
   },
   "providers": {"provA": {"pi_extension": "~/path/to/provA-extension.ts"}}
 }
 ```
 
-- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
+- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `designer` and `ui-critic` are likewise not built in and are pi-only: `hd spawn <name> designer` (or `ui-critic`) refuses an unconfigured slot, a slot-local `model` is required (a strong `<model>` written explicitly in the slot — inheriting `default.model` is refused), and no fallback chain is allowed (`"fallback": []`). A settled-IA UI task instead uses a named strong slot such as `ui-worker` with `"role": "worker"` and `"fallback": []` under the normal worker gates. `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
 - `model` is written the harness's way: pi's exact ID from `pi --list-models`, Codex's model name, ZCode's `providerId/modelId`. Codex reads `thinking` as its reasoning effort, with `max` sent as `xhigh`.
 - `pi_extensions` load into every pi agent of the slot; `providers.<id>.pi_extension` loads when a pi model of the slot, or of its fallback, belongs to provider `<id>`. A researcher on pi needs a web-search extension here. An `advisor` needs none: it finds external facts through a researcher's payload and reaches `context7` through `tool_search`.
 - `fallback` lists replacements, each overriding `harness`, `model` or `thinking`. When a provider error survives the one retry, `hd` closes the agent's pane, starts the same name on the next replacement with a fresh session, sends the brief again, and prints `--- fallback: <model> → <model>: <error>`. The agent stays on the replacement; a new spawn starts from the slot's own model.

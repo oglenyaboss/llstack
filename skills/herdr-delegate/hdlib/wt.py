@@ -65,6 +65,25 @@ def main_root_and_common_dir(directory: str | Path = ".") -> tuple[Path, Path]:
     return main, Path(os.path.realpath(common))
 
 
+def require_non_primary_worktree(directory: str | Path) -> Path:
+    message = (
+        "designer requires a registered non-primary git worktree "
+        f"(got {directory}); spawn with --wt <name> or --cwd <linked worktree>"
+    )
+    try:
+        rows = worktrees(directory)
+        top_raw = checked(directory, "rev-parse", "--show-toplevel")
+    except HdError as error:
+        raise HdError(f"{message}: {error}") from error
+    top = Path(os.path.realpath(top_raw))
+    main_root = Path(os.path.realpath(rows[0]["worktree"]))
+    if top == main_root:
+        raise HdError(message)
+    if any(top == Path(os.path.realpath(row["worktree"])) for row in rows[1:]):
+        return top
+    raise HdError(message)
+
+
 def current_branch(directory: str | Path) -> str:
     result = git(directory, "symbolic-ref", "--quiet", "--short", "HEAD")
     return result.stdout.strip() if result.returncode == 0 else "detached"

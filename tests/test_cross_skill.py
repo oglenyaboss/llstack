@@ -192,3 +192,9 @@ def test_install_md_scopes_check_to_worker_briefs() -> None:
     ]
     assert len(rows) == 1
     assert "worker brief's Check" in rows[0]
+
+
+def test_install_md_zcode_pi_only_wording() -> None:
+    install = (ROOT / "INSTALL.md").read_text(encoding="utf-8")
+    assert "ZCode (standard roles" in install
+    assert "experimental UI roles are pi-only" in install
