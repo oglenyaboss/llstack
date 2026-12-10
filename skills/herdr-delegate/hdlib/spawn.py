@@ -43,22 +43,22 @@ def zcode_model_valid(model: str) -> bool:
 
 def _pi_session_cwd(session: str) -> str | None:
     try:
-        lines = Path(session).read_text(encoding="utf-8", errors="replace").splitlines()
+        with Path(session).open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "session":
+                    continue
+                cwd = record.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return cwd
     except OSError:
         return None
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            record = json.loads(stripped)
-        except ValueError:
-            continue
-        if not isinstance(record, dict) or record.get("type") != "session":
-            continue
-        cwd = record.get("cwd")
-        if isinstance(cwd, str) and cwd:
-            return cwd
     return None
 
 

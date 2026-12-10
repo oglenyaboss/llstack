@@ -570,15 +570,14 @@ def _quote_matches_window(window: str, quote: str) -> bool:
     if not window:
         return False
     normalized = normalize_quote(quote)
-    if normalized:
-        if normalized in window:
-            return True
-        stripped = normalized.rstrip(".,;:")
-        if len(stripped) >= 4 and stripped in window:
-            return True
+    if normalized and normalized in window:
+        return True
     trimmed = ELLIPSIS.sub("", quote, count=1)
     if not INTERNAL_ELLIPSIS.search(trimmed):
-        return False
+        if not normalized:
+            return False
+        stripped = normalized.rstrip(".,;:")
+        return len(stripped) >= 4 and stripped in window
     segments = [WHITESPACE.sub("", segment) for segment in INTERNAL_ELLIPSIS.split(trimmed)]
     segments = [segment for segment in segments if segment]
     if len(segments) < 2 or any(len(segment) < 3 for segment in segments):

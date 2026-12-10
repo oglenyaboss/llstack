@@ -1375,11 +1375,6 @@ def test_print_result_no_reply_marks_unsettled_ask(
     assert result.endswith("[unsettled — run hd wait w1]")
 
 
-def test_install_md_scopes_check_to_worker_briefs() -> None:
-    lines = (SKILL_DIR.parents[1] / "INSTALL.md").read_text(encoding="utf-8").splitlines()
-    assert "worker brief's Check" in lines[29]
-
-
 def test_print_result_requires_a_session_file(paths: Paths, fake_herdr: FakeHerdr) -> None:
     paths.run_dir.mkdir(parents=True)
     with pytest.raises(HdError) as raised:

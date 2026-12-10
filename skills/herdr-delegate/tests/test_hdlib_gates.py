@@ -1178,9 +1178,13 @@ def test_run_claims_accepts_literal_ellipsis_in_code(tmp_path: Path) -> None:
 
 def test_run_claims_elided_quote_does_not_count_discarded_punctuation(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
-    (repo / "code.py").write_text("def _quote_matches_window(window: str):\n", encoding="utf-8")
+    (repo / "code.py").write_text(
+        "def _quote_matches_window(window: str):\n    return value\n", encoding="utf-8"
+    )
     claims = verify.run_claims("- `code.py:1` — `def ... window.`", cwd=repo)
     assert (claims.cited, claims.bad) == (1, 1)
+    elided_semi = verify.run_claims("- `code.py:2` — `return ...;`", cwd=repo)
+    assert (elided_semi.cited, elided_semi.bad) == (1, 1)
 
 
 def test_run_claims_unterminated_quote_counts_and_resumes_scanning(tmp_path: Path) -> None:
