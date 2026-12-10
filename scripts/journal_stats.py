@@ -48,6 +48,10 @@ class Stats:
     outside: int
     start_date: str
     end_date: str
+    designers: int = 0
+    ui_critics: int = 0
+    strong_designers: int = 0
+    strong_ui_critics: int = 0
 
 
 def _default_journal() -> Path:
@@ -121,6 +125,10 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
     decisions = 0
     scoped = 0
     outside = 0
+    designers = 0
+    ui_critics = 0
+    strong_designers = 0
+    strong_ui_critics = 0
     dates: list[str] = []
 
     for rec in records:
@@ -140,6 +148,10 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
             researchers += 1
         elif role == "advisor":
             advisors += 1
+        elif role == "designer":
+            designers += 1
+        elif role == "ui-critic":
+            ui_critics += 1
 
         if _is_strong(rec.get("model")):
             if role == "worker":
@@ -148,6 +160,10 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
                 strong_reviewers += 1
             elif role == "advisor":
                 strong_advisors += 1
+            elif role == "designer":
+                strong_designers += 1
+            elif role == "ui-critic":
+                strong_ui_critics += 1
         else:
             cheap += 1
 
@@ -193,6 +209,10 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
         outside=outside,
         start_date=start_date,
         end_date=end_date,
+        designers=designers,
+        ui_critics=ui_critics,
+        strong_designers=strong_designers,
+        strong_ui_critics=strong_ui_critics,
     )
 
 
@@ -200,20 +220,32 @@ def render(stats: Stats) -> str:
     start_str, end_str = _format_date_range(stats.start_date, stats.end_date)
     cheap_pct = _pct(stats.cheap, stats.asks)
     autofix_pct = _pct(stats.autofixed, stats.autofix_total)
+    delegated = (
+        f"- **{stats.asks}** delegated tasks: {stats.workers} to workers, "
+        f"{stats.scouts} to scouts, {stats.reviewers} to reviewers, "
+        f"{stats.sidekick} to the sidekick, {stats.researchers} to researchers, "
+        f"{stats.advisors} to advisors"
+    )
+    if stats.designers or stats.ui_critics:
+        delegated += f", {stats.designers} to designers, {stats.ui_critics} to ui-critics"
+    delegated += "."
+    strong = (
+        f"{stats.strong_workers} worker tasks, {stats.strong_reviewers} reviews, "
+        f"and {stats.strong_advisors} advisor consults"
+    )
+    if stats.designers or stats.ui_critics:
+        strong += (
+            f", {stats.strong_designers} designer tasks, "
+            f"and {stats.strong_ui_critics} ui-critic consults"
+        )
+    strong_line = (
+        f"- **{cheap_pct}%** ran on cheap models. The rest ran on strong models: {strong}."
+    )
     lines = [
         f"`hd` writes one line per task to a local journal. From {start_str} to {end_str}:",
         "",
-        (
-            f"- **{stats.asks}** delegated tasks: {stats.workers} to workers, "
-            f"{stats.scouts} to scouts, {stats.reviewers} to reviewers, "
-            f"{stats.sidekick} to the sidekick, {stats.researchers} to researchers, "
-            f"{stats.advisors} to advisors."
-        ),
-        (
-            f"- **{cheap_pct}%** ran on cheap models. The rest ran on strong models: "
-            f"{stats.strong_workers} worker tasks, {stats.strong_reviewers} reviews, "
-            f"and {stats.strong_advisors} advisor consults."
-        ),
+        delegated,
+        strong_line,
         (
             f'- **{stats.autofixed}** times a worker said "done" and a gate disagreed, '
             f"so `hd` sent the task back. That is {autofix_pct}% of the {stats.autofix_total} "

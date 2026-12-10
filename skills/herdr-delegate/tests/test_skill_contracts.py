@@ -184,6 +184,39 @@ def test_advisor_documented_in_skill_and_root_docs() -> None:
             assert "advisor" in path.read_text(encoding="utf-8"), f"{path}: missing advisor"
 
 
+def test_experimental_ui_docs_contract() -> None:
+    doc = (SKILL / "experimental" / "ui.md").read_text(encoding="utf-8")
+    for fragment in (
+        "proposal-only",
+        "non-primary",
+        "DESIGN.md",
+        "ui-worker",
+        "ui-critic",
+        "task-specific browser smoke",
+        "never merged",
+        "missing named selectors",
+        "exit 2",
+        "omitted unnamed elements",
+    ):
+        assert fragment in doc, f"experimental/ui.md: missing {fragment}"
+    assert "does not detect missing elements" not in doc, (
+        "experimental/ui.md: stale style-diff.mjs limit wording"
+    )
+
+
+def test_designer_and_ui_critic_documented_in_skill_and_root_docs() -> None:
+    skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    for role in ("designer", "ui-critic"):
+        assert f"`{role}`" in skill, f"SKILL.md: missing {role}"
+    root = SKILL.parents[1]
+    for name in ("README.md", "INSTALL.md"):
+        path = root / name
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            for role in ("designer", "ui-critic"):
+                assert role in text, f"{path}: missing {role}"
+
+
 def test_skill_dir_through_symlink(hd_env: HdEnv) -> None:
     """run_case skill_dir_through_symlink (test_skill_paths.sh)."""
     link = hd_env.root / "linked-herdr-delegate"

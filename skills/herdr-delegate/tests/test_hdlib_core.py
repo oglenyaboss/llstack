@@ -453,6 +453,8 @@ def test_config_check_codex_role_rejects_advisor() -> None:
         ("scout", "read,grep,find,ls,bash,write,tool_search,codemode"),
         ("reviewer", "read,grep,find,ls,bash,write,tool_search,codemode"),
         ("advisor", "read,grep,find,ls,bash,write,tool_search,codemode"),
+        ("designer", "read,grep,find,ls,bash,edit,write,tool_search,codemode"),
+        ("ui-critic", "read,grep,find,ls,bash,write,tool_search,codemode"),
         (
             "researcher",
             "read,write,web_search,fetch_content,get_search_content,tool_search",

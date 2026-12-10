@@ -71,6 +71,8 @@ A scout brief lists its questions and may set `Depth: quick | normal | deep`; wi
 
 For a worker whose Check passes, hd reverts the changed implementation files (not tests, not Markdown) to the ask's start, runs Check (or `Red: <cmd>`, when set to a fast targeted test command) again and expects it to fail, then restores them; a pass goes back to the worker and shows under `--- red`. Add `Red: skip` (accepts an optional reason, e.g. `Red: skip (docs only)` or `Red: skip — refactor`) to a brief whose change keeps behavior, such as a refactor.
 
+Two experimental UI roles sit outside that worker gate (see [experimental/ui.md](experimental/ui.md)). `designer` (experimental, pi-only, non-builtin) is proposal-only: it runs in a dedicated non-primary git worktree (`hd wt create` or `git worktree add`), every ask requires a narrow `Scope:` line, `Red:` is forbidden, `Check:` is optional, and there is no 9-section worker gate or Red replay; it shares worktree exclusivity with `worker`, so no other ask runs in its tree while it is active. Its diff is never merged or cherry-picked directly; after owner approval a gated `worker` reimplements the accepted reference cleanly on the base branch. `ui-critic` (experimental, pi-only, non-builtin) is read-only and on-demand: its brief forbids `Check:`, `Scope:`, and `Red:`, it gets no code `claims` check and no autofix, and its zero-change check fails closed on an empty `OUTPUT_FILE`, a moved `HEAD`, a diff error, or any repo edit.
+
 ## Roles
 
 | role | lifetime | writes code | payload |
@@ -80,6 +82,8 @@ For a worker whose Check passes, hd reverts the changed implementation files (no
 | `scout` | one brief: its questions at a set depth | no | required: code context with file:line |
 | `reviewer` | one review | no | required: findings with file:line and a failure scenario, or `No findings.` |
 | `advisor` | one decision consult, before a spec or brief | no | required: advice with options, a recommendation and a switch condition |
+| `designer` (experimental, pi-only, non-builtin) | one proposal in a non-primary worktree | candidate only, never merged | required: proposal notes with composition choices and an Operate 2026 floor account |
+| `ui-critic` (experimental, pi-only, non-builtin) | one on-demand visual/task critique | no | required: concrete task failures with evidence, or `No task failures observed on the checked scenarios.` |
 | `researcher` | one question | no | required: sourced research brief |
 
 Each `hd ask` hands the agent a fresh OUTPUT_FILE outside the repo for its payload. Code results live in the working tree, knowledge in the payload. Pass a payload to the next agent by path ("Read <path> first") so it bypasses your context.
@@ -99,7 +103,7 @@ Medium runs one reviewer; High runs one strong reviewer by default (`review-a`).
 
 Three extensions of this skill live beside it, off by default and outside the review policy. None changes what the policy requires.
 
-- [experimental/ui.md](experimental/ui.md): prototyping the shipping `View` on a dev mock host alongside the production host (or retiring a disposable sketch once primitives exist), checked by project style lint, rendered acceptance cases, sidekick desktop/mobile edge checks, optional `experimental/style-diff.mjs`, or `tmux` screen text for TUIs.
+- [experimental/ui.md](experimental/ui.md): the Operate 2026 UI playbook — the proposal-only `designer` track for uncertain IA (non-primary worktree, owner-reviewable reference, clean gated `worker` implementation after approval), the settled-IA `ui-worker` slot, the `DESIGN.md` contract, the one task-specific browser smoke, and the optional `ui-critic` task critique — plus prototyping the shipping `View` on a dev mock host alongside the production host (or retiring a disposable sketch once primitives exist), checked by project style lint, rendered acceptance cases, sidekick desktop/mobile edge checks, optional `experimental/style-diff.mjs`, or `tmux` screen text for TUIs.
 - [experimental/skeptic.md](experimental/skeptic.md): an independent reviewer in a fresh session attacks an accepted diff against the spec, never seeing your brief.
 - [experimental/advisor.md](experimental/advisor.md): a read-only idea gate before you commit to a spec or brief; compares genuinely different options and recommends one with a switch condition.
 
@@ -132,13 +136,19 @@ The harness, model and thinking come from the [config file](#configuration); `PI
                    "pi_extensions": ["~/path/to/pi-web-access/index.ts"]},
     "advisor": {"role": "advisor", "harness": "pi", "model": "<model>",
                  "thinking": "high", "fallback": []},
+    "designer": {"role": "designer", "harness": "pi", "model": "<model>",
+                 "fallback": []},
+    "ui-critic": {"role": "ui-critic", "harness": "pi", "model": "<model>",
+                  "fallback": []},
+    "ui-worker": {"role": "worker", "harness": "pi", "model": "<model>",
+                  "fallback": []},
     "skeptic": {"role": "reviewer", "harness": "codex", "model": "<model>"}
   },
   "providers": {"provA": {"pi_extension": "~/path/to/provA-extension.ts"}}
 }
 ```
 
-- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
+- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `designer` and `ui-critic` are likewise not built in and are pi-only: `hd spawn <name> designer` (or `ui-critic`) refuses an unconfigured slot, a slot-local `model` is required (a strong `<model>` written explicitly in the slot — inheriting `default.model` is refused), and no fallback chain is allowed (`"fallback": []`). A settled-IA UI task instead uses a named strong slot such as `ui-worker` with `"role": "worker"` and `"fallback": []` under the normal worker gates. `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
 - `model` is written the harness's way: pi's exact ID from `pi --list-models`, Codex's model name, ZCode's `providerId/modelId`. Codex reads `thinking` as its reasoning effort, with `max` sent as `xhigh`.
 - `pi_extensions` load into every pi agent of the slot; `providers.<id>.pi_extension` loads when a pi model of the slot, or of its fallback, belongs to provider `<id>`. A researcher on pi needs a web-search extension here. An `advisor` needs none: it finds external facts through a researcher's payload and reaches `context7` through `tool_search`.
 - `fallback` lists replacements, each overriding `harness`, `model` or `thinking`. When a provider error survives the one retry, `hd` closes the agent's pane, starts the same name on the next replacement with a fresh session, sends the brief again, and prints `--- fallback: <model> → <model>: <error>`. The agent stays on the replacement; a new spawn starts from the slot's own model.

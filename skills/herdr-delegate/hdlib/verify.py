@@ -16,7 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from . import herdr
+from . import config, herdr
 from .errors import HdError
 
 CHECK_TIMEOUT_S = 600.0
@@ -296,6 +296,38 @@ def _diff_changed(cwd: str | Path, base: str) -> list[str]:
     ]
 
 
+def diff_changed_strict(cwd: str | Path, base: str) -> list[str]:
+    if not base:
+        raise HdError(f"git diff failed in {cwd}: missing base snapshot")
+    try:
+        current = herdr.snapshot_tree(cwd)
+    except HdError as error:
+        raise HdError(f"git snapshot failed in {cwd}: {error}") from error
+    if not current:
+        raise HdError(f"git snapshot failed in {cwd}: not a git tree")
+    completed = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            base,
+            current,
+        ],
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise HdError(f"git diff failed in {cwd}: {detail or 'exit ' + str(completed.returncode)}")
+    return [
+        line.decode("utf-8", "surrogateescape") for line in completed.stdout.split(b"\n") if line
+    ]
+
+
 def run_scope(
     changed: Sequence[str] | None = None,
     scope: Sequence[str] | None = None,
@@ -324,7 +356,7 @@ def run_scope(
             raise HdError("run_scope needs a scope or a run_dir and name")
         scope = [line for line in _read(directory, name, "scope").split("\n") if line]
     if directory is not None and name is not None and not scope:
-        if role in ("reviewer", "scout", "advisor"):
+        if role in config.TREE_READONLY_ROLES:
             if not changed:
                 return []
         else:

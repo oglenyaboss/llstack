@@ -13,6 +13,12 @@ LEGACY_VARS = ("HD_HARNESS", "HD_MODEL", "HD_THINKING", "HD_PI_EXTENSIONS")
 BUILTIN_SLOTS = ("sidekick", "worker", "scout", "reviewer", "researcher")
 HARNESSES = ("pi", "codex", "zcode")
 CODEX_ROLES = ("scout", "reviewer", "worker")
+PI_ONLY_ROLES = ("designer", "ui-critic")
+STRICT_PIN_ROLES = ("designer", "ui-critic")
+EXCLUSIVE_TREE_ROLES = ("worker", "designer")
+BRIEF_NO_CHECK_ROLES = ("scout", "reviewer", "advisor", "researcher", "ui-critic")
+TREE_READONLY_ROLES = ("reviewer", "scout", "advisor", "ui-critic")
+CODE_CLAIMS_ROLES = ("reviewer", "scout", "advisor")
 TOOLS = {
     "sidekick": "read,grep,find,ls,bash,edit,write,tool_search,codemode",
     "worker": "read,grep,find,ls,bash,edit,write,tool_search,codemode",
@@ -20,6 +26,8 @@ TOOLS = {
     "reviewer": "read,grep,find,ls,bash,write,tool_search,codemode",
     "advisor": "read,grep,find,ls,bash,write,tool_search,codemode",
     "researcher": "read,write,web_search,fetch_content,get_search_content,tool_search",
+    "designer": "read,grep,find,ls,bash,edit,write,tool_search,codemode",
+    "ui-critic": "read,grep,find,ls,bash,write,tool_search,codemode",
 }
 
 
@@ -141,13 +149,26 @@ def resolve_slot(
         configured.get("role"),
         slot if slot in BUILTIN_SLOTS else _first(defaults.get("role"), slot),
     )
+    resolved_role = _string(role)
+    strict_pin = resolved_role in STRICT_PIN_ROLES
+    if strict_pin:
+        if not _string(configured.get("model")).strip():
+            raise HdError(
+                f"slot {slot}: role {resolved_role} requires an explicit model in its slot"
+                " config (cannot inherit default.model)"
+            )
+        configured_fallback = configured.get("fallback")
+        if isinstance(configured_fallback, list) and configured_fallback:
+            raise HdError(f"slot {slot}: role {resolved_role} does not allow a fallback chain")
     base_harness = _first(configured.get("harness"), defaults.get("harness"))
     base_model = _first(configured.get("model"), defaults.get("model"))
     base_thinking = _first(configured.get("thinking"), defaults.get("thinking"))
     pi_extensions = _strings(
         _first(configured.get("pi_extensions"), defaults.get("pi_extensions"), [])
     )
-    raw_fallback = _first(configured.get("fallback"), defaults.get("fallback"), [])
+    raw_fallback = (
+        [] if strict_pin else _first(configured.get("fallback"), defaults.get("fallback"), [])
+    )
     fallback = [
         FallbackEntry(
             harness=_string(_first(_object(entry).get("harness"), base_harness)),
@@ -215,6 +236,11 @@ def check_codex_role(config: str | Path, slot: str, role: str, kind: str) -> Non
         return
     if role not in CODEX_ROLES:
         raise HdError(f"slot {slot}: codex agents run as scout, reviewer or worker only ({config})")
+
+
+def check_role_harness(config: str | Path, slot: str, role: str, kind: str) -> None:
+    if role in PI_ONLY_ROLES and kind != "pi":
+        raise HdError(f"slot {slot}: experimental role {role} supports harness pi only ({config})")
 
 
 ModelNormalizer = Callable[[str], str]

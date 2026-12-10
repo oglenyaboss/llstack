@@ -393,6 +393,7 @@ def _cmd_spawn(
     entries = _chain(resolved, slot)
     for label, entry_harness, entry_model in entries:
         config.check_harness(path, label, entry_harness)
+        config.check_role_harness(path, label, resolved.role, entry_harness)
         config.check_codex_role(path, label, resolved.role, entry_harness)
         if not entry_model:
             raise HdError(f"slot {label} has no model in {path}")
@@ -400,6 +401,8 @@ def _cmd_spawn(
     if not role_file.is_file():
         raise HdError(f"no role file: {role_file}")
     tools = config.role_tools(resolved.role)
+    if resolved.role == "designer":
+        wt.require_non_primary_worktree(directory)
     extensions = pi_extension_args(resolved)
     validate_slot_models(path, slot, resolved, entries, extensions)
     for label, entry_harness, entry_model in entries:
@@ -571,6 +574,10 @@ def _cmd_resume(
     thinking: str | None = None,
 ) -> str:
     if state.read_kind(name) == "zcode":
+        saved_role = state.read_role(name)
+        if saved_role in config.PI_ONLY_ROLES:
+            saved_slot = state.read(name, "slot", saved_role) or saved_role
+            config.check_role_harness(config.config_path(), saved_slot, saved_role, "zcode")
         path = config.config_path()
         if path.is_file():
             role = state.read_role(name)
@@ -629,6 +636,7 @@ def _cmd_resume(
         saved["model"] = model
     if thinking is not None:
         saved["thinking"] = thinking
+    config.check_role_harness(config.config_path(), slot, role, saved.get("agent") or "pi")
     output = cmd_spawn(
         name,
         slot,
@@ -641,7 +649,7 @@ def _cmd_resume(
         session=session,
         keep_ask_state=True,
     )
-    if saved_fallback:
+    if saved_fallback and role not in config.STRICT_PIN_ROLES:
         state.write_raw(name, "fallback", saved_fallback + "\n")
     return output
 

@@ -332,15 +332,54 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     try:
         briefs.validate_readonly_brief(role, brief)
     except HdError as error:
+        rejected_kind = "readonly_check"
+        if role == "ui-critic":
+            brief_lines = brief.split("\n")
+            has_check = any(briefs.CHECK_LINE.match(line) for line in brief_lines)
+            has_scope_or_red = any(
+                briefs.SCOPE_LINE.match(line) or briefs.RED_FIELD.match(line)
+                for line in brief_lines
+            )
+            if not has_check and has_scope_or_red:
+                rejected_kind = "ui_critic_brief"
         _log_rejected(
             name,
-            "readonly_check",
+            rejected_kind,
             [str(error)],
             run_dir=directory,
             run_root=environment.run_root(),
             role=role,
         )
         raise
+
+    if role == "designer":
+        designer_cwd = state.read_cwd(name)
+        try:
+            wt.require_non_primary_worktree(designer_cwd)
+        except HdError as error:
+            _log_rejected(
+                name,
+                "designer_worktree",
+                [str(error)],
+                run_dir=directory,
+                run_root=environment.run_root(),
+                role=role,
+                cwd=designer_cwd,
+            )
+            raise
+        try:
+            briefs.validate_designer_brief(brief)
+        except HdError as error:
+            _log_rejected(
+                name,
+                "designer_brief",
+                [str(error)],
+                run_dir=directory,
+                run_root=environment.run_root(),
+                role=role,
+                cwd=designer_cwd,
+            )
+            raise
 
     if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
         prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
@@ -549,6 +588,8 @@ def _fallback_ready(name: str) -> bool:
 def _fallback_refusal(name: str) -> str:
     slot = state.read(name, "slot") or state.read_role(name)
     role = state.read_role(name)
+    if role in config.STRICT_PIN_ROLES:
+        return f"fallback skipped: role {role} does not allow a fallback chain"
     path = config.config_path()
     try:
         cfg = config.load_config(path)
@@ -939,7 +980,7 @@ def settle_ask(
     }
     check_env.update(wt.worktree_env(cwd))
     gate_start = int(time.time())
-    if check:
+    if check and role != "ui-critic":
         check_rc_value, check_out = verify.run_check(
             check, cwd=cwd, run_dir=directory, name=name, env=check_env
         )
@@ -958,7 +999,107 @@ def settle_ask(
     base = state.read_base(name)
     start_head = state.read_head(name)
     cur_head = _git_stdout(cwd, "rev-parse", "HEAD")[1] if base and start_head else ""
-    if base:
+    critic_block = ""
+    critic_kind: str | None = None
+    designer_unverifiable_reason: str | None = None
+    if role == "ui-critic":
+        critic_cur_head = _git_stdout(cwd, "rev-parse", "HEAD")[1]
+        out_for_critic = state.read_out(name)
+        payload_ok = False
+        if out_for_critic:
+            payload_path = Path(out_for_critic)
+            if payload_path.is_file():
+                try:
+                    payload_ok = bool(
+                        payload_path.read_text(encoding="utf-8", errors="replace").strip()
+                    )
+                except OSError:
+                    payload_ok = False
+        diff_error: str | None = None
+        if base:
+            try:
+                changed = verify.diff_changed_strict(cwd, base)
+            except HdError as error:
+                diff_error = str(error)
+                changed = []
+                outside = []
+                state.remove(name, "changed")
+                state.remove(name, "outside")
+            else:
+                outside = list(changed)
+                (directory / f"{name}.changed").write_text(
+                    "".join(f"{path}\n" for path in changed), encoding="utf-8"
+                )
+                (directory / f"{name}.outside").write_text(
+                    "".join(f"{path}\n" for path in outside), encoding="utf-8"
+                )
+                scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
+                if outside:
+                    scope_block += "\n" + "\n".join(outside)
+        else:
+            state.remove(name, "changed")
+            state.remove(name, "outside")
+            changed = []
+            outside = []
+        critic_failure: tuple[str, str] | None = None
+        if reply.reply_done(text) and not payload_ok:
+            critic_failure = ("invalid", "OUTPUT_FILE is missing or empty")
+        elif not base:
+            critic_failure = ("inconclusive", "missing base snapshot")
+        elif not start_head or not critic_cur_head or start_head != critic_cur_head:
+            if start_head and critic_cur_head:
+                head_reason = f"HEAD moved ({start_head[:7]}..{critic_cur_head[:7]})"
+            else:
+                head_reason = "missing or moved HEAD"
+            critic_failure = ("inconclusive", head_reason)
+        elif diff_error is not None:
+            critic_failure = ("inconclusive", diff_error)
+        elif changed:
+            critic_failure = (
+                "invalid",
+                f"{len(changed)} file(s) changed during ui-critic ask",
+            )
+        if critic_failure is not None:
+            critic_kind, critic_reason = critic_failure
+            critic_block = f"--- critic: {critic_kind} ({critic_reason})"
+            if not scope_block:
+                scope_block = f"--- scope: unverifiable ({critic_reason})"
+    elif base and role == "designer":
+        designer_scope = state.read_scope(name)
+        try:
+            changed = verify.diff_changed_strict(cwd, base)
+        except HdError as error:
+            designer_unverifiable_reason = str(error)
+            changed = []
+            outside = []
+            state.remove(name, "changed")
+            state.remove(name, "outside")
+            scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
+        else:
+            (directory / f"{name}.changed").write_text(
+                "".join(f"{path}\n" for path in changed), encoding="utf-8"
+            )
+            outside = verify.run_scope(
+                changed=changed,
+                scope=designer_scope,
+                run_dir=directory,
+                name=name,
+                role=role,
+            )
+            if _head_diverged(cwd, start_head, cur_head):
+                base_diverged = True
+                if start_head and cur_head:
+                    designer_unverifiable_reason = (
+                        f"HEAD diverged from ask start ({start_head[:7]} -> {cur_head[:7]})"
+                    )
+                else:
+                    designer_unverifiable_reason = "HEAD diverged from ask start"
+                scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
+            else:
+                scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
+                if outside:
+                    scope_block += "\n" + "\n".join(outside)
+    elif base:
         if (
             role in READONLY_ROLES
             and start_head
@@ -1007,6 +1148,9 @@ def settle_ask(
     else:
         state.remove(name, "changed")
         state.remove(name, "outside")
+        if role == "designer":
+            designer_unverifiable_reason = "missing base snapshot"
+            scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
 
     others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(client))
     concurrent_block = ""
@@ -1021,7 +1165,7 @@ def settle_ask(
     claims_path = directory / f"{name}.claims"
     claims_path.unlink(missing_ok=True)
     out_path = state.read_out(name)
-    if role in READONLY_ROLES and out_path and Path(out_path).is_file():
+    if role in config.CODE_CLAIMS_ROLES and out_path and Path(out_path).is_file():
         claims = verify.run_claims(
             Path(out_path).read_text(encoding="utf-8", errors="replace"),
             cwd=cwd,
@@ -1034,22 +1178,23 @@ def settle_ask(
     _tests, red_files = verify.red_candidates(changed)
     red_rc: int | None = None
     try:
-        red_rc = verify.run_red(
-            red_check,
-            cwd=cwd,
-            red=directory / f"{name}.red",
-            base=base,
-            changed=changed,
-            check_exit=state.read(name, "check-exit"),
-            role=role or "worker",
-            concurrent=state.exists(name, "concurrent"),
-            red_skip=state.red_skip(name),
-            done=reply.reply_done(text),
-            must_pass_green=custom_red,
-            env=check_env,
-            out_path=directory / f"{name}.red-out",
-            exit_path=directory / f"{name}.red-exit",
-        )
+        if role not in ("ui-critic", "designer"):
+            red_rc = verify.run_red(
+                red_check,
+                cwd=cwd,
+                red=directory / f"{name}.red",
+                base=base,
+                changed=changed,
+                check_exit=state.read(name, "check-exit"),
+                role=role or "worker",
+                concurrent=state.exists(name, "concurrent"),
+                red_skip=state.red_skip(name),
+                done=reply.reply_done(text),
+                must_pass_green=custom_red,
+                env=check_env,
+                out_path=directory / f"{name}.red-out",
+                exit_path=directory / f"{name}.red-exit",
+            )
     except HdError as red_error:
         (directory / f"{name}.red-exit").unlink(missing_ok=True)
         red_block = f"--- red: error exit=1\nhd: {red_error}"
@@ -1077,6 +1222,8 @@ def settle_ask(
         and state.read_scope(name)
         and not state.exists(name, "concurrent")
         and not base_diverged
+        and role != "ui-critic"
+        and designer_unverifiable_reason is None
     )
     red_exit = state.read(name, "red-exit")
     red_fail = red_exit.strip() == "0"
@@ -1100,9 +1247,14 @@ def settle_ask(
         red_fail = False
     if not reply.reply_failed(text):
         state.write_failed_streak(name, 0)
-    if rounds < AUTOFIX_LIMIT and (
-        (reply.reply_done(text) and (check_fail or outside_fail or claims_fail or red_fail))
-        or needs_decision_claims
+    if (
+        rounds < AUTOFIX_LIMIT
+        and role != "ui-critic"
+        and designer_unverifiable_reason is None
+        and (
+            (reply.reply_done(text) and (check_fail or outside_fail or claims_fail or red_fail))
+            or needs_decision_claims
+        )
     ):
         verify.raise_if_cancelled()
         rounds += 1
@@ -1223,7 +1375,23 @@ def settle_ask(
                 f"--- stop: {failed_streak} consecutive STATUS: failed;"
                 " switch method or escalate to owner instead of retrying this agent"
             )
-    parts.append(inspect.print_result(name, client=client, zcode=zcode, show_unsettled=False))
+    result_text = inspect.print_result(name, client=client, zcode=zcode, show_unsettled=False)
+    if critic_kind is not None:
+        rewritten: list[str] = []
+        replaced_status = False
+        for line in result_text.splitlines():
+            stripped = line.strip()
+            lowered = stripped.lower()
+            is_status = lowered.startswith("status:") or lowered.startswith("статус:")
+            if is_status and ("done" in lowered or "готово" in lowered):
+                rewritten.append("STATUS: failed")
+                replaced_status = True
+            else:
+                rewritten.append(line)
+        if not replaced_status and "STATUS: failed" not in "\n".join(rewritten):
+            rewritten.insert(0, "STATUS: failed")
+        result_text = "\n".join(rewritten)
+    parts.append(result_text)
     timing_block = ""
     submit_ts = state.read_submit_ts(name)
     reply_ts_value = state.read_reply_ts(name)
@@ -1239,6 +1407,7 @@ def settle_ask(
         red_block,
         scope_block,
         claims_block,
+        critic_block,
         concurrent_block,
         stop_block,
         timing_block,
@@ -1254,6 +1423,7 @@ def settle_ask(
         reply=text,
         ctx=_ctx(name, client, zcode),
         now=datetime.fromtimestamp(gate_end).astimezone(),
+        status_override=f"STATUS: {critic_kind}" if critic_kind is not None else None,
     )
     return Settlement("\n".join(parts), True)
 

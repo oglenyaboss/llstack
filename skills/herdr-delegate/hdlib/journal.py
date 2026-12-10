@@ -101,6 +101,7 @@ def journal_ask(
     reply: str = "",
     ctx: str = "",
     now: datetime | None = None,
+    status_override: str | None = None,
 ) -> dict[str, Any]:
     directory = Path(run_dir)
     root = Path(run_root) if run_root is not None else directory.parent
@@ -121,7 +122,7 @@ def journal_ask(
         "model": model,
         "models": [*_lines(directory, name, "tried"), model],
         "fallback_errors": _lines(directory, name, "tried-errors"),
-        "status": _status(reply),
+        "status": status_override if status_override is not None else _status(reply),
         "autofix": int(autofix) if autofix.isdigit() else 0,
         "head": _read(directory, name, "head"),
         "base": _read(directory, name, "base"),

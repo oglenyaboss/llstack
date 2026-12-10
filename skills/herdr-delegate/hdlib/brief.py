@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from . import config
 from .errors import HdError
 
 REQUIRED_SECTIONS = (
@@ -81,11 +82,55 @@ def extract_scope_paths(brief: str) -> list[str]:
 
 
 def validate_readonly_brief(role: str, brief: str) -> None:
-    if role not in ("scout", "reviewer", "advisor", "researcher"):
-        return
-    if not any(CHECK_LINE.match(line) for line in brief.split("\n")):
-        return
-    raise HdError(f"Check: is not allowed for read-only role {role}; remove Check: from the brief")
+    lines = brief.split("\n")
+    if role in config.BRIEF_NO_CHECK_ROLES and any(CHECK_LINE.match(line) for line in lines):
+        raise HdError(
+            f"Check: is not allowed for read-only role {role}; remove Check: from the brief"
+        )
+    if role == "ui-critic":
+        validate_ui_critic_brief(brief)
+
+
+def validate_ui_critic_brief(brief: str) -> None:
+    for line in brief.split("\n"):
+        if SCOPE_LINE.match(line):
+            raise HdError(
+                "Scope: is not allowed for ui-critic; ui-critic is read-only and"
+                " evidence paths are not an editable Scope"
+            )
+        if RED_FIELD.match(line):
+            raise HdError("Red: is not allowed for ui-critic; ui-critic is read-only")
+
+
+def validate_designer_brief(brief: str) -> None:
+    lines = brief.split("\n")
+    if any(RED_FIELD.match(line) for line in lines):
+        raise HdError("Red: is not allowed for designer; designer is proposal-only")
+    scope_lines = [line for line in lines if SCOPE_LINE.match(line)]
+    if not scope_lines:
+        raise HdError("designer requires exactly one Scope: line with at least one backticked path")
+    if len(scope_lines) > 1:
+        raise HdError("designer requires exactly one Scope: line; remove the extra Scope: lines")
+    scope_line = scope_lines[0]
+    paths = [token.strip().strip("`") for token in BACKTICK.findall(scope_line)]
+    paths = [path for path in paths if path]
+    if not paths:
+        raise HdError(
+            "Scope: is empty for designer; designer requires a non-empty Scope:"
+            " with at least one backticked path"
+        )
+    for path in paths:
+        if path.startswith("/") or path.startswith("~"):
+            raise HdError(f"Scope path {path} is not allowed for designer: absolute paths")
+        if ".." in path.split("/"):
+            raise HdError(f"Scope path {path} is not allowed for designer: parent escapes")
+        normalized = path[2:] if path.startswith("./") else path
+        if normalized in (".", "", "*", "**", "**/*"):
+            raise HdError(f"Scope path {path} is not allowed for designer: whole-repo wildcard")
+    if any(CHECK_LINE.match(line) for line in lines):
+        report = _validate_check(brief, extract_check(brief))
+        if report:
+            raise HdError(report)
 
 
 def should_validate_worker_brief(
