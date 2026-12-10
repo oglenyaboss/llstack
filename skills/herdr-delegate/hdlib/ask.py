@@ -1223,7 +1223,7 @@ def settle_ask(
                 f"--- stop: {failed_streak} consecutive STATUS: failed;"
                 " switch method or escalate to owner instead of retrying this agent"
             )
-    parts.append(inspect.print_result(name, client=client, zcode=zcode))
+    parts.append(inspect.print_result(name, client=client, zcode=zcode, show_unsettled=False))
     timing_block = ""
     submit_ts = state.read_submit_ts(name)
     reply_ts_value = state.read_reply_ts(name)

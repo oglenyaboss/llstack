@@ -567,40 +567,40 @@ def _window(text: str, start: int, end: int) -> str:
 
 
 def _quote_matches_window(window: str, quote: str) -> bool:
-    trimmed = ELLIPSIS.sub("", quote, count=1)
-    if INTERNAL_ELLIPSIS.search(trimmed):
-        segments = [WHITESPACE.sub("", segment) for segment in INTERNAL_ELLIPSIS.split(trimmed)]
-        segments = [segment for segment in segments if segment]
-        if len(segments) < 2:
-            return False
-        if any(len(segment) < 3 for segment in segments):
-            return False
-        if sum(len(segment) for segment in segments) < 10:
-            return False
-        if not window:
-            return False
-        pos = 0
-        for index, segment in enumerate(segments):
-            found = window.find(segment, pos)
-            if found == -1 and index == len(segments) - 1:
-                stripped = segment.rstrip(".,;:")
-                if len(stripped) >= 4:
-                    found = window.find(stripped, pos)
-                if found == -1:
-                    return False
-                pos = found + len(stripped)
-            elif found == -1:
-                return False
-            else:
-                pos = found + len(segment)
-        return True
-    normalized = normalize_quote(quote)
-    if not window or not normalized:
+    if not window:
         return False
-    if normalized in window:
-        return True
-    stripped = normalized.rstrip(".,;:")
-    return len(stripped) >= 4 and stripped in window
+    normalized = normalize_quote(quote)
+    if normalized:
+        if normalized in window:
+            return True
+        stripped = normalized.rstrip(".,;:")
+        if len(stripped) >= 4 and stripped in window:
+            return True
+    trimmed = ELLIPSIS.sub("", quote, count=1)
+    if not INTERNAL_ELLIPSIS.search(trimmed):
+        return False
+    segments = [WHITESPACE.sub("", segment) for segment in INTERNAL_ELLIPSIS.split(trimmed)]
+    segments = [segment for segment in segments if segment]
+    if len(segments) < 2 or any(len(segment) < 3 for segment in segments):
+        return False
+    pos = 0
+    matched_len = 0
+    for index, segment in enumerate(segments):
+        found = window.find(segment, pos)
+        if found == -1 and index == len(segments) - 1:
+            tail = segment.rstrip(".,;:")
+            if len(tail) >= 4:
+                found = window.find(tail, pos)
+            if found == -1:
+                return False
+            matched_len += len(tail)
+            pos = found + len(tail)
+        elif found == -1:
+            return False
+        else:
+            matched_len += len(segment)
+            pos = found + len(segment)
+    return matched_len >= 10
 
 
 def _git_grep(string: str, cwd: str | Path) -> list[str]:
@@ -747,7 +747,7 @@ class _Accumulator:
         )
 
 
-def _match_quoted(rest: str) -> tuple[str, int] | None:
+def _match_quoted(rest: str) -> tuple[str | None, int] | None:
     separator = QUOTED_SEPARATOR.match(rest)
     if separator is None:
         return None
@@ -768,7 +768,7 @@ def _match_quoted(rest: str) -> tuple[str, int] | None:
         ):
             quote = quote[1:-1]
         return quote, run.end()
-    return None
+    return None, opening.end()
 
 
 def _scan_citations(line: str, cwd: str | Path, in_git: bool, home: str, acc: _Accumulator) -> None:
@@ -790,6 +790,11 @@ def _scan_citations(line: str, cwd: str | Path, in_git: bool, home: str, acc: _A
         end = int(location.group(5) or location.group(2))
         quote, matched_end = matched
         rest = rest[matched_end:]
+        if quote is None:
+            acc.cited += 1
+            acc.bad += 1
+            acc.bad_lines.append(f"  {cite}: unterminated quote")
+            continue
         if LINEREF.fullmatch(quote):
             continue
         acc.cited += 1

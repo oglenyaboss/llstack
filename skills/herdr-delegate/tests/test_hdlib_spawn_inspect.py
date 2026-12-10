@@ -1129,6 +1129,47 @@ def test_cmd_resume_requires_an_existing_session_file(
     assert str(raised.value) == "no stopped session for w1"
 
 
+def test_cmd_resume_pi_validates_cwd_against_session_header(
+    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_herdr)
+    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    session = Path(state.read_session("w1"))
+    orig = paths.repo
+    other = paths.tmp / "other"
+    other.mkdir()
+    session.write_text(json.dumps({"type": "session", "cwd": str(orig)}) + "\n", encoding="utf-8")
+    state.write_cwd("w1", str(other))
+    with pytest.raises(HdError) as raised:
+        spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter(), cwd=str(other))
+    assert str(orig) in str(raised.value)
+    spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter(), cwd=str(orig))
+    assert state.read_cwd("w1") == str(orig.resolve())
+
+
+def test_cmd_resume_pi_symlink_alias_persists_canonical_pinned_cwd(
+    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_herdr)
+    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    session = Path(state.read_session("w1"))
+    session.write_text(
+        json.dumps({"type": "session", "cwd": str(paths.repo)}) + "\n", encoding="utf-8"
+    )
+    subdir = paths.repo / "subdir"
+    subdir.mkdir()
+    other = paths.tmp / "other"
+    other.mkdir()
+    (other / "link").symlink_to(subdir, target_is_directory=True)
+    spawn.cmd_resume(
+        "w1", client=fake_herdr, zcode=NullZCodeAdapter(), cwd=str(other / "link" / "..")
+    )
+    assert state.read_cwd("w1") == str(paths.repo.resolve())
+    assert state.read_cwd("w1") != str(other)
+
+
 def test_cmd_resume_zcode_passes_only_overrides_and_preserves_state(
     paths: Paths, fake_herdr: FakeHerdr
 ) -> None:
@@ -1321,6 +1362,22 @@ def test_print_result_falls_back_to_the_screen_tail(
     assert inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == (
         "STATUS: no_reply\n--- screen tail:\nSCREEN\n"
     )
+
+
+def test_print_result_no_reply_marks_unsettled_ask(
+    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_herdr)
+    state.write_ask_start("w1", 100)
+    result = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    assert "STATUS: no_reply" in result
+    assert result.endswith("[unsettled — run hd wait w1]")
+
+
+def test_install_md_scopes_check_to_worker_briefs() -> None:
+    lines = (SKILL_DIR.parents[1] / "INSTALL.md").read_text(encoding="utf-8").splitlines()
+    assert "worker brief's Check" in lines[29]
 
 
 def test_print_result_requires_a_session_file(paths: Paths, fake_herdr: FakeHerdr) -> None:

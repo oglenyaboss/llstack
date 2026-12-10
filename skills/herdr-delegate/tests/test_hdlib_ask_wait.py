@@ -484,6 +484,20 @@ def test_cmd_ask_synchronous_passes_wait_without_until(paths: Paths, fake: FakeH
     assert fake.prompt_untils[0] is None
 
 
+def test_cmd_ask_synchronous_done_has_no_unsettled_hint(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+
+    def reply(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = reply
+    output = make_ask_call(paths, fake, "w1", "Q")
+    assert "STATUS: done" in output
+    assert "[unsettled" not in output
+    assert state.exists("w1", "ask-end")
+
+
 def test_cmd_ask_validates_a_file_brief_then_accepts_a_bare_followup(
     paths: Paths, fake: FakeHerdr
 ) -> None:

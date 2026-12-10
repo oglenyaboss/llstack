@@ -1169,6 +1169,33 @@ def test_run_claims_multi_backtick_and_internal_ellipsis(tmp_path: Path) -> None
     assert (out_of_order.cited, out_of_order.bad) == (1, 1)
 
 
+def test_run_claims_accepts_literal_ellipsis_in_code(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "code.py").write_text("def f() -> tuple[str, ...]:\n", encoding="utf-8")
+    claims = verify.run_claims("- `code.py:1` — `tuple[str, ...]`", cwd=repo)
+    assert (claims.cited, claims.bad) == (1, 0)
+
+
+def test_run_claims_elided_quote_does_not_count_discarded_punctuation(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "code.py").write_text("def _quote_matches_window(window: str):\n", encoding="utf-8")
+    claims = verify.run_claims("- `code.py:1` — `def ... window.`", cwd=repo)
+    assert (claims.cited, claims.bad) == (1, 1)
+
+
+def test_run_claims_unterminated_quote_counts_and_resumes_scanning(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "x").write_text("first\n", encoding="utf-8")
+    claims = verify.run_claims("`x:1` — ```oops; `missing:1` — `bogus`", cwd=repo)
+    assert (claims.cited, claims.bad) == (2, 2)
+    assert any("unterminated quote" in detail for detail in claims.details)
+    second = verify.run_claims("`missing:1` — ``", cwd=repo)
+    assert (second.cited, second.bad) == (1, 1)
+    assert any("unterminated quote" in detail for detail in second.details)
+    prose = verify.run_claims("`x:1` — not quoted", cwd=repo)
+    assert (prose.cited, prose.bad) == (0, 0)
+
+
 def test_run_concurrent_records_overlapping_asks(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
     run_dir = tmp_path / "run"
