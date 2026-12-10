@@ -532,6 +532,24 @@ def test_ask_spawns_sidekick(hd_env: HdEnv) -> None:
     assert "roles/sidekick.md" in (hd_env.fake / "calls.log").read_text(encoding="utf-8")
 
 
+def test_ask_sidekick_ignores_check_and_red(hd_env: HdEnv) -> None:
+    spawn(hd_env, "sk", "sidekick")
+    spawn(hd_env, "sc", "scout")
+    done_hook(hd_env, "sidekick done\nSTATUS: done")
+    answered = ask(
+        hd_env, "sk", "Do check.\nCheck: verify login returns 200\nRed: verify login returns 200\n"
+    )
+    assert answered.returncode == 0
+    assert "--- check:" not in answered.output
+    assert state(hd_env, "sk.check").read_text(encoding="utf-8").strip() == ""
+    rejected = hd_env.hd("ask", "sc", "Map it.\nCheck: `true`\n")
+    assert rejected.returncode != 0
+    assert (
+        "readonly_check" in rejected.output
+        or "Check: is not allowed for read-only role scout" in rejected.output
+    )
+
+
 def test_ask_scope_in_repo_without_index(hd_env: HdEnv) -> None:
     """run_case ask_scope_in_repo_without_index (test_ask.sh)."""
     import shutil
@@ -968,7 +986,8 @@ def test_ask_second_ask_same_worker_refused(hd_env: HdEnv) -> None:
 
     second = hd_env.hd("ask", "w1", "Do the work again.")
     assert second.returncode == 1
-    assert "active ask in" in second.output
+    assert "previous ask is idle but unsettled" in second.output
+    assert "hd wait w1" in second.output
     assert hd_env.prompt_calls() == 1
     no_state(hd_env, ".admit.lock")
 
@@ -2059,14 +2078,13 @@ def test_brief_gate_readonly_check_rejected(hd_env: HdEnv) -> None:
     assert hd_env.prompt_calls() == 0
     done_hook(hd_env)
     sidekick = hd_env.hd(
-        "ask", "sk", "Do sidekick work.\n\nCheck: `test -f src/a.txt`", env={"PATH": narrow}
+        "ask", "sk", "Do check.\nCheck: verify login returns 200\n", env={"PATH": narrow}
     )
     assert sidekick.returncode == 0, sidekick.output
-    assert "--- check: test -f src/a.txt" in sidekick.output
-    assert "exit=0" in sidekick.output
+    assert "--- check:" not in sidekick.output
     assert "Check needs timeout or gtimeout" not in sidekick.output
     assert state(hd_env, "sk.role").exists()
-    assert state(hd_env, "sk.check-exit").read_text(encoding="utf-8").strip() == "0"
+    assert not hd_env.has_state("sk.check-exit")
     assert hd_env.prompt_calls() == 1
 
 
@@ -3210,8 +3228,10 @@ def test_wait_batch_rejects_duplicate_name(hd_env: HdEnv) -> None:
 
 def test_wait_batch_sequential_finish(hd_env: HdEnv) -> None:
     """run_case wait_batch_sequential_finish (test_wait_batch.sh)."""
-    spawn(hd_env, "s1", "sidekick")
-    spawn(hd_env, "s2", "sidekick")
+    assert hd_env.hd("wt", "create", "feat-a").returncode == 0
+    assert hd_env.hd("wt", "create", "feat-b").returncode == 0
+    spawn(hd_env, "s1", "worker", "--wt", "feat-a")
+    spawn(hd_env, "s2", "worker", "--wt", "feat-b")
     waiting_hook(hd_env)
     trace = hd_env.fake / "finish.trace"
     first = (
@@ -3237,7 +3257,7 @@ def test_wait_batch_sequential_finish(hd_env: HdEnv) -> None:
 
 def test_wait_no_double_settle_after_ask_end(hd_env: HdEnv) -> None:
     """run_case wait_no_double_settle_after_ask_end (test_wait_batch.sh)."""
-    spawn(hd_env, "s1", "sidekick")
+    spawn(hd_env, "s1", "worker")
     hd_env.hook(
         "on-prompt",
         "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
@@ -3310,7 +3330,7 @@ def test_no_wait_asks_then_batch_wait(hd_env: HdEnv) -> None:
     assert "=== s1 ===" in waited.output
     assert "=== s2 ===" in waited.output
     assert waited.output.count("STATUS: done") == 2
-    assert "--- check: true" in waited.output
+    assert "--- check:" not in waited.output
     sync = hd_env.hd("ask", "s2", "Q3", "--timeout", "12345")
     assert sync.returncode == 0, sync.output
     sync_args = (hd_env.agent_dir("s2") / "last-prompt-args").read_text(encoding="utf-8")

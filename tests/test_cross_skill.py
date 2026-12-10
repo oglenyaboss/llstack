@@ -182,3 +182,13 @@ def test_brief_skill_docs_contract() -> None:
     """Sibling-skill half of the legacy brief_gate_r6_docs docs contract."""
     brief_doc = (ROOT / "skills" / "brief" / "SKILL.md").read_text(encoding="utf-8")
     assert "none — <reason>" in brief_doc
+
+
+def test_install_md_scopes_check_to_worker_briefs() -> None:
+    rows = [
+        line
+        for line in (ROOT / "INSTALL.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `herdr-delegate` skill |")
+    ]
+    assert len(rows) == 1
+    assert "worker brief's Check" in rows[0]

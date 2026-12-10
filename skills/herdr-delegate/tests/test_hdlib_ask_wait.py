@@ -484,6 +484,20 @@ def test_cmd_ask_synchronous_passes_wait_without_until(paths: Paths, fake: FakeH
     assert fake.prompt_untils[0] is None
 
 
+def test_cmd_ask_synchronous_done_has_no_unsettled_hint(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+
+    def reply(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = reply
+    output = make_ask_call(paths, fake, "w1", "Q")
+    assert "STATUS: done" in output
+    assert "[unsettled" not in output
+    assert state.exists("w1", "ask-end")
+
+
 def test_cmd_ask_validates_a_file_brief_then_accepts_a_bare_followup(
     paths: Paths, fake: FakeHerdr
 ) -> None:
@@ -520,6 +534,34 @@ def test_cmd_ask_rejects_a_one_line_brief_before_any_dispatch(
         make_ask_call(paths, fake, "w1", f"@{brief_file}", "--no-wait")
     assert fake.prompts == []
     assert not state.exists("w1", "ask-start")
+
+
+def test_cmd_ask_worker_red_skip_with_reason(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    make_ask_call(paths, fake, "w1", VALID_BRIEF + "Red: skip (docs only)\n", "--no-wait")
+    assert state.red_skip("w1")
+    assert state.read_red_cmd("w1") == ""
+    assert len(fake.prompts) == 1
+    state.write_ask_end("w1", 9999999999)
+    setup_agent(paths, fake, "w2")
+    make_ask_call(paths, fake, "w2", VALID_BRIEF + "Red: skip-check.sh\n", "--no-wait")
+    assert not state.red_skip("w2")
+    assert state.read_red_cmd("w2") == "skip-check.sh"
+
+
+def test_cmd_ask_sidekick_ignores_check_and_red(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "sk", role="sidekick")
+    make_ask_call(
+        paths,
+        fake,
+        "sk",
+        "Do check.\nCheck: verify login returns 200\nRed: verify login returns 200\n",
+        "--no-wait",
+    )
+    assert state.read_check("sk") == ""
+    assert state.read_red_cmd("sk") == ""
+    assert not state.red_skip("sk")
+    assert len(fake.prompts) == 1
 
 
 def test_cmd_ask_logs_a_rejected_readonly_check(paths: Paths, fake: FakeHerdr) -> None:
@@ -1370,6 +1412,31 @@ def test_settle_ask_retries_an_empty_reply(
     assert result.settled
     assert result.output.startswith("done\nSTATUS: done\nctx=")
     assert "STATUS: no_reply" not in result.output
+
+
+def test_settle_ask_readonly_dirty_tree_checks_against_current_head(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake, "sc", role="scout")
+    start_head = git(paths.repo, "rev-parse", "HEAD").strip()
+    start_tree = git(paths.repo, "rev-parse", "HEAD^{tree}").strip()
+    (paths.repo / "committed_a.py").write_text("a\n", encoding="utf-8")
+    (paths.repo / "committed_b.py").write_text("b\n", encoding="utf-8")
+    git(paths.repo, "add", "-A")
+    git(paths.repo, "commit", "-qm", "external")
+    (paths.repo / "scratch.txt").write_text("scratch\n", encoding="utf-8")
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    out = paths.run_dir / "sc-01.md"
+    out.write_text("done\nSTATUS: done\n", encoding="utf-8")
+    state.write_out("sc", str(out))
+    state.write_head("sc", start_head)
+    state.write_base("sc", start_tree)
+    state.write_scope("sc", ["src/a.txt"])
+    settled = ask.settle_ask("sc", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    assert state.read_lines("sc", "changed") == ["scratch.txt"]
+    assert state.read_lines("sc", "outside") == ["scratch.txt"]
+    assert "checked uncommitted files against current HEAD" in settled.output
+    assert state.read_autofix("sc") == 0
 
 
 def test_settle_ask_records_recovered_errors_and_timing(

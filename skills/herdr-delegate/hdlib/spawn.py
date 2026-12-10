@@ -41,6 +41,27 @@ def zcode_model_valid(model: str) -> bool:
     return not model.split("/", 1)[1].startswith("/")
 
 
+def _pi_session_cwd(session: str) -> str | None:
+    try:
+        with Path(session).open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("type") != "session":
+                    continue
+                cwd = record.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return cwd
+    except OSError:
+        return None
+    return None
+
+
 def _directory(value: str | None) -> str:
     target = os.getcwd() if value is None else value
     if not os.path.isdir(target):
@@ -591,7 +612,18 @@ def _cmd_resume(
         for suffix in ("cwd", "model", "thinking", "agent")
         if state.exists(name, suffix)
     }
-    if cwd is not None:
+    if saved.get("agent", "pi") == "pi" and cwd is not None:
+        pinned = _pi_session_cwd(session) or saved.get("cwd")
+        if pinned:
+            if Path(cwd).resolve() != Path(pinned).resolve():
+                raise HdError(
+                    f"cannot change --cwd on Pi resume for {name}: pi --session pins the original "
+                    f"cwd ({pinned}); use hd spawn {name} {slot} --cwd {cwd} for a fresh session"
+                )
+            saved["cwd"] = str(Path(pinned).resolve())
+        else:
+            saved["cwd"] = cwd
+    elif cwd is not None:
         saved["cwd"] = cwd
     if model is not None:
         saved["model"] = model

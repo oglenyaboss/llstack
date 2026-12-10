@@ -31,7 +31,9 @@ def screen_tail(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     return _agent_read(name, 40, client=client).stdout
 
 
-def print_result(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+def print_result(
+    name: str, *, client: HerdrClient, zcode: ZCodeAdapter, show_unsettled: bool = True
+) -> str:
     kind = state.read_kind(name)
     if kind == "zcode":
         text = zcode.reply_text(name)
@@ -41,11 +43,20 @@ def print_result(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
             raise HdError(f"no session file for {name}")
         mark = reply.read_mark_file(state.path(name, "mark"))
         text = reply.reply_text(reply.new_entries(session, mark), kind)
+    unsettled = (
+        show_unsettled and state.exists(name, "ask-start") and not state.exists(name, "ask-end")
+    )
     if not text:
         tail = screen_tail(name, client=client, zcode=zcode)
-        return f"STATUS: no_reply\n--- screen tail:\n{tail}"
+        result = f"STATUS: no_reply\n--- screen tail:\n{tail}"
+        if unsettled:
+            result += f"\n[unsettled — run hd wait {name}]"
+        return result
     ctx = zcode.ctx(name) if kind == "zcode" else state.agent_ctx(name, client)
-    return f"{text}\nctx={ctx}"
+    result = f"{text}\nctx={ctx}"
+    if unsettled:
+        result += f"\n[unsettled — run hd wait {name}]"
+    return result
 
 
 def cmd_diff(name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:

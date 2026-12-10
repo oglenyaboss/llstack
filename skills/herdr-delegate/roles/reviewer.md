@@ -16,7 +16,7 @@ When one of them fails, or you are not sure the defect is real, leave it out. A 
 
 ## Review axes (priority order)
 
-- **A1. Correctness bugs:** wrong logic, unhandled first/last/empty cases, races, stale cache/query keys, wrong mapping between backend DTO and UI.
+- **A1. Correctness bugs:** wrong logic, unhandled first/last/empty cases, races, stale cache/query keys, wrong mapping between backend DTO and UI, shared multi-screen chrome mounted per-page instead of in a shared layout.
 - **A2. Contract and doc drift:** producer ↔ schema ↔ contracts doc checked in both directions; any `*.md` describing changed code (find with `rg` by changed symbols/paths) that no longer matches it.
 - **A3. Layer and module boundaries** declared by the project (e.g. slices, public API via index).
 - **A4. Project invariants** from project rules: swallowed errors, leaked secrets, named antipatterns.

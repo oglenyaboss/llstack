@@ -33,7 +33,9 @@ TEST_PATTERNS = (
 )
 TOKEN = re.compile(r"`([^`]*)`")
 LOCATION = re.compile(r"^(.+):([0-9]+)((-|–)([0-9]+))?$")
-QUOTED = re.compile(r"[ \t]*(—|–|-|·)[ \t]*`([^`]*)`")
+QUOTED_SEPARATOR = re.compile(r"[ \t]*(?:—|–|-|·)[ \t]*")
+BACKTICK_RUN = re.compile(r"`+")
+INTERNAL_ELLIPSIS = re.compile(r"(?:\.\.\.|…)+")
 MISSING = re.compile(r"ABSENT:[ \t]+`([^`]+)`")
 LINEREF = re.compile(r"^:?[0-9]+((-|–)[0-9]+)?$")
 ELLIPSIS = re.compile(r"(\.\.\.|…)[ \t\n\r\f\v]*$")
@@ -565,13 +567,39 @@ def _window(text: str, start: int, end: int) -> str:
 
 
 def _quote_matches_window(window: str, quote: str) -> bool:
-    normalized = normalize_quote(quote)
-    if not window or not normalized:
+    if not window:
         return False
-    if normalized in window:
+    normalized = normalize_quote(quote)
+    if normalized and normalized in window:
         return True
-    stripped = normalized.rstrip(".,;:")
-    return len(stripped) >= 4 and stripped in window
+    trimmed = ELLIPSIS.sub("", quote, count=1)
+    if not INTERNAL_ELLIPSIS.search(trimmed):
+        if not normalized:
+            return False
+        stripped = normalized.rstrip(".,;:")
+        return len(stripped) >= 4 and stripped in window
+    segments = [WHITESPACE.sub("", segment) for segment in INTERNAL_ELLIPSIS.split(trimmed)]
+    segments = [segment for segment in segments if segment]
+    if len(segments) < 2 or any(len(segment) < 3 for segment in segments):
+        return False
+    pos = 0
+    matched_len = 0
+    for index, segment in enumerate(segments):
+        found = window.find(segment, pos)
+        if found == -1 and index == len(segments) - 1:
+            tail = segment.rstrip(".,;:")
+            if len(tail) >= 4:
+                found = window.find(tail, pos)
+            if found == -1:
+                return False
+            matched_len += len(tail)
+            pos = found + len(tail)
+        elif found == -1:
+            return False
+        else:
+            matched_len += len(segment)
+            pos = found + len(segment)
+    return matched_len >= 10
 
 
 def _git_grep(string: str, cwd: str | Path) -> list[str]:
@@ -718,6 +746,30 @@ class _Accumulator:
         )
 
 
+def _match_quoted(rest: str) -> tuple[str | None, int] | None:
+    separator = QUOTED_SEPARATOR.match(rest)
+    if separator is None:
+        return None
+    opening = BACKTICK_RUN.match(rest, separator.end())
+    if opening is None:
+        return None
+    width = len(opening.group())
+    for run in BACKTICK_RUN.finditer(rest, opening.end()):
+        if len(run.group()) != width:
+            continue
+        quote = rest[opening.end() : run.start()]
+        if (
+            width >= 2
+            and len(quote) >= 2
+            and quote.startswith(" ")
+            and quote.endswith(" ")
+            and quote.strip(" ")
+        ):
+            quote = quote[1:-1]
+        return quote, run.end()
+    return None, opening.end()
+
+
 def _scan_citations(line: str, cwd: str | Path, in_git: bool, home: str, acc: _Accumulator) -> None:
     rest = line
     while True:
@@ -728,15 +780,20 @@ def _scan_citations(line: str, cwd: str | Path, in_git: bool, home: str, acc: _A
         location = LOCATION.fullmatch(token.group(1))
         if location is None:
             continue
-        quoted = QUOTED.match(rest)
-        if quoted is None:
+        matched = _match_quoted(rest)
+        if matched is None:
             continue
         cite = token.group(1)
         path = location.group(1)
         start = int(location.group(2))
         end = int(location.group(5) or location.group(2))
-        quote = quoted.group(2)
-        rest = rest[quoted.end() :]
+        quote, matched_end = matched
+        rest = rest[matched_end:]
+        if quote is None:
+            acc.cited += 1
+            acc.bad += 1
+            acc.bad_lines.append(f"  {cite}: unterminated quote")
+            continue
         if LINEREF.fullmatch(quote):
             continue
         acc.cited += 1

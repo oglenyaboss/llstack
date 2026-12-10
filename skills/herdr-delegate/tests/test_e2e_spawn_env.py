@@ -135,13 +135,23 @@ def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv, harness: str) -> None:
     assert resumed.returncode == 0, resumed.output
     assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
     assert hd_env.hd("stop", "w1").returncode == 0
-    resumed = hd_env.hd("resume", "w1", "--cwd", str(sub))
-    assert resumed.returncode == 0, resumed.output
-    assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
-    assert hd_env.hd("stop", "w1").returncode == 0
-    resumed = hd_env.hd("resume", "w1", "--cwd", str(hd_env.repo))
-    assert resumed.returncode == 0, resumed.output
-    assert_env(hd_env.calls_matching("pane", "split")[-1], [])
+    if harness == "pi":
+        splits_before = len(hd_env.calls_matching("pane", "split"))
+        refused = hd_env.hd("resume", "w1", "--cwd", str(sub))
+        assert refused.returncode == 1, refused.output
+        assert "pi --session pins the original cwd" in refused.output
+        assert len(hd_env.calls_matching("pane", "split")) == splits_before
+        resumed = hd_env.hd("resume", "w1", "--cwd", str(root))
+        assert resumed.returncode == 0, resumed.output
+        assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
+    else:
+        resumed = hd_env.hd("resume", "w1", "--cwd", str(sub))
+        assert resumed.returncode == 0, resumed.output
+        assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
+        assert hd_env.hd("stop", "w1").returncode == 0
+        resumed = hd_env.hd("resume", "w1", "--cwd", str(hd_env.repo))
+        assert resumed.returncode == 0, resumed.output
+        assert_env(hd_env.calls_matching("pane", "split")[-1], [])
 
 
 # --- test_env.sh -----------------------------------------------------------
