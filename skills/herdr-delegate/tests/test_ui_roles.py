@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1010,6 +1012,14 @@ def test_newline_path_preserved_in_state_and_journal(
 
 
 def test_ui_critic_provider_error_non_utf8_path_fails_closed(hd_env: HdEnv) -> None:
+    probe = hd_env.root / os.fsdecode(b"caf\xe9.probe")
+    try:
+        probe.write_text("probe\n", encoding="utf-8")
+    except OSError as error:
+        if error.errno in (errno.EILSEQ, errno.EINVAL):
+            pytest.skip("filesystem does not accept a non-UTF-8 filename")
+        raise
+    probe.unlink()
     ui_config(hd_env)
     spawn_ok(hd_env, "uc", "uc")
     hd_env.hook(
