@@ -32,12 +32,17 @@ BACKTICK_NONEMPTY = re.compile(r"`[^`]+`")
 VALUE_FIELD = re.compile(r"`([^`]*)`.*")
 TRIGGER = re.compile(r"^(Goal|Requirements|Acceptance):")
 SPACE = " \t\n\r\v\f"
+RED_SKIP = re.compile(r"^skip(?:\s|$|[(:—–])")
 RED_GREEN = (
     re.compile(r"red\s*→\s*green"),
     re.compile(r"red\s*->\s*green"),
 )
 STUB_CHECKS = ("true", ":", "git diff --check")
 STUB_PART = "--listTests"
+
+
+def is_red_skip(value: str) -> bool:
+    return bool(RED_SKIP.match(value.strip(SPACE)))
 
 
 def _field(brief: str, pattern: re.Pattern[str]) -> str:
@@ -208,7 +213,7 @@ def _validate_red(brief: str) -> str:
     value = extract_red(brief).strip(SPACE)
     if not value:
         return "- Red command cannot be empty"
-    if value == "skip":
+    if is_red_skip(value):
         return ""
     if value in STUB_CHECKS or STUB_PART in value:
         return f"- Red must run a real verification command (rejected stub: {value})"

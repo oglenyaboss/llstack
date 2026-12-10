@@ -591,6 +591,16 @@ def _cmd_resume(
         for suffix in ("cwd", "model", "thinking", "agent")
         if state.exists(name, suffix)
     }
+    if (
+        saved.get("agent", "pi") == "pi"
+        and cwd is not None
+        and saved.get("cwd")
+        and Path(cwd).resolve() != Path(saved["cwd"]).resolve()
+    ):
+        raise HdError(
+            f"cannot change --cwd on Pi resume for {name}: pi --session pins the original "
+            f"cwd ({saved['cwd']}); use hd spawn {name} {slot} --cwd {cwd} for a fresh session"
+        )
     if cwd is not None:
         saved["cwd"] = cwd
     if model is not None:

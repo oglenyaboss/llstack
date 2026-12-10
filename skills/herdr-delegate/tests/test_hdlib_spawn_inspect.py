@@ -1271,6 +1271,22 @@ def test_print_result_prints_the_reply_and_ctx(
     )
 
 
+def test_print_result_marks_unsettled_ask(
+    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_herdr)
+    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    write_reply(session, "done")
+    state.write_ask_start("w1", 100)
+    unsettled = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    assert unsettled.endswith("[unsettled — run hd wait w1]")
+    state.write_ask_end("w1", 101)
+    settled = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    assert "[unsettled" not in settled
+    assert settled == "done\nctx=5k"
+
+
 def test_print_result_skips_entries_before_the_mark(
     paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
 ) -> None:

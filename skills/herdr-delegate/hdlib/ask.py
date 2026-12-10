@@ -346,6 +346,10 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
         role = state.read_role(name) or "unknown"
 
+    if role == "sidekick":
+        check = ""
+        red_field = ""
+
     status = _agent_status(name, client)
     if status not in ("idle", "done"):
         raise HdError(f"{name} is {status}, not ready for input")
@@ -407,6 +411,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             run_dir=directory,
             cwd=cwd,
             alive=_alive_name(client),
+            status=lambda agent_name: _agent_status(agent_name, client),
         )
         if refusal:
             _log_rejected(
@@ -485,8 +490,8 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     brief_path = Path(str(out)[:-3] + ".brief") if str(out).endswith(".md") else out
     brief_path.write_text(brief + "\n", encoding="utf-8")
     state.write_check(name, check)
-    state.set_red_skip(name, red_field == "skip")
-    state.write_red_cmd(name, red_field if red_field and red_field != "skip" else "")
+    state.set_red_skip(name, briefs.is_red_skip(red_field))
+    state.write_red_cmd(name, red_field if red_field and not briefs.is_red_skip(red_field) else "")
     state.write_scope(name, briefs.extract_scope_paths(brief))
     try:
         tree = herdr.snapshot_tree(cwd)
@@ -967,6 +972,20 @@ def settle_ask(
             scope_block = (
                 f"--- scope: HEAD moved externally ({start_head[:7]}..{cur_head[:7]})"
                 " with clean tree; skipping read-only scope check"
+            )
+        elif role in READONLY_ROLES and start_head and cur_head and start_head != cur_head:
+            outside = verify.run_scope(
+                run_dir=directory, name=name, role=role, base=f"{cur_head}^{{tree}}"
+            )
+            changed = state.read_lines(name, "changed")
+            base_diverged = True
+            scope_block = f"--- scope: {len(changed)} changed, {len(outside)} outside Scope"
+            if outside:
+                scope_block += "\n" + "\n".join(outside)
+            scope_block += (
+                f"\n--- scope: HEAD moved externally ({start_head[:7]}..{cur_head[:7]});"
+                " checked uncommitted files against current HEAD;"
+                " skipping outside-Scope autofix"
             )
         else:
             outside = verify.run_scope(run_dir=directory, name=name, role=role)

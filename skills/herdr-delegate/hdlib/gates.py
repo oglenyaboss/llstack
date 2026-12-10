@@ -44,6 +44,7 @@ def check_tree_exclusivity(
     alive: Alive,
     cwd: str | Path | None = None,
     tree_root: TreeRoot = herdr.tree_root,
+    status: Callable[[str], str] | None = None,
 ) -> str | None:
     directory = Path(run_dir)
     root = str(tree_root(_cwd(directory, name, cwd)))
@@ -53,6 +54,11 @@ def check_tree_exclusivity(
         other_role = _role(directory, other)
         ended = (directory / f"{other}.ask-end").exists()
         if other == name and not ended and alive(name):
+            if status is not None and status(name) in ("idle", "done"):
+                return (
+                    f"cannot ask {role} {name}: previous ask is idle but unsettled in {root}; "
+                    f"run 'hd wait {name}' before asking again"
+                )
             return (
                 f"cannot ask {role} {name}: active ask in {root}"
                 f" ({name} ({other_role})); wait for it to finish"

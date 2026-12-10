@@ -45,7 +45,10 @@ def print_result(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
         tail = screen_tail(name, client=client, zcode=zcode)
         return f"STATUS: no_reply\n--- screen tail:\n{tail}"
     ctx = zcode.ctx(name) if kind == "zcode" else state.agent_ctx(name, client)
-    return f"{text}\nctx={ctx}"
+    result = f"{text}\nctx={ctx}"
+    if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+        result += f"\n[unsettled — run hd wait {name}]"
+    return result
 
 
 def cmd_diff(name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:

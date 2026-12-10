@@ -1121,6 +1121,54 @@ def test_tree_exclusivity_ignores_dead_and_non_worker_peers(tmp_path: Path) -> N
     assert error is not None and "active worker" in error
 
 
+def test_tree_exclusivity_idle_but_unsettled(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    run_dir = tmp_path / "run"
+    directory_with_agents(run_dir, "sk", "sidekick", repo)
+    alive = lambda name: name == "sk"  # noqa: E731
+    error = gates.check_tree_exclusivity(
+        "sk", "sidekick", run_dir=run_dir, cwd=repo, alive=alive, status=lambda _: "idle"
+    )
+    assert error is not None
+    assert "previous ask is idle but unsettled" in error
+    assert "hd wait sk" in error
+    active = gates.check_tree_exclusivity(
+        "sk", "sidekick", run_dir=run_dir, cwd=repo, alive=alive, status=lambda _: "working"
+    )
+    assert active is not None and "active ask" in active
+    default = gates.check_tree_exclusivity("sk", "sidekick", run_dir=run_dir, cwd=repo, alive=alive)
+    assert default is not None and "active ask" in default
+
+
+def test_is_red_skip_with_reason() -> None:
+    assert brief.is_red_skip("skip (docs only)")
+    assert brief.is_red_skip("skip — refactor")
+    assert brief.is_red_skip("skip: no behavior change")
+    assert brief.is_red_skip("skip reason")
+    assert brief.is_red_skip("skip")
+    assert not brief.is_red_skip("skip-check.sh")
+    assert not brief.is_red_skip("skip_test")
+    assert not brief.is_red_skip("skip-check")
+    brief.validate_worker_brief(VALID_BRIEF + "Red: skip (docs only)\n", "test -f src/a.txt")
+
+
+def test_run_claims_multi_backtick_and_internal_ellipsis(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "doc.md").write_text("first\n- Base branch: `dev`\n", encoding="utf-8")
+    (repo / "code.py").write_text(
+        "import os\ndef handle_request(req: Request, ctx: Context) -> Response:\n",
+        encoding="utf-8",
+    )
+    multi = verify.run_claims("- `doc.md:2` — ``- Base branch: `dev` ``", cwd=repo)
+    assert (multi.cited, multi.bad) == (1, 0)
+    elided = verify.run_claims("- `code.py:2` — `def handle_request(...) -> Response:`", cwd=repo)
+    assert (elided.cited, elided.bad) == (1, 0)
+    short = verify.run_claims("- `code.py:2` — `a ... b`", cwd=repo)
+    assert (short.cited, short.bad) == (1, 1)
+    out_of_order = verify.run_claims("- `code.py:2` — `Response ... def handle_request`", cwd=repo)
+    assert (out_of_order.cited, out_of_order.bad) == (1, 1)
+
+
 def test_run_concurrent_records_overlapping_asks(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
     run_dir = tmp_path / "run"
