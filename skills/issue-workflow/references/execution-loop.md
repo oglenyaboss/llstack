@@ -10,7 +10,7 @@ List what is ready and unblocked, with no open blocker and no assignee. Query in
 
 Order by the repo's priority labels, then by age. Do not start with whatever is loudest in a chat.
 
-### 2. Re-check the facts
+### 2. Re-check the facts — Repair the representation, preserve the promise
 
 For a `ready-for-agent` issue, verify that it carries a recorded, resolvable `BASE_SHA` (`git rev-parse --verify <BASE_SHA>^{commit}` succeeds) before using the diff shortcut:
 
@@ -18,10 +18,10 @@ For a `ready-for-agent` issue, verify that it carries a recorded, resolvable `BA
 - `BASE_SHA` is recorded and resolvable, and the diff touches paths named in `Scope` or `Context`: re-check only the affected facts at the current base commit (read the diff directly for 1–2 files, or run a `Depth: quick` scout).
 - `BASE_SHA` is missing or unresolvable (or the diff command fails): do not treat empty output as untouched; re-check the issue's facts against the current base commit (read directly for 1–2 files, or run a `Depth: quick` scout).
   - All facts still hold: carry the brief sections into the worker brief (adjusting `Context`, `Scope`, or `Check` only if base moved or the issue splits into sequential briefs).
-  - A fact fails and the ask is unchanged: correct the body with a comment and continue.
-  - A fact fails and changes the work, or the body needs a choice it does not contain: comment with the question, set `needs-info`, next issue.
+  - A representation fact fails and the promise is unchanged: repair the technical representation freely — rewrite the affected `Context`/`Scope`/`Check` or choose an equivalent approach — and record `old → new` in a comment, then continue. Tactical drift is the Lead's to judge: there is no rigid file-count cap. Hold the promise intact: keep every check at full strength, keep live surfaces live (synthetic mocks stay out), and keep `Locked decisions`, non-goals, methodology, and live `Acceptance` as written.
+  - Reality breaks the promise, or the fix needs a choice the body does not contain: comment with the question, set `needs-info`, next issue.
 
-Improvising here is how a batch of small changes becomes one surprising PR.
+The boundary is the promise, not the wording: change the representation freely, bring promise breaks to the owner.
 
 ### 3. Assemble a batch
 
@@ -64,7 +64,12 @@ If the diff's tier is above the expected tier from the issue, stop before review
 
 Never lower a tier to pass a gate. Raise it and take the slower path.
 
-After review fixes land on the final assembled revision — for a UI feature, a High change without automated e2e, or the final assembled epic/batch — run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand that verified stand and a short report to the owner for final acceptance and deploy confirmation. Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
+After review fixes land on the final assembled revision — for a UI feature, a High change without automated e2e, or the final assembled epic/batch — verify once:
+
+- **Epic:** run the terminal `Acceptance / Holdout` child once on the assembled post-review-fix build, executed by a fresh observe-only `sidekick` (no fixes, no snapshot updates; the author never certifies its own change). It fills the `## Acceptance Pack` table (`Scenario | Build SHA & surface | Expected vs actual | Status | Evidence`) in the epic container (or the closing comment) — one row per scenario from the Epic Contract's live holdout scenarios — so screenshots, captures, and measurements stay scannable in one table. Fix findings in 1-2 bounded worker fix rounds, re-run the affected scenarios observe-only, and escalate residual failures to the owner. This replaces duplicate ad-hoc stand verification per leaf or subtask.
+- **Non-epic UI, High, or batch:** run one sidekick stand verification against the live local or preview stand (browser or real API requests covering the spec's `Acceptance` flow with screenshots/output), then hand that verified stand and a short report to the owner for final acceptance and deploy confirmation.
+
+Skip stand smoke-checks on routine backend subtasks when `check`, integration tests, and review already pass.
 
 When hosted CI (e.g. GitHub Actions) is blocked by an account billing or quota limit on a target branch without branch protection or live auto-deploy (excluding release PRs, which remain gated by `skills/pr-risk/references/review-policy.md`), run the exact CI equivalent locally on the final commit SHA, record the billing block and local results in the PR, and continue under the autonomous merge contract instead of stalling on billing (escalate only when no local equivalent exists).
 
@@ -77,6 +82,7 @@ A merge is not a deploy. After the deploy, high-risk changes get the first-hour 
 The decision owner checks the behavior where they use it and comments with what they checked. That comment is the acceptance record.
 
 - No issue closes before this, by default.
+- Epic closure follows the contract's **Rollout & acceptance mode**: by default the evidence is delivered and the owner accepts. When the contract delegates objective closure on a complete Acceptance Pack, the lead closes on that pack from the terminal `Acceptance / Holdout` child and escalates any residual failures it lists.
 - When the decision owner explicitly delegated autonomous execution and acceptance for the run or batch, the lead posts the acceptance comment with the concrete verification evidence (commands, stand checks, exact SHA) and closes the issue right after merge; reopen or file a `rework` follow-up if the owner later spots a defect.
 - When closing an epic or handing off a user-facing build, include a concise 3–5 bullet product changelog stating what the user will actually see/use now and what was intentionally deferred to a follow-up epic.
 - If the repo enabled auto-close on merge, the issue closes early. Record acceptance anyway, and treat an acceptance that never arrives as an open question, not as done.

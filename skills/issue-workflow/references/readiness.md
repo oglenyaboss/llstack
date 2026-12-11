@@ -74,6 +74,20 @@ For UI tickets: distinguish a new user-visible layout or interaction choice (nee
 
 Template: [../templates/issue-ready.md](../templates/issue-ready.md).
 
+### Epic research & brainstorm
+
+Before brainstorming an epic with the owner, exhaust every obtainable source:
+
+- `scout`: repo and config facts (code, config values, existing patterns, live verification surface).
+- `researcher`: external APIs and platform limits, plus 2–3 strong approaches / domain **best practices & approaches** and the hidden traps in the initial framing — searching for options and traps, not just confirming the owner's first idea.
+- Run a live-surface probe: try the specific device, stand, emulator, or artifact acceptance needs. When a tool or device is missing, research practical alternatives first and probe those before asking the owner.
+
+Mark unknown checkable facts `unverified/blocked` in the parent — carry them as a Wave 0 pre-flight or a named follow-up probe. Bring the owner a ready synthesis plus only the uncheckable product, UX, methodology, and taste forks.
+
+Challenge weak or over-complex framing directly, with concrete arguments and evidence. Present each genuine fork as a compact trade-off table (`Option | Upside | Cost / risk`) including a simpler/alternative option, a clear recommendation, and a switch condition. When the owner overrides the recommendation, state the concrete cost or risk once, then lock their choice verbatim without looping.
+
+Record the settled 1-screen Epic Contract in the parent per [../templates/epic-container.md](../templates/epic-container.md): the owner signs the contract, not each child brief. Children inherit the `L#` IDs and keep executable nine-section briefs. The contract includes the Wave 0 live-surface pre-flight and the terminal `Acceptance / Holdout` child.
+
 ### 4. Owner decision
 
 Only for a decision ticket. Copy the owner's answer verbatim into the decision section. Paraphrase is how a decision gets lost. When the decision constrains future behavior, record an ADR next to it and link the path.
@@ -86,7 +100,7 @@ Estimate the risk tier by matching the paths the change will touch against `.git
 
 The estimate at readiness is the expected tier. The diff decides the actual tier at PR time, and the review policy decides whether the escalation blocks the merge. An agent may raise a tier. Lowering one belongs to the policy, not to the issue author.
 
-Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked ready. When splitting an epic into more than two child issues, group shared contracts and hotspot files into a serial Wave 0 ticket, keep parallel Wave 1..K leaves disjoint in `Scope` and semantics, assign an explicit seam owner for cross-module convergence, and record the resulting Mermaid DAG in the parent container per [../templates/epic-container.md](../templates/epic-container.md).
+Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked ready. When splitting an epic into more than two child issues, group shared contracts and hotspot files plus the live-surface pre-flight into a serial Wave 0 ticket, keep parallel Wave 1..K leaves disjoint in `Scope` and semantics, assign an explicit seam owner for cross-module convergence, and end with the terminal `Acceptance / Holdout` child; record the resulting Mermaid DAG in the parent container per [../templates/epic-container.md](../templates/epic-container.md).
 
 ### Apply
 
