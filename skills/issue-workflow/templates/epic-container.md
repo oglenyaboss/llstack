@@ -10,7 +10,7 @@ One screen the owner signs. Children inherit the `L#` IDs below and keep their e
   - `<scenario>` → `<expected observable outcome>`
   - `<scenario>` → `<expected observable outcome>`
   - Plausible false-green: `<scenario that looks green while the promise is broken>` → `<observable that exposes it>`
-  - Reserved holdout inputs: `<inputs reserved unseen for the terminal holdout, never disclosed to leaf authors>`
+  - Reserved holdout: <custodian or private location reference only — actual inputs stay outside the parent and leaf briefs and are handed directly to the terminal verifier>
 - **Rollout & acceptance mode:** <PR shape: per-subtask PRs, or one assembled epic branch> · <objective closure delegated on a complete Acceptance Pack, or default: evidence delivered, owner accepts>
 
 **Flow & seams** (optional, for multi-module or stateful epics — data/event flow and where key seams/races live; delete for single-module epics):

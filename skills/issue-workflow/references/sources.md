@@ -11,7 +11,6 @@ Kept as behavior:
 - capture and readiness are separate steps, and capture writes no acceptance criteria;
 - readiness requires checking facts at the current base commit, writing acceptance cases, recording the owner's decision verbatim, and estimating risk;
 - the decision conditions: more than one visible behavior, an invariant, a reversal of chosen behavior, scope, a fix that cannot be derived;
-- a failed fact or an unrecorded decision returns the issue to `needs-info` instead of becoming a guess in a brief;
 - native issue dependencies with database ids, and a frontier of open, unblocked, unassigned issues;
 - size measured in human attention, with `xs`/`s`/`m` and larger work split;
 - the `rework` marker and the question of which layer should have caught the rework;
@@ -25,6 +24,7 @@ Changed:
 - the state list is limited to the five triage roles plus `rework`; board status is documented as a separate axis.
 - the completion ladder is explicit. The source docs contained both an automation that closed an issue on merge and a rule that the owner accepts before work is done. This build resolves the contradiction in one direction: a merged PR does not close the issue, and closing waits for a declared acceptance. The old automation is not reproduced or claimed to have been verified.
 - the review policy moved out: `pr-risk` owns it, and this skill only estimates a tier.
+- tactical representation drift is repaired freely with an `old → new` comment while the promise holds; broken promises and unrecorded owner decisions still return the issue to `needs-info` instead of becoming a guess in a brief.
 
 ## Matt Pocock's triage roles
 
