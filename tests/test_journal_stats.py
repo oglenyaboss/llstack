@@ -85,11 +85,11 @@ EXPECTED_BLOCK = (
     "\n"
     "- **5** delegated tasks: 2 to workers, 1 to scouts, 1 to reviewers, "
     "1 to the sidekick, 0 to researchers, 0 to advisors.\n"
-    "- **60%** ran on cheap models. The rest ran on strong models: "
+    "- **60%** ran on cheap models. Strong models ran the rest, including "
     "1 worker tasks, 1 reviews, and 0 advisor consults.\n"
-    '- **1** times a worker said "done" and a gate disagreed, so `hd` sent the task back. '
-    "That is 33% of the 3 tasks since auto-return shipped.\n"
-    "- **2** times a worker stopped and asked for a decision instead of guessing.\n"
+    "- Tasks sent back at least once: **1** of 3 with auto-return data (33%). "
+    "By role: worker 1. Causes: unknown 1.\n"
+    "- Decision requests: **2**. By role: scout 1, reviewer 1.\n"
     "- In **1** of 2 tasks with a Scope, `hd` flagged files changed outside it. "
     "Some were my own parallel edits: `hd` sees what changed, not who changed it.\n"
 )
@@ -121,7 +121,8 @@ def test_advisor_ask_counts_in_totals_and_strong_breakdown() -> None:
         "0 to the sidekick, 0 to researchers, 1 to advisors." in block
     )
     assert (
-        "The rest ran on strong models: 1 worker tasks, 0 reviews, and 1 advisor consults." in block
+        "Strong models ran the rest, including 1 worker tasks, 0 reviews, "
+        "and 1 advisor consults." in block
     )
 
 
@@ -156,28 +157,86 @@ def test_designer_and_ui_critic_count_separately() -> None:
 
 def test_render_ui_roles_use_agent_label() -> None:
     records = [
+        {"event": "ask", "role": "designer", "autofix": 1},
         {
             "event": "ask",
-            "ts": "2026-11-09T10:00:00+05:00",
-            "role": "designer",
-            "model": "prov/cheap",
-            "status": "STATUS: done",
-            "autofix": 1,
-        },
-        {
-            "event": "ask",
-            "ts": "2026-11-10T10:00:00+05:00",
             "role": "ui-critic",
-            "model": "prov/cheap",
             "status": "STATUS: needs_decision",
             "autofix": 0,
         },
     ]
     block = MOD.render(MOD.summarize(records))
-    assert 'times an agent said "done"' in block
-    assert "times an agent stopped and asked for a decision" in block
+    lines = block.splitlines()
+    autofix_line = next(line for line in lines if line.startswith("- Tasks sent back"))
+    decision_line = next(line for line in lines if line.startswith("- Decision requests"))
+    assert "By role: designer 1." in autofix_line
+    assert "Causes: unknown 1." in autofix_line
+    assert "By role: ui-critic 1." in decision_line
     assert "a worker said" not in block
     assert "a worker stopped" not in block
+
+
+def test_autofix_and_decision_counts_are_tasks_by_role() -> None:
+    records = [
+        {
+            "event": "ask",
+            "role": "worker",
+            "autofix": 2,
+            "autofix_reasons": ["check"],
+        },
+        {
+            "event": "ask",
+            "role": "scout",
+            "status": "STATUS: needs_decision",
+            "autofix": 1,
+            "autofix_reasons": ["claims"],
+        },
+    ]
+    block = MOD.render(MOD.summarize(records))
+    lines = block.splitlines()
+    autofix_line = next(line for line in lines if line.startswith("- Tasks sent back"))
+    decision_line = next(line for line in lines if line.startswith("- Decision requests"))
+    assert "**2** of 2 with auto-return data (100%)" in autofix_line
+    assert "By role: worker 1, scout 1." in autofix_line
+    assert "Causes: check 1, claims 1." in autofix_line
+    assert "(a task can have more than one cause)" not in autofix_line
+    assert "- Decision requests: **1**." in decision_line
+    assert "By role: scout 1." in decision_line
+    assert "worker" not in decision_line
+    assert "a worker said" not in block
+
+
+def test_autofix_causes_count_tasks_and_legacy_as_unknown() -> None:
+    records = [
+        {
+            "event": "ask",
+            "role": "worker",
+            "autofix": 1,
+            "autofix_reasons": ["check", "scope", "check"],
+        },
+        {"event": "ask", "role": "worker", "autofix": 1},
+    ]
+    block = MOD.render(MOD.summarize(records))
+    autofix_line = next(line for line in block.splitlines() if line.startswith("- Tasks sent back"))
+    assert "**2** of 2 with auto-return data (100%)" in autofix_line
+    assert "Causes: check 1, scope 1, unknown 1" in autofix_line
+    assert "(a task can have more than one cause)" in autofix_line
+
+
+def test_unknown_role_and_cause_labels_are_not_copied() -> None:
+    records = [
+        {
+            "event": "ask",
+            "role": "evil-role",
+            "autofix": 1,
+            "autofix_reasons": ["evil-cause", "check"],
+        }
+    ]
+    block = MOD.render(MOD.summarize(records))
+    assert "evil" not in block
+    autofix_line = next(line for line in block.splitlines() if line.startswith("- Tasks sent back"))
+    assert "By role: other 1." in autofix_line
+    assert "Causes: check 1, unknown 1" in autofix_line
 
 
 def test_render_fixture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

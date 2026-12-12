@@ -141,6 +141,7 @@ def journal_ask(
         "fallback_errors": _lines(directory, name, "tried-errors"),
         "status": status_override if status_override is not None else _status(reply),
         "autofix": int(autofix) if autofix.isdigit() else 0,
+        "autofix_reasons": _lines(directory, name, "autofix-reasons"),
         "head": _read(directory, name, "head"),
         "base": _read(directory, name, "base"),
         "check": _read(directory, name, "check"),
