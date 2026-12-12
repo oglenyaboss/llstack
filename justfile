@@ -14,7 +14,10 @@ lint:
 typecheck:
     uv run mypy
 
-test:
+pi-test:
+    bun test ./harnesses/pi/tests
+
+test: pi-test
     uv run pytest -n auto
 
 check: fmt-check lint typecheck test

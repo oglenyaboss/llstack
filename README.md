@@ -205,7 +205,9 @@ Harness-specific packages, extensions and configs live under `harnesses/`: [pi](
 just check
 ```
 
-Formatting, lint, strict type checking and every test. `hd` runs against a fake `herdr` in `skills/herdr-delegate/tests/pyfake/`, so the tests need no Herdr, no model and no network. CI runs them on Linux and macOS, on Python 3.9 and 3.13. The runtime is the Python standard library only.
+`just check` runs Python formatting, lint, strict type checking and tests, plus the Pi extension tests with Bun. Run `just pi-test` for Pi alone. CI runs Python 3.9 and 3.13 on Linux and macOS, and Bun on Linux.
+
+`hd` uses only the Python standard library at runtime. Its tests use a fake `herdr` in `skills/herdr-delegate/tests/pyfake/` and need no Herdr, model or network.
 
 ## Credits
 
