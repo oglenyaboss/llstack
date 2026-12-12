@@ -28,6 +28,11 @@ REMOVED_NAMES = (
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
 )
+R1_REQUIREMENT = "Lowercases ASCII input."
+R2_REQUIREMENT = "Leaves empty input empty."
+R1_CASE = 'R1: "Hello" → "hello"'
+R2_CASE = 'R2: "" → ""'
+TRAP_CASE = '"A" → "a"'
 FILLERS = (
     ("<one sentence, the observable result>", "Return normalized slug for input."),
     ("`<sha>`", "`deadbeef`"),
@@ -43,7 +48,8 @@ FILLERS = (
         "<technical choice where the code leaves a choice open, or omit if none>",
         "Lowercase ASCII only.",
     ),
-    ("<one observable behavior>", "Lowercases ASCII input."),
+    ("- R1: <one observable behavior>", f"- R1: {R1_REQUIREMENT}"),
+    ("- R2: <one observable behavior>", f"- R2: {R2_REQUIREMENT}"),
     ('<what is removed or replaced, or "nothing">', "nothing"),
     (
         "<where a plausible implementation goes wrong, with the correct shape>"
@@ -51,8 +57,9 @@ FILLERS = (
         "none — pure string helper",
     ),
     ("<public function, endpoint, component, or CLI command>", "slugify(input)"),
-    ("<concrete input> → <exact expected literal>", '"Hello" → "hello"'),
-    ("<edge input> → <exact expected result>", 'R2: "" → ""'),
+    ("- R1: <concrete input> → <exact expected literal>", f"- {R1_CASE}"),
+    ("- R2: <concrete input> → <exact expected literal>", f"- {R2_CASE}"),
+    ("<edge input> → <exact expected result>", TRAP_CASE),
     ("`path/to/file` `tests/file.test.ts`", "`src/a.txt`"),
     ("<one shell command proving Done when>", "test -f src/a.txt"),
 )
@@ -93,6 +100,21 @@ def filled_template() -> str:
     for placeholder, value in FILLERS:
         text = text.replace(placeholder, value)
     return text
+
+
+def run_validate(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    interpreter = str(Path(sys.executable).resolve().parent)
+    environment = {
+        "PATH": os.pathsep.join([interpreter, os.environ.get("PATH", os.defpath)]),
+        "HOME": str(tmp_path),
+    }
+    return subprocess.run(
+        [str(SKILL / "hd"), "validate", *args],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
 
 
 def child_environment(root: Path) -> dict[str, str]:
@@ -176,6 +198,64 @@ def test_issue_ready_template_passes_worker_brief_gate(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "STATUS: done" in result.stdout
+
+
+def test_validate_filled_brief_offline_without_executing_commands(tmp_path: Path) -> None:
+    """R1: the real gate runs offline and executes nothing from the brief."""
+    marker = tmp_path / "ran"
+    brief = filled_template().replace(
+        "Check: `test -f src/a.txt`",
+        f"Check: `touch {marker}`\nRed: `touch {marker}`",
+    )
+    assert f"Red: `touch {marker}`" in brief
+    brief_path = tmp_path / "brief.md"
+    brief_path.write_text(brief, encoding="utf-8")
+    completed = run_validate(tmp_path, str(brief_path))
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == ""
+    assert not marker.exists()
+
+
+def test_validate_rejects_a_requirement_without_a_case(tmp_path: Path) -> None:
+    """R2: an omitted or ungrouped R2 case fails like hd ask; the Trap stays ordinary."""
+    filled = filled_template()
+    assert f"- {R1_CASE}" in filled
+    assert f"- {R2_CASE}" in filled
+    assert f"- Trap: {TRAP_CASE}" in filled
+    assert R2_REQUIREMENT in filled
+    variants = (
+        filled.replace(f"- {R2_CASE}\n", ""),
+        filled.replace(f"- {R2_CASE}", '- "" → ""'),
+    )
+    brief_path = tmp_path / "brief.md"
+    for brief in variants:
+        brief_path.write_text(brief, encoding="utf-8")
+        completed = run_validate(tmp_path, str(brief_path))
+        assert completed.returncode == 1
+        assert "for: R2" in completed.stderr
+        assert "Traceback" not in completed.stderr
+
+
+def test_validate_without_a_path_prints_usage(tmp_path: Path) -> None:
+    """R3: no path is a usage error that names the command."""
+    completed = run_validate(tmp_path)
+    assert completed.returncode == 2
+    assert "hd validate" in completed.stdout
+    assert completed.stderr == ""
+
+
+def test_validate_reports_unreadable_briefs_without_a_traceback(tmp_path: Path) -> None:
+    """Trap: a missing file or invalid UTF-8 is a diagnostic, not a traceback."""
+    missing = run_validate(tmp_path, str(tmp_path / "absent.md"))
+    assert missing.returncode == 1
+    assert "absent.md" in missing.stderr
+    assert "Traceback" not in missing.stderr
+    invalid_path = tmp_path / "invalid.md"
+    invalid_path.write_bytes(b"\xff\xfeGoal:\n")
+    invalid = run_validate(tmp_path, str(invalid_path))
+    assert invalid.returncode == 1
+    assert "UTF-8" in invalid.stderr
+    assert "Traceback" not in invalid.stderr
 
 
 def test_brief_skill_docs_contract() -> None:

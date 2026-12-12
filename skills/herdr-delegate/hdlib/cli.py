@@ -3,8 +3,10 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import NoReturn
 
+from . import brief as briefs
 from . import env as hd_env
 from . import inspect as inspector
 from . import spawn, wt
@@ -20,6 +22,7 @@ USAGE = (
             " [--thinking T] [--session FILE]",
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
             "hd wait [--any] <name...> [--timeout MS]",
+            "hd validate <brief-file>",
             "hd result <name>",
             "hd diff <name> [git diff args]",
             "hd peek <name> [lines]",
@@ -112,6 +115,19 @@ def _peek(arguments: Sequence[str], *, client: HerdrClient) -> str:
     return inspector.cmd_peek(arguments[0], lines, client=client)
 
 
+def _validate(arguments: Sequence[str]) -> None:
+    if len(arguments) != 1 or not arguments[0]:
+        usage()
+    target = arguments[0]
+    try:
+        brief = Path(target).read_text(encoding="utf-8").rstrip("\n")
+    except UnicodeDecodeError:
+        raise HdError(f"cannot read brief {target}: not valid UTF-8") from None
+    except OSError as error:
+        raise HdError(f"cannot read brief {target}: {error.strerror or error}") from None
+    briefs.validate_worker_brief(brief, briefs.extract_check(brief))
+
+
 def dispatch(
     argv: Sequence[str],
     *,
@@ -202,15 +218,18 @@ def main(
     wait: CommandHandler | None = None,
 ) -> None:
     arguments = sys.argv[1:] if argv is None else list(argv)
-    if ask is None or wait is None:
-        from . import ask as ask_module
-        from . import wait as wait_module
-
-        if ask is None:
-            ask = ask_module.cmd_ask
-        if wait is None:
-            wait = wait_module.cmd_wait
     try:
+        if arguments[:1] == ["validate"]:
+            _validate(arguments[1:])
+            return
+        if ask is None or wait is None:
+            from . import ask as ask_module
+            from . import wait as wait_module
+
+            if ask is None:
+                ask = ask_module.cmd_ask
+            if wait is None:
+                wait = wait_module.cmd_wait
         active_client = SubprocessHerdr() if client is None else client
         active_zcode = ZCodeExecutor(client=active_client) if zcode is None else zcode
         if client is None:

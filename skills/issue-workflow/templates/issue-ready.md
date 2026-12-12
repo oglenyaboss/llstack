@@ -22,6 +22,7 @@ Traps:
 Acceptance:
 - Seam: <public function, endpoint, component, or CLI command>
 - R1: <concrete input> → <exact expected literal>
+- R2: <concrete input> → <exact expected literal>
 - Trap: <edge input> → <exact expected result>
 
 Scope: `path/to/file` `tests/file.test.ts`
