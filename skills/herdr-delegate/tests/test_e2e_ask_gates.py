@@ -332,6 +332,7 @@ def test_ask_autofix_scope_outside(hd_env: HdEnv) -> None:
     assert "--- autofix 1/2: outside Scope: other.txt" in answered.output
     assert "--- scope: 1 changed, 0 outside Scope" in answered.output
     assert "other.txt" in hd_env.agent_prompt_text()
+    assert journal_entry(hd_env)["autofix_reasons"] == ["scope"]
 
 
 def test_ask_autofix_journal(hd_env: HdEnv) -> None:
@@ -352,12 +353,14 @@ def test_ask_autofix_journal(hd_env: HdEnv) -> None:
     assert len(journal.read_text(encoding="utf-8").splitlines()) == 1
     entry = journal_entry(hd_env)
     assert entry["autofix"] == 1
+    assert entry["autofix_reasons"] == ["check"]
     head = hd_env.git("rev-parse", "HEAD").stdout.strip()
     assert entry["head"] == head
     assert str(entry["base"])
     done_hook(hd_env)
     ask(hd_env, "w1", "Do the work.\n\nCheck: `test -f src/b.txt`")
     assert journal_entry(hd_env)["autofix"] == 0
+    assert journal_entry(hd_env)["autofix_reasons"] == []
 
 
 def test_ask_no_autofix_failed_status(hd_env: HdEnv) -> None:
@@ -1282,6 +1285,7 @@ def test_ask_claims_git_ref_errors(hd_env: HdEnv) -> None:
     (hd_env.repo / "src" / "old.txt").unlink()
     answered = ask(hd_env, "w1", "Read src/old.txt.")
     assert "--- autofix 1/2: claims: 3 not found" in answered.output
+    assert journal_entry(hd_env)["autofix_reasons"] == ["claims"]
     assert "--- claims: 3 cited, 3 not found; 0 absent, 0 found in repo" in answered.output
     assert "HEAD~1:src/old.txt:2 `l9`: not within 3 lines" in answered.output
     assert "nosuchref:src/old.txt:1 `old1`: no such file" in answered.output
@@ -1695,6 +1699,7 @@ def test_ask_red_autofix(hd_env: HdEnv) -> None:
     red_hook(hd_env, first_pass=True)
     answered = ask_red(hd_env)
     assert "--- autofix 1/2: red: tests pass without the implementation" in answered.output
+    assert journal_entry(hd_env)["autofix_reasons"] == ["red"]
     assert "--- red: Check exit=2" in answered.output
     assert "src/impl.txt" in hd_env.agent_prompt_text()
     assert hd_env.prompt_calls() == 2

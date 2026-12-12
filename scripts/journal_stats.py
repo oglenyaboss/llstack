@@ -5,13 +5,26 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 STRONG_MARKERS = ("gpt", "claude", "opus", "sonnet")
 START_MARKER = "<!-- journal-stats:start -->"
 END_MARKER = "<!-- journal-stats:end -->"
+KNOWN_ROLES = (
+    "worker",
+    "scout",
+    "reviewer",
+    "sidekick",
+    "researcher",
+    "advisor",
+    "designer",
+    "ui-critic",
+)
+KNOWN_CAUSES = ("check", "scope", "red", "claims")
 MONTHS = (
     "January",
     "February",
@@ -52,6 +65,9 @@ class Stats:
     ui_critics: int = 0
     strong_designers: int = 0
     strong_ui_critics: int = 0
+    autofixed_by_role: Counter[str] = field(default_factory=Counter)
+    decisions_by_role: Counter[str] = field(default_factory=Counter)
+    autofix_causes: Counter[str] = field(default_factory=Counter)
 
 
 def _default_journal() -> Path:
@@ -72,6 +88,20 @@ def _is_decision(status: object) -> bool:
         return False
     lowered = status.strip().lower()
     return "decision" in lowered or "решение" in lowered
+
+
+def _breakdown(counts: Counter[str], order: Sequence[str]) -> str:
+    return ", ".join(f"{label} {counts[label]}" for label in order if counts[label] > 0)
+
+
+def _causes_for(rec: dict[str, Any]) -> set[str]:
+    reasons = rec.get("autofix_reasons")
+    if not isinstance(reasons, list):
+        return {"unknown"}
+    causes = {item for item in reasons if isinstance(item, str) and item in KNOWN_CAUSES}
+    if not causes or any(not isinstance(item, str) or item not in KNOWN_CAUSES for item in reasons):
+        causes.add("unknown")
+    return causes
 
 
 def _parse_int(value: object) -> int | None:
@@ -129,6 +159,9 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
     ui_critics = 0
     strong_designers = 0
     strong_ui_critics = 0
+    autofixed_by_role: Counter[str] = Counter()
+    decisions_by_role: Counter[str] = Counter()
+    autofix_causes: Counter[str] = Counter()
     dates: list[str] = []
 
     for rec in records:
@@ -136,6 +169,7 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
             continue
         asks += 1
         role = rec.get("role")
+        role_key = role if isinstance(role, str) and role in KNOWN_ROLES else "other"
         if role == "worker":
             workers += 1
         elif role == "scout":
@@ -173,9 +207,13 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
                 autofix_total += 1
                 if parsed > 0:
                     autofixed += 1
+                    autofixed_by_role[role_key] += 1
+                    for cause in _causes_for(rec):
+                        autofix_causes[cause] += 1
 
         if _is_decision(rec.get("status")):
             decisions += 1
+            decisions_by_role[role_key] += 1
 
         scope = rec.get("scope")
         if isinstance(scope, list) and scope:
@@ -213,6 +251,9 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
         ui_critics=ui_critics,
         strong_designers=strong_designers,
         strong_ui_critics=strong_ui_critics,
+        autofixed_by_role=autofixed_by_role,
+        decisions_by_role=decisions_by_role,
+        autofix_causes=autofix_causes,
     )
 
 
@@ -239,23 +280,33 @@ def render(stats: Stats) -> str:
             f"and {stats.strong_ui_critics} ui-critic consults"
         )
     strong_line = (
-        f"- **{cheap_pct}%** ran on cheap models. The rest ran on strong models: {strong}."
+        f"- **{cheap_pct}%** ran on cheap models. Strong models ran the rest, including {strong}."
     )
-    agent_label = "an agent" if stats.designers or stats.ui_critics else "a worker"
+    roles_order = [*KNOWN_ROLES, "other"]
+    autofix_line = (
+        f"- Tasks sent back at least once: **{stats.autofixed}** of {stats.autofix_total} "
+        f"with auto-return data ({autofix_pct}%)."
+    )
+    autofix_roles = _breakdown(stats.autofixed_by_role, roles_order)
+    if autofix_roles:
+        autofix_line += f" By role: {autofix_roles}."
+    causes = _breakdown(stats.autofix_causes, [*KNOWN_CAUSES, "unknown"])
+    if causes:
+        overlap_part = ""
+        if sum(stats.autofix_causes.values()) > stats.autofixed:
+            overlap_part = " (a task can have more than one cause)"
+        autofix_line += f" Causes: {causes}{overlap_part}."
+    decision_line = f"- Decision requests: **{stats.decisions}**."
+    decision_roles = _breakdown(stats.decisions_by_role, roles_order)
+    if decision_roles:
+        decision_line += f" By role: {decision_roles}."
     lines = [
         f"`hd` writes one line per task to a local journal. From {start_str} to {end_str}:",
         "",
         delegated,
         strong_line,
-        (
-            f'- **{stats.autofixed}** times {agent_label} said "done" and a gate disagreed, '
-            f"so `hd` sent the task back. That is {autofix_pct}% of the {stats.autofix_total} "
-            "tasks since auto-return shipped."
-        ),
-        (
-            f"- **{stats.decisions}** times {agent_label} stopped and asked for a decision "
-            "instead of guessing."
-        ),
+        autofix_line,
+        decision_line,
         (
             f"- In **{stats.outside}** of {stats.scoped} tasks with a Scope, "
             "`hd` flagged files changed outside it. Some were my own parallel edits: "
