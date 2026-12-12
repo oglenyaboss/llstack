@@ -12,7 +12,7 @@ Carry authorized work to done instead of stopping with a suggested next step or 
 When reporting completed work or a check, state any real blocker, failed or skipped check, or gap that affects the result. In discussion or planning, distinguish real blockers from things to verify later rather than framing future verification as a blocker. Keep to the task as given; put extra work you notice along the way in the final message as a proposal.`;
 
 function isAstraModel(model?: { id: string; provider: string }): boolean {
-	return Boolean(model?.id && /^gpt-.*-astra\b/.test(model.id));
+	return Boolean(model?.id && /^gpt-6\.2-astra\b/.test(model.id));
 }
 
 function stripConciseRule(input: unknown): unknown {
