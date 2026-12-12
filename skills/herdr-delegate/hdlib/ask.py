@@ -542,6 +542,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     state.remove(name, "tried")
     state.remove(name, "tried-errors")
     state.remove(name, "autofix")
+    state.remove(name, "autofix-reasons")
     state.write_head(name, head or None)
     state.write_out(name, str(out))
     brief_path = Path(str(out)[:-3] + ".brief") if str(out).endswith(".md") else out
@@ -1400,21 +1401,27 @@ def settle_ask(
         verify.raise_if_cancelled()
         rounds += 1
         state.write_autofix(name, rounds)
-        reasons: list[str] = []
+        claim_reasons: list[str] = []
+        if bad and claims_autofix:
+            claim_reasons.append(f"{bad} not found")
+        if found:
+            claim_reasons.append(f"{found} absent found")
+        details: dict[str, str] = {}
         if check_fail:
-            reasons.append(f"check exit={check_exit.strip()}")
+            details["check"] = f"check exit={check_exit.strip()}"
         if outside_fail:
-            reasons.append(f"outside Scope: {outside_text.replace(chr(10), ' ')}")
+            details["scope"] = f"outside Scope: {outside_text.replace(chr(10), ' ')}"
         if claims_fail:
-            claim_reasons: list[str] = []
-            if bad and claims_autofix:
-                claim_reasons.append(f"{bad} not found")
-            if found:
-                claim_reasons.append(f"{found} absent found")
-            reasons.append("claims: " + ", ".join(claim_reasons))
+            details["claims"] = "claims: " + ", ".join(claim_reasons)
         if red_fail:
-            reasons.append("red: tests pass without the implementation")
-        reason = "; ".join(reasons)
+            details["red"] = "red: tests pass without the implementation"
+        existing_reasons = state.read_lines(name, "autofix-reasons")
+        state.write_lines(
+            name,
+            "autofix-reasons",
+            [*existing_reasons, *[key for key in details if key not in existing_reasons]],
+        )
+        reason = "; ".join(details.values())
         message = _autofix_message(
             name,
             check_fail=check_fail,

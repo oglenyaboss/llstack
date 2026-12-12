@@ -34,10 +34,10 @@ And when something still slips through, the question is which step should have c
 <!-- journal-stats:start -->
 `hd` writes one line per task to a local journal. From 9 November to 6 December 2026:
 
-- **1478** delegated tasks: 747 to workers, 296 to scouts, 197 to reviewers, 143 to the sidekick, 95 to researchers.
-- **78%** ran on cheap models. The rest ran on strong models: 137 worker tasks and 163 reviews.
-- **140** times a worker said "done" and a gate disagreed, so `hd` sent the task back. That is 12% of the 1121 tasks since auto-return shipped.
-- **129** times a worker stopped and asked for a decision instead of guessing.
+- **1478** delegated tasks: 747 to workers, 296 to scouts, 197 to reviewers, 143 to the sidekick, 95 to researchers, 0 to advisors.
+- **78%** ran on cheap models. Strong models ran the rest, including 137 worker tasks, 163 reviews, and 0 advisor consults.
+- Tasks sent back at least once: **140** of 1121 with auto-return data (12%). By role: worker 55, scout 73, reviewer 9, sidekick 3. Causes: unknown 140.
+- Decision requests: **129**. By role: worker 85, scout 27, reviewer 2, sidekick 12, researcher 3.
 - In **60** of 630 tasks with a Scope, `hd` flagged files changed outside it. Some were my own parallel edits: `hd` sees what changed, not who changed it.
 <!-- journal-stats:end -->
 
