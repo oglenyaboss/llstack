@@ -66,7 +66,9 @@ A `ready-for-agent` issue uses the same nine sections as an executable worker br
 
 Scouts return verified code facts (`path:line`) only; the lead defines task boundaries, `Traps`, and `Acceptance`.
 
-Capture design decisions, traps, and literal acceptance cases here at planning time so execution does not re-invent them. Use `nothing` for `Removes` and `none — <reason>` for `Traps` when nothing applies. Mechanical enforcement of the brief sections stays in `hd` at execution time, not in the issue tracker.
+Capture design decisions, traps, and literal acceptance cases here at planning time so execution does not re-invent them. Use `nothing` for `Removes` and `none — <reason>` for `Traps` when nothing applies. Put each requirement ID and its `input → expected` on the same line; a heading above a list of cases does not count.
+
+Mechanical enforcement of the brief sections runs in `hd`. When the `herdr-delegate` skill is installed, write the final issue body to a file and run `hd validate <file>` before labeling: it applies the same worker-brief gate as `hd ask`, succeeds silently, prints every violation and exits 1, runs offline (no Herdr, config, or session), and executes nothing from the brief — `Check:` and `Red:` are read, never run. Without `hd`, check by hand that every `R<n>:` in `Requirements:` has its own Acceptance line.
 
 Not acceptance cases: "refactor the module", "make it robust", "add tests". Those are means, not outcomes.
 
@@ -95,7 +97,7 @@ Only when the owner explicitly requests a spec `skeptic`, run one static batch a
 Set `ready-for-agent` only when all four conditions hold:
 
 - the SHA is recorded and every fact cites it;
-- the nine brief sections from [../templates/issue-ready.md](../templates/issue-ready.md) are filled (`Seam`, `Traps`, `Removes`, literal `Acceptance` cases, `Scope`, `Check`);
+- the nine brief sections from [../templates/issue-ready.md](../templates/issue-ready.md) are filled (`Seam`, `Traps`, `Removes`, literal `Acceptance` cases, `Scope`, `Check`), and when `hd` is installed the final body passes `hd validate <file>`;
 - the decision is verbatim, or marked not required;
 - risk and size are set, and when a skeptic was requested, any High spec-review findings are resolved (or routed to `needs-info`).
 
