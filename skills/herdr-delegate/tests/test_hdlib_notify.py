@@ -94,28 +94,58 @@ def run_hd(
 
 def test_r2_close_twice_late_progress_and_stale_old_return(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_a = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-a", HD_WORKER="1")
+    dep_b = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-b", HD_WORKER="1")
     delivery = FakeDelivery()
     started = notify.start("lead-r2", env=env)
     assert started["generation"] == 1
     notify.emit(
-        event("lead-r2", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+        event(
+            "lead-r2",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+        ),
+        env=env,
     )
     notify.emit(
-        event("lead-r2", 1, "p-b", "delegate", "progress", ask_id="b", phase="working"), env=env
+        event(
+            "lead-r2",
+            1,
+            "reg-b",
+            "lead",
+            "progress",
+            ask_id="b",
+            phase="working",
+            pane="dep-b",
+        ),
+        env=env,
+    )
+    notify.emit(
+        event("lead-r2", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"),
+        env=dep_a,
+    )
+    notify.emit(
+        event("lead-r2", 1, "p-b", "delegate", "progress", ask_id="b", phase="working"),
+        env=dep_b,
     )
     first_close = notify.emit(
-        event("lead-r2", 1, "c-b-1", "delegate", "close", ask_id="b"), env=env
+        event("lead-r2", 1, "c-b-1", "delegate", "close", ask_id="b"), env=dep_b
     )
     second_close = notify.emit(
-        event("lead-r2", 1, "c-b-2", "delegate", "close", ask_id="b"), env=env
+        event("lead-r2", 1, "c-b-2", "delegate", "close", ask_id="b"), env=dep_b
     )
     late = notify.emit(
         event("lead-r2", 1, "p-b-late", "delegate", "progress", ask_id="b", phase="working"),
-        env=env,
+        env=dep_b,
     )
     help_result = notify.emit(
         event("lead-r2", 1, "help-a", "delegate", "needs_decision", ask_id="a"),
-        env=env,
+        env=dep_a,
         delivery=delivery,
     )
     assert first_close["accepted"] is True
@@ -125,7 +155,7 @@ def test_r2_close_twice_late_progress_and_stale_old_return(tmp_path: Path) -> No
     assert help_result["snapshot"]["active_asks"] == ["a"]
     assert help_result["snapshot"]["attention_id"] is None
     assert help_result["snapshot"]["unread"] is False
-    assert help_result["snapshot"]["phase"] == "idle"
+    assert help_result["snapshot"]["phase"] == "working"
     assert delivery.calls == []
 
     revision_before = notify.status("lead-r2", env=env)["revision"]
@@ -144,10 +174,25 @@ def test_r2_close_twice_late_progress_and_stale_old_return(tmp_path: Path) -> No
 
 def test_r3_pending_done_suppressed_then_one_attention_signal(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_a = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-a", HD_WORKER="1")
     delivery = FakeDelivery()
     notify.start("lead-r3", env=env)
     notify.emit(
-        event("lead-r3", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+        event(
+            "lead-r3",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+        ),
+        env=env,
+    )
+    notify.emit(
+        event("lead-r3", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"),
+        env=dep_a,
     )
     pending_done = notify.emit(
         event("lead-r3", 1, "done-pending", "lead", "done"), env=env, delivery=delivery
@@ -167,7 +212,7 @@ def test_r3_pending_done_suppressed_then_one_attention_signal(tmp_path: Path) ->
 
     notify.emit(
         event("lead-r3", 1, "p-a2", "delegate", "progress", ask_id="a", phase="verifying"),
-        env=env,
+        env=dep_a,
         delivery=delivery,
     )
     notify.emit(event("lead-r3", 1, "visit-1", "lead", "visit"), env=env, delivery=delivery)
@@ -204,12 +249,27 @@ def test_r3_pending_done_suppressed_then_one_attention_signal(tmp_path: Path) ->
 
 def test_r3_done_after_close_then_visit_clears_unread(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_a = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-a", HD_WORKER="1")
     delivery = FakeDelivery()
     notify.start("lead-r3b", env=env)
     notify.emit(
-        event("lead-r3b", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+        event(
+            "lead-r3b",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+        ),
+        env=env,
     )
-    notify.emit(event("lead-r3b", 1, "c-a", "delegate", "close", ask_id="a"), env=env)
+    notify.emit(
+        event("lead-r3b", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"),
+        env=dep_a,
+    )
+    notify.emit(event("lead-r3b", 1, "c-a", "delegate", "close", ask_id="a"), env=dep_a)
     done = notify.emit(event("lead-r3b", 1, "done-1", "lead", "done"), env=env, delivery=delivery)
     assert done["snapshot"]["unread"] is True
     assert len(delivery.calls) == 1
@@ -258,9 +318,24 @@ def test_r5_newer_work_before_dispatch_supersedes_claim(tmp_path: Path) -> None:
 
 def test_r5_restart_adopts_live_ask_and_only_its_old_close(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_live = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="p-live", HD_WORKER="1")
+    dep_other = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="p-other", HD_WORKER="1")
     delivery = FakeDelivery()
     client = FakeClient({"p-live"})
     notify.start("lead-r5c", env=env)
+    notify.emit(
+        event(
+            "lead-r5c",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="p-live",
+        ),
+        env=env,
+    )
     notify.emit(
         event(
             "lead-r5c",
@@ -270,9 +345,8 @@ def test_r5_restart_adopts_live_ask_and_only_its_old_close(tmp_path: Path) -> No
             "progress",
             ask_id="a",
             phase="working",
-            pane="p-live",
         ),
-        env=env,
+        env=dep_live,
     )
     notify.start("lead-r5c", env=env, client=cast(HerdrClient, client))
     suppressed = notify.emit(
@@ -293,12 +367,18 @@ def test_r5_restart_adopts_live_ask_and_only_its_old_close(tmp_path: Path) -> No
                 "kind": "close",
                 "name": "a",
             },
-            env=env,
+            env=dep_live,
         )
     assert notify.status("lead-r5c", env=env)["active_asks"] == ["a"]
 
+    wrong_old_close = notify.emit(
+        event("lead-r5c", 1, "close-old-wrong", "delegate", "close", ask_id="a"), env=dep_other
+    )
+    assert wrong_old_close["accepted"] is False
+    assert wrong_old_close["reason"] == "origin_mismatch"
+    assert notify.status("lead-r5c", env=env)["active_asks"] == ["a"]
     old_close = notify.emit(
-        event("lead-r5c", 1, "close-old", "delegate", "close", ask_id="a"), env=env
+        event("lead-r5c", 1, "close-old", "delegate", "close", ask_id="a"), env=dep_live
     )
     assert old_close["accepted"] is True
     assert old_close["snapshot"]["active_asks"] == []
@@ -309,8 +389,36 @@ def test_r5_restart_adopts_live_ask_and_only_its_old_close(tmp_path: Path) -> No
 
 def test_r5_dead_ask_reconciled_but_old_live_ask_retained(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_dead = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="p-dead", HD_WORKER="1")
+    dep_live = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="p-live", HD_WORKER="1")
     client = FakeClient({"p-live"})
     notify.start("lead-r5d", env=env)
+    notify.emit(
+        event(
+            "lead-r5d",
+            1,
+            "reg-dead",
+            "lead",
+            "progress",
+            ask_id="dead",
+            phase="working",
+            pane="p-dead",
+        ),
+        env=env,
+    )
+    notify.emit(
+        event(
+            "lead-r5d",
+            1,
+            "reg-live",
+            "lead",
+            "progress",
+            ask_id="live",
+            phase="working",
+            pane="p-live",
+        ),
+        env=env,
+    )
     notify.emit(
         event(
             "lead-r5d",
@@ -320,10 +428,9 @@ def test_r5_dead_ask_reconciled_but_old_live_ask_retained(tmp_path: Path) -> Non
             "progress",
             ask_id="dead",
             phase="working",
-            pane="p-dead",
             age_s=3900,
         ),
-        env=env,
+        env=dep_dead,
     )
     notify.emit(
         event(
@@ -334,10 +441,9 @@ def test_r5_dead_ask_reconciled_but_old_live_ask_retained(tmp_path: Path) -> Non
             "progress",
             ask_id="live",
             phase="working",
-            pane="p-live",
             age_s=3900,
         ),
-        env=env,
+        env=dep_live,
     )
     restarted = notify.start("lead-r5d", env=env, client=cast(HerdrClient, client))
     assert restarted["snapshot"]["active_asks"] == ["live"]
@@ -405,15 +511,43 @@ def test_regression_sentinel_free_text_absent_from_disk_status_and_publish(
 
 def test_sequence_reset_reuses_event_id_in_new_generation(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_a = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-a", HD_WORKER="1")
+    dep_b = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-b", HD_WORKER="1")
     notify.start("lead-seq", env=env)
-    first = notify.emit(
-        event("lead-seq", 1, "evt-1", "delegate", "progress", ask_id="a", phase="working"),
+    notify.emit(
+        event(
+            "lead-seq",
+            1,
+            "evt-1",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+        ),
         env=env,
     )
+    first = notify.emit(
+        event("lead-seq", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"),
+        env=dep_a,
+    )
     notify.start("lead-seq", env=env)
-    second = notify.emit(
-        event("lead-seq", 2, "evt-1", "delegate", "progress", ask_id="b", phase="working"),
+    notify.emit(
+        event(
+            "lead-seq",
+            2,
+            "evt-1",
+            "lead",
+            "progress",
+            ask_id="b",
+            phase="working",
+            pane="dep-b",
+        ),
         env=env,
+    )
+    second = notify.emit(
+        event("lead-seq", 2, "p-b", "delegate", "progress", ask_id="b", phase="working"),
+        env=dep_b,
     )
     assert first["accepted"] is True
     assert second["accepted"] is True
@@ -511,18 +645,33 @@ def test_cli_outside_herdr_ls_still_refused(hd_env: HdEnv) -> None:
 
 def test_regression_delegate_question_pending_done_then_close_is_silent(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_a = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-a", HD_WORKER="1")
     delivery = FakeDelivery()
     notify.start("lead-r6", env=env)
     notify.emit(
-        event("lead-r6", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+        event(
+            "lead-r6",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+        ),
+        env=env,
+    )
+    notify.emit(
+        event("lead-r6", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"),
+        env=dep_a,
     )
     notify.emit(
         event("lead-r6", 1, "q-a", "delegate", "needs_decision", ask_id="a"),
-        env=env,
+        env=dep_a,
         delivery=delivery,
     )
     notify.emit(event("lead-r6", 1, "done-pending", "lead", "done"), env=env, delivery=delivery)
-    notify.emit(event("lead-r6", 1, "c-a", "delegate", "close", ask_id="a"), env=env)
+    notify.emit(event("lead-r6", 1, "c-a", "delegate", "close", ask_id="a"), env=dep_a)
     snapshot = notify.status("lead-r6", env=env)
     assert snapshot["active_asks"] == []
     assert snapshot["unread"] is False
@@ -557,14 +706,30 @@ def test_regression_lead_blocked_then_done_then_request_one_signal_until_reply(
 
 def test_regression_old_unknown_ask_id_with_reused_name_does_not_close(tmp_path: Path) -> None:
     env = standalone_env(tmp_path)
+    dep_a = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-a", HD_WORKER="1")
     notify.start("lead-r6c", env=env)
     notify.emit(
-        event("lead-r6c", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+        event(
+            "lead-r6c",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+        ),
+        env=env,
+    )
+    notify.emit(
+        event("lead-r6c", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"),
+        env=dep_a,
     )
     unknown = notify.emit(
-        event("lead-r6c", 1, "c-x", "delegate", "close", ask_id="unknown", name="a"), env=env
+        event("lead-r6c", 1, "c-x", "delegate", "close", ask_id="unknown", name="a"), env=dep_a
     )
-    assert unknown["accepted"] is True
+    assert unknown["accepted"] is False
+    assert unknown["reason"] == "unregistered_ask"
     assert notify.status("lead-r6c", env=env)["active_asks"] == ["a"]
     with pytest.raises(HdError, match="requires ask_id"):
         notify.emit(
@@ -577,10 +742,11 @@ def test_regression_old_unknown_ask_id_with_reused_name_does_not_close(tmp_path:
                 "kind": "close",
                 "name": "a",
             },
-            env=env,
+            env=dep_a,
         )
     still = notify.emit(
-        event("lead-r6c", 1, "p-a2", "delegate", "progress", ask_id="a", phase="verifying"), env=env
+        event("lead-r6c", 1, "p-a2", "delegate", "progress", ask_id="a", phase="verifying"),
+        env=dep_a,
     )
     assert still["accepted"] is True
 
@@ -1018,3 +1184,227 @@ def test_review_f8_malformed_phase_raises_hderror(tmp_path: Path) -> None:
             },
             env=env,
         )
+
+
+def test_binding_r1_standalone_access_rejected_on_herdr_session(tmp_path: Path) -> None:
+    lead_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="b")
+    worker_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep1", HD_WORKER="1")
+    standalone = standalone_env(tmp_path)
+    notify.start("b", env=lead_env)
+    notify.emit(
+        event("b", 1, "reg-y", "lead", "progress", ask_id="y", phase="working", pane="dep1"),
+        env=lead_env,
+    )
+    legit = notify.emit(
+        event("b", 1, "worker-y", "delegate", "progress", ask_id="y", phase="working"),
+        env=worker_env,
+    )
+    assert legit["accepted"] is True
+    spoof_close = notify.emit(
+        event("b", 1, "spoof-close-y", "delegate", "close", ask_id="y"), env=standalone
+    )
+    assert spoof_close["accepted"] is False
+    assert spoof_close["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["y"]
+    spoof_create = notify.emit(
+        event("b", 1, "spoof-create-z", "delegate", "progress", ask_id="z", phase="working"),
+        env=standalone,
+    )
+    assert spoof_create["accepted"] is False
+    assert spoof_create["reason"] == "unregistered_ask"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["y"]
+    lead_spoof = notify.emit(
+        event("b", 1, "spoof-lead-close-y", "lead", "close", ask_id="y"), env=standalone
+    )
+    assert lead_spoof["accepted"] is False
+    assert lead_spoof["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["y"]
+    start_spoof = notify.start("b", env=standalone)
+    assert start_spoof["accepted"] is False
+    assert start_spoof["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["generation"] == 1
+    lead_close = notify.emit(
+        event("b", 1, "lead-close-y", "lead", "close", ask_id="y"), env=lead_env
+    )
+    assert lead_close["accepted"] is True
+    assert lead_close["snapshot"]["active_asks"] == []
+
+
+def test_binding_r1_standalone_unknown_delegate_progress_rejected(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    notify.start("lead-solo", env=env)
+    first = notify.emit(
+        event("lead-solo", 1, "first-q", "delegate", "progress", ask_id="q", phase="working"),
+        env=env,
+    )
+    assert first["accepted"] is False
+    assert first["reason"] == "unregistered_ask"
+    assert notify.status("lead-solo", env=env)["active_asks"] == []
+    lead = notify.emit(
+        event(
+            "lead-solo",
+            1,
+            "reg-q",
+            "lead",
+            "progress",
+            ask_id="q",
+            phase="working",
+            pane="dep-q",
+        ),
+        env=env,
+    )
+    assert lead["accepted"] is True
+    assert lead["snapshot"]["active_asks"] == ["q"]
+    standalone_delegate = notify.emit(
+        event("lead-solo", 1, "solo-q", "delegate", "progress", ask_id="q", phase="working"),
+        env=env,
+    )
+    assert standalone_delegate["accepted"] is False
+    assert standalone_delegate["reason"] == "origin_mismatch"
+    assert notify.status("lead-solo", env=env)["active_asks"] == ["q"]
+
+
+def test_binding_r2_unbound_ask_rejects_delegate_close(tmp_path: Path) -> None:
+    lead_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="b")
+    foreign_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="a", HD_WORKER="1")
+    notify.start("b", env=lead_env)
+    notify.emit(
+        event(
+            "b",
+            1,
+            "reg-x",
+            "lead",
+            "progress",
+            ask_id="x",
+            phase="working",
+            target="worker-b",
+        ),
+        env=lead_env,
+    )
+    foreign_close = notify.emit(
+        event("b", 1, "foreign-close-x", "delegate", "close", ask_id="x"), env=foreign_env
+    )
+    assert foreign_close["accepted"] is False
+    assert foreign_close["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["x"]
+    foreign_progress = notify.emit(
+        event("b", 1, "foreign-progress-x", "delegate", "progress", ask_id="x"), env=foreign_env
+    )
+    assert foreign_progress["accepted"] is False
+    assert foreign_progress["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["x"]
+    lead_close = notify.emit(
+        event("b", 1, "lead-close-x", "lead", "close", ask_id="x"), env=lead_env
+    )
+    assert lead_close["accepted"] is True
+    assert lead_close["snapshot"]["active_asks"] == []
+
+
+def test_binding_r3_lead_pane_change_and_delegate_rebind_rejected(tmp_path: Path) -> None:
+    lead_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="b")
+    old_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="old", HD_WORKER="1")
+    new_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="new", HD_WORKER="1")
+    evil_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="evil", HD_WORKER="1")
+    notify.start("b", env=lead_env)
+    notify.emit(
+        event("b", 1, "reg-w", "lead", "progress", ask_id="w", phase="working", pane="old"),
+        env=lead_env,
+    )
+    notify.emit(
+        event("b", 1, "change-w", "lead", "progress", ask_id="w", phase="working", pane="new"),
+        env=lead_env,
+    )
+    old_close = notify.emit(
+        event("b", 1, "old-close-w", "delegate", "close", ask_id="w"), env=old_env
+    )
+    assert old_close["accepted"] is False
+    assert old_close["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["w"]
+    rebind = notify.emit(
+        event(
+            "b",
+            1,
+            "rebind-w",
+            "delegate",
+            "progress",
+            ask_id="w",
+            phase="working",
+            pane="evil",
+            target="evil-target",
+        ),
+        env=new_env,
+    )
+    assert rebind["accepted"] is True
+    evil_close = notify.emit(
+        event("b", 1, "evil-close-w", "delegate", "close", ask_id="w"), env=evil_env
+    )
+    assert evil_close["accepted"] is False
+    assert evil_close["reason"] == "origin_mismatch"
+    assert notify.status("b", env=lead_env)["active_asks"] == ["w"]
+    new_close = notify.emit(
+        event("b", 1, "new-close-w", "delegate", "close", ask_id="w"), env=new_env
+    )
+    assert new_close["accepted"] is True
+    assert new_close["snapshot"]["active_asks"] == []
+
+
+def test_binding_old_lead_close(tmp_path: Path) -> None:
+    lead_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="b")
+    notify.start("b", env=lead_env)
+    notify.emit(
+        event(
+            "b",
+            1,
+            "reg-a",
+            "lead",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="dep-a",
+            pr=42,
+        ),
+        env=lead_env,
+    )
+    notify.start("b", env=lead_env)
+    adopted = notify.status("b", env=lead_env)
+    assert adopted["generation"] == 2
+    assert adopted["active_asks"] == ["a"]
+    assert adopted["pr"] is None
+    revision_before = adopted["revision"]
+    unknown = notify.emit(
+        event("b", 1, "old-lead-close-unknown", "lead", "close", ask_id="unknown", pr=999),
+        env=lead_env,
+    )
+    assert unknown["accepted"] is False
+    assert unknown["reason"] == "stale_generation"
+    after_unknown = notify.status("b", env=lead_env)
+    assert after_unknown["active_asks"] == ["a"]
+    assert after_unknown["generation"] == 2
+    assert after_unknown["revision"] == revision_before
+    assert after_unknown["pr"] is None
+    notify.start("b", env=lead_env)
+    revision_before = notify.status("b", env=lead_env)["revision"]
+    mismatched = notify.emit(
+        event("b", 2, "old-lead-close-mismatch", "lead", "close", ask_id="a", pr=999, reviewers=9),
+        env=lead_env,
+    )
+    assert mismatched["accepted"] is False
+    assert mismatched["reason"] == "stale_generation"
+    after_mismatched = notify.status("b", env=lead_env)
+    assert after_mismatched["active_asks"] == ["a"]
+    assert after_mismatched["generation"] == 3
+    assert after_mismatched["revision"] == revision_before
+    assert after_mismatched["pr"] is None
+    old_close = notify.emit(
+        event("b", 1, "old-lead-close-a", "lead", "close", ask_id="a", pr=999, reviewers=9),
+        env=lead_env,
+    )
+    assert old_close["accepted"] is True
+    assert old_close["generation"] == 3
+    assert old_close["snapshot"]["active_asks"] == []
+    after = notify.status("b", env=lead_env)
+    assert after["generation"] == 3
+    assert after["phase"] == "idle"
+    assert after["pr"] is None
+    assert after["reviewers"] is None
+    assert after["active_asks"] == []

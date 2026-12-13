@@ -176,6 +176,7 @@ def _new(session: str) -> dict[str, Any]:
         "pr": None,
         "reviewers": None,
         "lead_return": None,
+        "lead_pane": "",
         "delivery": {"receipts": [], "attempts": [], "claim": None},
     }
 
@@ -386,47 +387,23 @@ def _reconcile_dead(snapshot: dict[str, Any], client: HerdrClient | None) -> Non
 def _apply_delegate(snapshot: dict[str, Any], parsed: dict[str, Any]) -> str | None:
     ask_id = str(parsed["ask_id"])
     kind = str(parsed["kind"])
-    ask = _find_ask(snapshot, ask_id)
-    if (
-        ask is not None
-        and parsed.get("origin_pane")
-        and ask.get("origin_pane")
-        and ask["origin_pane"] != parsed["origin_pane"]
-    ):
-        return "origin_mismatch"
     if ask_id in _closed(snapshot):
         if kind in ("progress", "needs_decision", "blocked"):
             return "closed_ask"
         if kind in ("close", "done"):
             return None
-    if ask is None and parsed.get("origin_pane"):
+    ask = _find_ask(snapshot, ask_id)
+    if ask is None:
         return "unregistered_ask"
+    stored_pane = str(ask.get("pane") or "")
+    caller_pane = str(parsed.get("origin_pane") or "")
+    if not caller_pane or not stored_pane or caller_pane != stored_pane:
+        return "origin_mismatch"
     if kind in ("close", "done"):
         _close_ask(snapshot, ask_id)
         return None
-    phase = str(parsed.get("phase") or kind)
-    if ask is None:
-        ask = {
-            "ask_id": ask_id,
-            "phase": phase,
-            "generation": parsed["generation"],
-            "origin_generation": parsed["generation"],
-            "origin_pane": str(parsed.get("origin_pane") or ""),
-            "pane": str(parsed.get("pane") or ""),
-            "target": str(parsed.get("target") or ""),
-        }
-        asks = _asks(snapshot)
-        asks.append(ask)
-        snapshot["active_asks"] = asks
-    else:
-        ask["phase"] = phase
-        ask["generation"] = parsed["generation"]
-        if parsed.get("pane"):
-            ask["pane"] = parsed["pane"]
-        if parsed.get("target"):
-            ask["target"] = parsed["target"]
-        if not ask.get("origin_pane") and parsed.get("origin_pane"):
-            ask["origin_pane"] = parsed["origin_pane"]
+    ask["phase"] = str(parsed.get("phase") or kind)
+    ask["generation"] = parsed["generation"]
     return None
 
 
@@ -454,7 +431,6 @@ def _apply_lead(
                     "phase": str(parsed.get("phase") or kind),
                     "generation": parsed["generation"],
                     "origin_generation": parsed["generation"],
-                    "origin_pane": str(parsed.get("pane") or ""),
                     "pane": str(parsed.get("pane") or ""),
                     "target": str(parsed.get("target") or ""),
                 }
@@ -465,8 +441,6 @@ def _apply_lead(
                 ask["phase"] = str(parsed.get("phase") or kind)
                 if parsed.get("pane"):
                     ask["pane"] = parsed["pane"]
-                    if not ask.get("origin_pane"):
-                        ask["origin_pane"] = parsed["pane"]
                 if parsed.get("target"):
                     ask["target"] = parsed["target"]
         return None
@@ -770,12 +744,18 @@ def emit(
             if parsed["kind"] != "start":
                 raise HdError("notify session not started")
             snapshot = _new(session)
+        if parsed["source"] == "lead":
+            bound_pane = str(snapshot.get("lead_pane") or "")
+            if bound_pane and str(parsed.get("origin_pane") or "") != bound_pane:
+                return _result(snapshot, False, "origin_mismatch")
         if parsed["kind"] == "start":
             if _seen_any(snapshot, str(parsed["id"])):
                 return _result(snapshot, False, "duplicate")
             if parsed["generation"] is not None and parsed["generation"] != snapshot["generation"]:
                 return _result(snapshot, False, "stale_generation")
             generation = _apply_start(snapshot, client)
+            if parsed.get("origin_pane"):
+                snapshot["lead_pane"] = str(parsed["origin_pane"])
             snapshot["revision"] = int(snapshot.get("revision") or 0) + 1
             seen = snapshot.get("seen_events")
             if not isinstance(seen, list):
@@ -787,14 +767,9 @@ def emit(
         generation = int(parsed["generation"])
         current_generation = int(snapshot.get("generation") or 0)
         if generation != current_generation:
-            ask = (
-                _find_ask(snapshot, str(parsed["ask_id"]))
-                if parsed["source"] == "delegate"
-                else None
-            )
+            ask = _find_ask(snapshot, str(parsed["ask_id"])) if parsed["kind"] == "close" else None
             if (
-                parsed["source"] == "delegate"
-                and parsed["kind"] == "close"
+                parsed["kind"] == "close"
                 and generation < current_generation
                 and ask is not None
                 and int(ask.get("origin_generation") or 0) == generation
@@ -811,7 +786,7 @@ def emit(
         if reason is not None:
             return _result(snapshot, False, reason)
         snapshot["revision"] = int(snapshot.get("revision") or 0) + 1
-        if parsed["source"] == "lead":
+        if parsed["source"] == "lead" and generation == current_generation:
             if parsed.get("pr") is not None:
                 snapshot["pr"] = parsed["pr"]
             if parsed.get("reviewers") is not None:
