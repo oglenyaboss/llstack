@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import leadNotify, { createLeadNotifyExtension, findHdPath, TOOL_NAME } from "../extensions/lead-notify";
+import leadNotify, { classifyFinalText, createLeadNotifyExtension, findHdPath, TOOL_NAME } from "../extensions/lead-notify";
 
 type Handler = (event: Record<string, unknown>, ctx: Record<string, unknown>) => unknown;
 const REGISTRY = Symbol.for("pi-bg-bash.registry");
@@ -58,6 +58,12 @@ async function replyRun(api: ReturnType<typeof createApi>, ctx: Record<string, u
 	await api.emit("agent_settled", {}, ctx);
 }
 
+async function continuationRun(api: ReturnType<typeof createApi>, ctx: Record<string, unknown>, text: string) {
+	await api.emit("agent_start", {}, ctx);
+	await api.emit("message_end", assistantMsg(text), ctx);
+	await api.emit("agent_settled", {}, ctx);
+}
+
 async function wakeRun(api: ReturnType<typeof createApi>, ctx: Record<string, unknown>, text = "Background task finished.") {
 	await api.emit("message_start", { message: { role: "custom", customType: "pi-bg-bash", content: "done" } }, ctx);
 	await api.emit("agent_start", {}, ctx);
@@ -80,13 +86,27 @@ function install(deps: Record<string, unknown> = {}, entries: Array<Record<strin
 	return { api, launches, hdEvents, entries };
 }
 
+function hdOk(event: Record<string, any>, generation = 1, snapshot?: Record<string, unknown>) {
+	const attentionKinds = ["needs_decision", "blocked"];
+	const snap = snapshot ?? {
+		v: 1, session: event.session, generation, revision: 1,
+		phase: attentionKinds.includes(event.kind) ? event.kind : event.kind === "done" ? "done" : "idle",
+		active_asks: [], asks: [],
+		attention_id: attentionKinds.includes(event.kind) ? (event.attention_id ?? null) : null,
+		attention_unresolved: attentionKinds.includes(event.kind),
+		unread: [...attentionKinds, "done"].includes(event.kind),
+		visited: false, delivery_eligible: false, delivery_attempts: 0, pr: null, reviewers: null,
+	};
+	return { status: 0, stdout: JSON.stringify({ accepted: true, reason: null, generation, revision: 1, snapshot: snap, delivery_attempted: false, delivered: false, superseded: false }) };
+}
+
 function installHd(deps: Record<string, unknown> = {}, entries: Array<Record<string, unknown>> = []) {
 	const launches: string[][] = [];
 	const hdEvents: Array<{ path: string; event: Record<string, any> }> = [];
 	const api = createApi(entries);
 	const runHd = deps.runHd ?? ((path: string, event: Record<string, unknown>) => {
 		hdEvents.push({ path, event: event as Record<string, any> });
-		return { status: 0, stdout: JSON.stringify({ accepted: true, generation: 1 }) };
+		return hdOk(event as Record<string, any>);
 	});
 	createLeadNotifyExtension({
 		argv: [], env: {}, hdPath: "/fake/hd", platform: "linux", runHd,
@@ -269,7 +289,7 @@ describe("lead-notify", () => {
 		(globalThis as any)[REGISTRY] = { tasks: new Map([["1", { state: "exited", ownerSessionId: "sess-1" }]]) };
 		await wakeRun(api, ctx);
 		expect(launches.length).toBe(0);
-		await replyRun(api, ctx, "Background result is in and everything is done.");
+		await continuationRun(api, ctx, "Background result is in and everything is done.");
 		expect(launches.length).toBe(1);
 		expect(launches[0]?.join(" ")).toContain("Done");
 	});
@@ -357,9 +377,12 @@ describe("lead-notify", () => {
 		const second = install({}, entries);
 		const ctx2 = makeCtx(entries);
 		await second.api.emit("session_start", {}, ctx2);
-		await wakeRun(second.api, ctx2, "Which option should I take?");
+		await continuationRun(second.api, ctx2, "Which option should I take?");
 		expect(second.launches.length).toBe(0);
 		expect(first.launches.length + second.launches.length).toBe(1);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+		await replyRun(second.api, ctx2, "Option A.");
+		expect(lastState(entries)?.attention).toBeNull();
 	});
 
 	test("R4 hd timeout produces no duplicate standalone fallback", async () => {
@@ -369,7 +392,7 @@ describe("lead-notify", () => {
 			runHd: (_path: string, event: Record<string, unknown>) => {
 				calls++;
 				hdEvents.push(event as Record<string, any>);
-				if (event.kind === "start") return { status: 0, stdout: JSON.stringify({ accepted: true, generation: 1 }) };
+				if (event.kind === "start") return hdOk(event as Record<string, any>);
 				return { status: null, stdout: "", timedOut: true };
 			},
 		});
@@ -403,6 +426,143 @@ describe("lead-notify", () => {
 		await replyRun(api, ctx, "Finished.");
 		expect(launches.length).toBe(1);
 		expect(launches[0]?.slice(0, 3)).toEqual(["herdr", "notification", "show"]);
+	});
+
+	test("review F1 aborted settlement discards intent and publishes nothing", async () => {
+		const { api, launches, hdEvents } = installHd();
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		const tool = api.tools.find((t: any) => t.name === TOOL_NAME);
+		await api.emit("input", { text: "go", source: "interactive" }, ctx);
+		await api.emit("agent_start", {}, ctx);
+		await tool.execute("c1", { kind: "blocked" }, undefined, undefined, ctx);
+		await api.emit("message_end", assistantMsg("Finished."), ctx);
+		await api.emit("turn_end", { outcome: "completed" }, ctx);
+		await api.emit("agent_settled", { aborted: true }, ctx);
+		expect(hdEvents.map((e: any) => e.event.kind)).not.toContain("blocked");
+		expect(hdEvents.map((e: any) => e.event.kind)).not.toContain("done");
+		expect(launches.length).toBe(0);
+	});
+
+	test("review F2 empty branch restarts hd and restores authoritative attention so reply clears it", async () => {
+		const hdEvents: Array<Record<string, any>> = [];
+		const snapshot = { v: 1, session: "sess-1", generation: 3, revision: 7, phase: "needs_decision", active_asks: [], asks: [], attention_id: "att-old", attention_unresolved: true, unread: true, visited: false, delivery_eligible: false, delivery_attempts: 1, pr: null, reviewers: null };
+		const { api, launches, entries } = installHd({
+			runHd: (_path: string, event: Record<string, unknown>) => {
+				hdEvents.push(event as Record<string, any>);
+				if (event.kind === "start") return hdOk(event as Record<string, any>, 3, snapshot);
+				return hdOk(event as Record<string, any>, 3);
+			},
+		}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(lastState(entries)?.attention?.id).toBe("att-old");
+		expect(lastState(entries)?.unread).toBe(true);
+		await replyRun(api, ctx, "Decided and done.");
+		const reply = hdEvents.find((e) => e.kind === "reply");
+		expect(reply?.attention_id).toBe("att-old");
+		expect(hdEvents.map((e) => e.kind)).toContain("done");
+		expect(hdEvents.indexOf(reply as Record<string, any>)).toBeLessThan(hdEvents.findIndex((e) => e.kind === "done"));
+		expect(launches.length).toBe(0);
+	});
+
+	test("review F3 stale generation rejection suppresses without standalone fallback", async () => {
+		const hdEvents: Array<Record<string, any>> = [];
+		const { api, launches } = installHd({
+			runHd: (_path: string, event: Record<string, unknown>) => {
+				hdEvents.push(event as Record<string, any>);
+				if (event.kind === "start") return hdOk(event as Record<string, any>, 1);
+				return { status: 0, stdout: JSON.stringify({ accepted: false, reason: "stale_generation", generation: 2, revision: 9, snapshot: {}, delivery_attempted: false, delivered: false, superseded: false }) };
+			},
+		});
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
+		expect(hdEvents.filter((e) => e.kind === "done").length).toBe(1);
+		await replyRun(api, ctx, "Finished again.");
+		expect(launches.length).toBe(0);
+		expect(hdEvents.filter((e) => e.kind === "done").length).toBe(2);
+	});
+
+	test("review F4 hd timeout suppresses only that handback across reload", async () => {
+		const entries: Array<Record<string, unknown>> = [];
+		const hdEvents: Array<Record<string, any>> = [];
+		let starts = 0;
+		let doneAttempts = 0;
+		const runHd = (_path: string, event: Record<string, unknown>) => {
+			hdEvents.push(event as Record<string, any>);
+			if (event.kind === "start") { starts++; return hdOk(event as Record<string, any>, starts); }
+			if (event.kind === "done") { doneAttempts++; if (doneAttempts === 1) return { status: null, stdout: "", timedOut: true }; }
+			return hdOk(event as Record<string, any>, starts || 1);
+		};
+		const first = installHd({ runHd }, entries);
+		const ctx1 = makeCtx(entries);
+		await first.api.emit("session_start", {}, ctx1);
+		await replyRun(first.api, ctx1, "Finished.");
+		expect(first.launches.length).toBe(0);
+		const second = installHd({ runHd }, entries);
+		const ctx2 = makeCtx(entries);
+		await second.api.emit("session_start", {}, ctx2);
+		await replyRun(second.api, ctx2, "Finished again.");
+		expect(second.launches.length).toBe(0);
+		expect(hdEvents.filter((e) => e.kind === "done").length).toBe(2);
+	});
+
+	test("review F5 pending intent does not leak into a fresh run after restart", async () => {
+		const entries: Array<Record<string, unknown>> = [];
+		const first = installHd({}, entries);
+		const ctx1 = makeCtx(entries);
+		await first.api.emit("session_start", {}, ctx1);
+		const tool = first.api.tools.find((t: any) => t.name === TOOL_NAME);
+		await first.api.emit("input", { text: "go", source: "interactive" }, ctx1);
+		await first.api.emit("agent_start", {}, ctx1);
+		await tool.execute("c1", { kind: "blocked" }, undefined, undefined, ctx1);
+		const second = installHd({}, entries);
+		const ctx2 = makeCtx(entries);
+		await second.api.emit("session_start", {}, ctx2);
+		await replyRun(second.api, ctx2, "Finished normally.");
+		const kinds = second.hdEvents.map((e: any) => e.event.kind);
+		expect(kinds).not.toContain("blocked");
+		expect(kinds).toContain("done");
+	});
+
+	test("review F6 indented code paragraph is not a decision request", () => {
+		expect(classifyFinalText("Done.\n\n    Which option?")).toBe("done");
+	});
+
+	test("review F7 missing idle and pending probes publish nothing", async () => {
+		const { api, launches, hdEvents } = installHd();
+		const bareCtx = { mode: "tui", cwd: "/tmp/myproj", sessionManager: { getSessionId: () => "sess-1", getBranch: () => [], getEntries: () => [] } };
+		await api.emit("session_start", {}, bareCtx);
+		await replyRun(api, bareCtx, "Finished.");
+		expect(hdEvents.map((e: any) => e.event.kind)).not.toContain("done");
+		expect(launches.length).toBe(0);
+	});
+
+	test("review F8 non-wake restatement after reload dedups by restored attention until reply", async () => {
+		const entries: Array<Record<string, unknown>> = [];
+		const first = install({}, entries);
+		const ctx1 = makeCtx(entries);
+		await first.api.emit("session_start", {}, ctx1);
+		await replyRun(first.api, ctx1, "Which option?");
+		expect(first.launches.length).toBe(1);
+		const second = install({}, entries);
+		const ctx2 = makeCtx(entries);
+		await second.api.emit("session_start", {}, ctx2);
+		await continuationRun(second.api, ctx2, "Which option should I take?");
+		expect(second.launches.length).toBe(0);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+		await replyRun(second.api, ctx2, "Option A.");
+		expect(lastState(entries)?.attention).toBeNull();
+	});
+
+	test("review initialMode print guards handlers even with tui ctx", async () => {
+		const { api, launches } = install({ mode: "print" });
+		const ctx = makeCtx([], { mode: "tui" });
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
 	});
 
 	test("default export registers the handback tool in interactive mode", () => {

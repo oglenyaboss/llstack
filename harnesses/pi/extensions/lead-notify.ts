@@ -69,9 +69,6 @@ interface PersistedState {
 	attention: AttentionState | null;
 	unread: boolean;
 	visited: boolean;
-	pendingIntent: AttentionKind | null;
-	hdBrokenAmbiguous: boolean;
-	hdBrokenDefinite: boolean;
 }
 
 const LABELS: Record<HandbackKind, string> = {
@@ -128,9 +125,12 @@ export function classifyFinalText(text: string): HandbackKind | null {
 	stripped = stripped.replace(/`[^`\n]*`/g, " ");
 	const paragraphs = stripped
 		.split(/\n\s*\n/)
+		.filter((p) => {
+			const lines = p.split("\n").filter((line) => line.trim() !== "");
+			return lines.length > 0 && !lines.every((line) => /^( {4}|\t)/.test(line));
+		})
 		.map((p) => p.trim())
-		.filter(Boolean)
-		.filter((p) => !p.split("\n").every((line) => /^\s{4,}|\t/.test(line)));
+		.filter(Boolean);
 	if (paragraphs.length === 0) return "done";
 	const last = paragraphs[paragraphs.length - 1] ?? "";
 	const sentences = last.split(/(?<=[.!?…])\s+/).map((s) => s.trim()).filter(Boolean);
@@ -163,7 +163,7 @@ export function findHdPath(deps: LeadNotifyDeps = {}): string | null {
 	} else {
 		try {
 			skillCandidates.push(resolve(dirname(realpathSync(fileURLToPath(import.meta.url))), "../../../skills/herdr-delegate"));
-		} catch { /* fall through */ }
+		} catch {}
 		skillCandidates.push(join(homedir(), ".agents", "skills", "herdr-delegate"));
 	}
 	for (const dir of skillCandidates) {
@@ -199,7 +199,6 @@ function freshState(session: string): PersistedState {
 	return {
 		v: 1, session, counter: 0, runSeq: 0, lastHandledRunSeq: 0,
 		generation: null, attention: null, unread: false, visited: false,
-		pendingIntent: null, hdBrokenAmbiguous: false, hdBrokenDefinite: false,
 	};
 }
 
@@ -213,9 +212,6 @@ function coerceState(value: unknown, session: string): PersistedState | null {
 	if (typeof rec.generation === "number" && rec.generation >= 1) state.generation = rec.generation;
 	state.unread = rec.unread === true;
 	state.visited = rec.visited === true;
-	state.hdBrokenAmbiguous = rec.hdBrokenAmbiguous === true;
-	state.hdBrokenDefinite = rec.hdBrokenDefinite === true;
-	if (rec.pendingIntent === "needs_decision" || rec.pendingIntent === "blocked") state.pendingIntent = rec.pendingIntent;
 	const att = asRecord(rec.attention);
 	if (att && (att.kind === "needs_decision" || att.kind === "blocked") && typeof att.id === "string" && att.id) {
 		state.attention = {
@@ -229,7 +225,6 @@ function coerceState(value: unknown, session: string): PersistedState | null {
 }
 
 function pendingFromRegistry(registry: unknown, rawSessionId: string): boolean {
-	// Returns true when pending or indeterminable (fail closed). Absent => false.
 	if (registry === undefined || registry === null) return false;
 	const checkTask = (task: unknown): boolean => {
 		const rec = asRecord(task);
@@ -273,10 +268,7 @@ function pendingFromHolds(rawSessionId: string): boolean {
 	if (!rec || rec.version !== 1 || !(rec.holds instanceof Map)) return true;
 	if (!rawSessionId) return true;
 	const holds = (rec.holds as Map<string, unknown>).get(rawSessionId);
-	if (holds === undefined) {
-		// No holds recorded for this session: check no other shape surprises.
-		return false;
-	}
+	if (holds === undefined) return false;
 	if (!(holds instanceof Map)) return true;
 	for (const entry of holds.values()) {
 		const erec = asRecord(entry);
@@ -316,7 +308,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 					const sm = ctx.sessionManager as unknown as { getSessionId?: () => unknown };
 					const v = sm?.getSessionId?.();
 					if (typeof v === "string") raw = v;
-				} catch { /* ignore */ }
+				} catch {}
 			}
 			if (!raw) raw = env.HD_SESSION ?? "";
 			rawSessionId = raw;
@@ -332,6 +324,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 
 		function enabledForCtx(ctx?: ExtensionContext): boolean {
 			if (worker) return false;
+			if (initialMode !== undefined && initialMode !== "tui") return false;
 			if (sessionGated) return false;
 			const mode = (ctx as ExtensionContext | undefined)?.mode;
 			if (mode !== undefined && mode !== null && mode !== "tui") return false;
@@ -351,7 +344,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 				if (deps.stateStore) deps.stateStore.save(data);
 				else if (deps.saveState) deps.saveState(data);
 				else if (typeof pi.appendEntry === "function") pi.appendEntry(STATE_CUSTOM_TYPE, data);
-			} catch { /* persistence is best-effort in a stub runtime */ }
+			} catch {}
 		}
 
 		function restore(ctx?: ExtensionContext): void {
@@ -372,10 +365,10 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 							if (restored) break;
 						}
 					}
-				} catch { /* ignore */ }
+				} catch {}
 			}
 			state = restored ?? freshState(session);
-			explicitIntent = state.pendingIntent;
+			explicitIntent = null;
 		}
 
 		function ensureState(ctx?: ExtensionContext): PersistedState {
@@ -392,88 +385,57 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			return hdPath;
 		}
 
-		type HdOutcome = { ok: boolean; ambiguous: boolean; definiteUnavailable: boolean; rejected: boolean };
+		type HdOutcome = "ok" | "unavailable" | "rejected" | "ambiguous" | "malformed";
+		function applySnapshot(parsed: Record<string, unknown>): void {
+			const st = ensureState();
+			if (typeof parsed.generation === "number" && parsed.generation >= 1) st.generation = parsed.generation;
+			const snap = asRecord(parsed.snapshot);
+			if (!snap) return;
+			if (typeof snap.generation === "number" && snap.generation >= 1) st.generation = snap.generation;
+			if ("attention_id" in snap) {
+				const attId = snap.attention_id;
+				if (typeof attId === "string" && attId) {
+					const phase = snap.phase;
+					const kind: AttentionKind = phase === "blocked" ? "blocked" : phase === "needs_decision" ? "needs_decision" : st.attention?.kind ?? "needs_decision";
+					st.attention = { kind, id: attId, seq: st.attention?.id === attId ? st.attention.seq : st.counter + 1, soundDone: true };
+				} else {
+					st.attention = null;
+				}
+			}
+			if (typeof snap.unread === "boolean") st.unread = snap.unread;
+			if (typeof snap.visited === "boolean") st.visited = snap.visited;
+		}
 		async function sendHd(kind: string, extra: Record<string, unknown> = {}): Promise<HdOutcome> {
 			const st = ensureState();
 			const path = resolveHdPath();
-			if (!path || st.hdBrokenAmbiguous || st.hdBrokenDefinite) {
-				return { ok: false, ambiguous: st.hdBrokenAmbiguous, definiteUnavailable: !path, rejected: false };
-			}
+			if (!path) return "unavailable";
+			if (kind !== "start" && st.generation == null) return "malformed";
 			st.counter += 1;
 			const id = `ln-${st.counter}-${randomUUID().slice(0, 8)}`;
 			const event: Record<string, unknown> = { v: 1, session, id, source: "lead", kind, ...extra };
-			if (kind !== "start") {
-				if (st.generation == null) return { ok: false, ambiguous: false, definiteUnavailable: true, rejected: false };
-				event.generation = st.generation;
-			}
+			if (kind !== "start") event.generation = st.generation;
 			let raw: HdRunResult | void;
 			try {
 				raw = deps.runHd ? await deps.runHd(path, event) : defaultRunHd(path, event);
 			} catch (error) {
 				const rec = asRecord(error) ?? {};
 				const code = typeof rec.code === "string" ? rec.code : "";
-				if (code === "ENOENT" || code === "ENOTDIR") {
-					hdPath = null;
-					return { ok: false, ambiguous: false, definiteUnavailable: true, rejected: false };
-				}
-				st.hdBrokenAmbiguous = true;
-				persist();
-				return { ok: false, ambiguous: true, definiteUnavailable: false, rejected: false };
+				if (code === "ENOENT" || code === "ENOTDIR") { hdPath = null; return "unavailable"; }
+				return "ambiguous";
 			}
 			const result: HdRunResult = raw ?? {};
-			if (result.timedOut) {
-				st.hdBrokenAmbiguous = true;
-				persist();
-				return { ok: false, ambiguous: true, definiteUnavailable: false, rejected: false };
-			}
-			if (result.errorCode === "ENOENT" || result.errorCode === "ENOTDIR") {
-				hdPath = null;
-				return { ok: false, ambiguous: false, definiteUnavailable: true, rejected: false };
-			}
-			if (result.status === 124) {
-				st.hdBrokenAmbiguous = true;
-				persist();
-				return { ok: false, ambiguous: true, definiteUnavailable: false, rejected: false };
-			}
-			if (typeof result.status === "number" && result.status !== 0) {
-				st.hdBrokenDefinite = true;
-				persist();
-				return { ok: false, ambiguous: false, definiteUnavailable: false, rejected: true };
-			}
-			if (result.status === null || result.status === undefined) {
-				if (result.status === null && !result.stdout) {
-					// An injected fake may report nothing; only an explicit timeout above is ambiguous.
-					// Treat a bare null with no output as definite failure without fallback for start.
-					if (kind === "start") {
-						st.hdBrokenDefinite = true;
-						persist();
-						return { ok: false, ambiguous: false, definiteUnavailable: false, rejected: true };
-					}
-					return { ok: true, ambiguous: false, definiteUnavailable: false, rejected: false };
-				}
-			}
+			if (result.timedOut || result.status === 124) return "ambiguous";
+			if (result.errorCode === "ENOENT" || result.errorCode === "ENOTDIR") { hdPath = null; return "unavailable"; }
+			if (result.status !== 0) return "malformed";
 			const stdout = (result.stdout ?? "").trim();
-			if (stdout) {
-				try {
-					const parsed = asRecord(JSON.parse(stdout));
-					if (!parsed) throw new Error("bad json");
-					if (parsed.accepted === false) {
-						st.hdBrokenDefinite = true;
-						persist();
-						return { ok: false, ambiguous: false, definiteUnavailable: false, rejected: true };
-					}
-					if (typeof parsed.generation === "number" && parsed.generation >= 1) st.generation = parsed.generation;
-				} catch {
-					st.hdBrokenAmbiguous = true;
-					persist();
-					return { ok: false, ambiguous: true, definiteUnavailable: false, rejected: false };
-				}
-			} else if (kind === "start" && deps.runHd) {
-				// Injected fakes may return void; accept without generation only if they
-				// also cannot report one, subsequent events need a generation: default to 1.
-				if (st.generation == null) st.generation = 1;
-			}
-			return { ok: true, ambiguous: false, definiteUnavailable: false, rejected: false };
+			if (!stdout) return "malformed";
+			let parsed: Record<string, unknown> | null;
+			try { parsed = asRecord(JSON.parse(stdout)); } catch { return "malformed"; }
+			if (!parsed || typeof parsed.accepted !== "boolean") return "malformed";
+			if (parsed.accepted === false) return "rejected";
+			if (typeof parsed.generation !== "number" || parsed.generation < 1) return "malformed";
+			applySnapshot(parsed);
+			return "ok";
 		}
 
 		function focusedNow(kind: string): boolean {
@@ -485,9 +447,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const st = ensureState();
 			st.visited = true;
 			st.unread = false;
-			if (resolveHdPath() && st.generation != null && !st.hdBrokenAmbiguous && !st.hdBrokenDefinite) {
-				await sendHd("visit");
-			}
+			if (resolveHdPath() && st.generation != null) await sendHd("visit");
 			persist();
 		}
 
@@ -500,7 +460,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const argv = routePref === "sheprd"
 				? ["herdr", "notification", "show", label, "--body", body, "--sound", kind === "done" ? "done" : "request"]
 				: ["notify-send", "-a", "hd", "-u", kind === "done" ? "normal" : "critical", label, body];
-			try { await launchFn(argv, snapshotFor(kind)); } catch { /* at-most-once: already attempted */ }
+			try { await launchFn(argv, snapshotFor(kind)); } catch {}
 		}
 
 		async function publishStandalone(kind: HandbackKind, focused: boolean): Promise<void> {
@@ -541,7 +501,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 						api.setActiveTools(active.filter((n) => n !== TOOL_NAME));
 					}
 				}
-			} catch { /* stub runtimes may not implement tool listing */ }
+			} catch {}
 		}
 
 		async function forwardReply(): Promise<void> {
@@ -555,9 +515,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			st.attention = null;
 			st.unread = false;
 			st.visited = false;
-			if (resolveHdPath() && st.generation != null && !st.hdBrokenAmbiguous && !st.hdBrokenDefinite) {
-				await sendHd("reply", attId ? { attention_id: attId } : {});
-			}
+			if (resolveHdPath() && st.generation != null) await sendHd("reply", attId ? { attention_id: attId } : {});
 			persist();
 		}
 
@@ -566,9 +524,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			if (wakeForwarded) return;
 			wakeForwarded = true;
 			st.visited = false;
-			if (resolveHdPath() && st.generation != null && !st.hdBrokenAmbiguous && !st.hdBrokenDefinite) {
-				await sendHd("wake");
-			}
+			if (resolveHdPath() && st.generation != null) await sendHd("wake");
 			persist();
 		}
 
@@ -590,34 +546,32 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 
 		async function publish(kind: HandbackKind, focused: boolean): Promise<void> {
 			const st = ensureState();
+			const prior = { attention: st.attention ? { ...st.attention } : null, unread: st.unread, visited: st.visited };
 			if (kind === "done") {
 				if (st.attention) return;
 				st.unread = true;
 			} else {
-				if (st.attention) {
-					st.attention.kind = kind;
-				} else {
-					st.attention = { kind, id: `att-${st.counter + 1}`, seq: st.counter + 1, soundDone: false };
-				}
+				if (st.attention) st.attention.kind = kind;
+				else st.attention = { kind, id: `att-${st.counter + 1}`, seq: st.counter + 1, soundDone: false };
 				st.unread = true;
 			}
 			st.visited = false;
 			const attId = st.attention?.id;
-			const useHd = Boolean(resolveHdPath()) && !st.hdBrokenAmbiguous && !st.hdBrokenDefinite && st.generation != null;
-			if (useHd) {
+			if (resolveHdPath()) {
 				const outcome = await sendHd(kind, kind !== "done" && attId ? { attention_id: attId } : {});
-				if (outcome.ok) {
+				if (outcome === "ok") {
 					if (focused) await forwardVisit();
 					else persist();
 					return;
 				}
-				if (outcome.ambiguous) return;
-				// Definite hd failure/rejection: hd did not apply the event, standalone may deliver once.
-				await publishStandalone(kind, focused);
-				if (focused) { st.visited = true; st.unread = false; persist(); }
-				return;
+				if (outcome !== "unavailable") {
+					st.attention = prior.attention;
+					st.unread = prior.unread;
+					st.visited = prior.visited;
+					persist();
+					return;
+				}
 			}
-			if (st.hdBrokenAmbiguous) return;
 			if (focused) {
 				await publishStandalone(kind, true);
 				st.visited = true;
@@ -630,7 +584,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 
 		pi.on("session_start", async (_event, ctx) => {
 			const mode = (ctx as ExtensionContext | undefined)?.mode;
-			if (worker || (mode !== undefined && mode !== null && mode !== "tui")) {
+			if (worker || (initialMode !== undefined && initialMode !== "tui") || (mode !== undefined && mode !== null && mode !== "tui")) {
 				sessionGated = true;
 				deactivateTool();
 				return;
@@ -639,9 +593,8 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			resolveSession(ctx);
 			restore(ctx);
 			const st = state as PersistedState;
-			if (resolveHdPath() && st.generation == null && !st.hdBrokenAmbiguous && !st.hdBrokenDefinite) {
-				const outcome = await sendHd("start");
-				if (outcome.definiteUnavailable) hdPath = null;
+			if (resolveHdPath()) {
+				await sendHd("start");
 				persist();
 			}
 			if (focusedNow("visit") && (st.attention || st.unread)) {
@@ -683,7 +636,6 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const message = asRecord((event as { message?: unknown }).message);
 			if (!message) return;
 			if (message.role === "custom" && (message.customType === "pi-bg-bash" || message.customType !== undefined)) {
-				// pi-bg-bash wake messages are custom; other custom starts are not owner input either.
 				beginRun();
 				if (message.customType === "pi-bg-bash") {
 					wakeRun = true;
@@ -713,11 +665,10 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 		});
 
 		pi.on("agent_end", async () => {
-			// Settlement, not agent_end, decides handback (retries may follow agent_end).
 			return;
 		});
 
-		pi.on("agent_settled", async (_event, ctx) => {
+		pi.on("agent_settled", async (event, ctx) => {
 			if (!enabledForCtx(ctx)) return;
 			const st = ensureState(ctx);
 			if (!inRun) {
@@ -732,10 +683,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const finish = (preserveIntent = false) => {
 				st.lastHandledRunSeq = runSeq;
 				inRun = false;
-				if (!preserveIntent) {
-					explicitIntent = null;
-					st.pendingIntent = null;
-				}
+				if (!preserveIntent) explicitIntent = null;
 				finalText = "";
 				wakeRun = false;
 				ownerInput = false;
@@ -744,13 +692,15 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 				interrupted = false;
 				persist();
 			};
-			let pendingMessages = false;
-			try { pendingMessages = typeof ctx?.hasPendingMessages === "function" ? ctx.hasPendingMessages() === true : false; }
+			const settledAborted = (event as unknown as Record<string, unknown>)?.aborted === true;
+			if (settledAborted) { finish(); return; }
+			let pendingMessages = true;
+			try { pendingMessages = typeof ctx?.hasPendingMessages === "function" ? ctx.hasPendingMessages() !== false : true; }
 			catch { pendingMessages = true; }
-			let idle = true;
-			try { idle = typeof ctx?.isIdle === "function" ? ctx.isIdle() !== false : true; }
+			let idle = false;
+			try { idle = typeof ctx?.isIdle === "function" ? ctx.isIdle() === true : false; }
 			catch { idle = false; }
-			const explicit = explicitIntent ?? st.pendingIntent;
+			const explicit = explicitIntent;
 			const kind: HandbackKind | null = explicit ?? classifyFinalText(finalText);
 			if (!kind || interrupted) { finish(); return; }
 			if (!idle || pendingMessages) { finish(true); return; }
@@ -792,8 +742,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 					}
 					beginRun();
 					explicitIntent = normalized;
-					const st = ensureState(ctx);
-					st.pendingIntent = normalized;
+					ensureState(ctx);
 					persist();
 					return { content: [{ type: "text", text: "Handback recorded." }], details: { ok: true, kind: normalized } };
 				},
