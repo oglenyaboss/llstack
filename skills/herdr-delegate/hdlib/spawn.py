@@ -80,7 +80,7 @@ def _viewport_rows(pane: object) -> int:
 
 
 def place_pane(cwd: str, *, client: HerdrClient) -> str:
-    worktree_env = wt.worktree_env(cwd)
+    worktree_env = environment.worker_env(wt.worktree_env(cwd))
     workspace = state.agent_workspace(cwd, client)
     tab_file = environment.run_dir() / f"tab-{workspace}"
     try:
