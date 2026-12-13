@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createLeadNotifyExtension } from "../extensions/lead-notify";
 
 type Handler = (event: Record<string, unknown>, ctx: Record<string, unknown>) => unknown;
@@ -150,6 +153,38 @@ function installFootHd(deps: Record<string, unknown> = {}, entries: Array<Record
 		...deps,
 	} as never)(api as never);
 	return { api, launches, hdEvents, input, output, entries };
+}
+
+function installFootSubprocess(deps: Record<string, unknown> = {}, entries: Array<Record<string, unknown>> = []) {
+	const launches: string[][] = [];
+	const dir = mkdtempSync(join(tmpdir(), "lead-foot-hd-"));
+	const recordPath = join(dir, "records.txt");
+	const hdPath = join(dir, "hd");
+	writeFileSync(recordPath, "");
+	const snapshot = { v: 1, session: "sess-1", generation: 1, revision: 1, phase: "idle", active_asks: [], asks: [], attention_id: null, attention_unresolved: false, unread: false, visited: false, delivery_eligible: false, delivery_attempts: 0, pr: null, reviewers: null };
+	const stdoutJson = JSON.stringify({ accepted: true, reason: null, generation: 1, revision: 1, snapshot, delivery_attempted: false, delivered: false, superseded: false });
+	const script = ["#!/bin/sh", `printf '%s\\n%s\\n' \"\${HD_PI_FOOT_FOCUS-__ABSENT__}\" \"$(cat)\" >> '${recordPath}'`, `printf '%s' '${stdoutJson}'`].join("\n") + "\n";
+	writeFileSync(hdPath, script);
+	chmodSync(hdPath, 0o755);
+	const input = new FakeInput();
+	const output = new FakeOutput();
+	const api = createApi(entries);
+	createLeadNotifyExtension({
+		argv: [], env: {}, hdPath, platform: "linux",
+		launch: (argv: string[]) => { launches.push([...argv]); },
+		footFocus: { input, output },
+		...deps,
+	} as never)(api as never);
+	return { api, launches, dir, recordPath, hdPath, input, output, entries };
+}
+
+function readSubprocessRecords(recordPath: string) {
+	const lines = readFileSync(recordPath, "utf8").split("\n").filter((line) => line !== "");
+	const records: Array<{ hint: string; event: Record<string, any> }> = [];
+	for (let i = 0; i + 1 < lines.length; i += 2) {
+		records.push({ hint: lines[i] ?? "", event: JSON.parse(lines[i + 1] ?? "{}") });
+	}
+	return records;
 }
 
 function lastState(entries: Array<Record<string, any>>) {
@@ -512,5 +547,62 @@ describe("lead-notify foot focus", () => {
 		expect(kinds).not.toContain("reply");
 		expect(launches.length).toBe(0);
 		expect(lastState(entries)?.unread).toBe(false);
+	});
+
+	test("R1 defaultRunHd child sees absent then unknown/focused/away hints, no focus wire fields", async () => {
+		const parentEnv: Record<string, string> = { HD_PI_FOOT_FOCUS: "away" };
+		const { api, launches, dir, recordPath, input, entries } = installFootSubprocess({ env: parentEnv }, []);
+		const previousFootFocus = process.env.HD_PI_FOOT_FOCUS;
+		process.env.HD_PI_FOOT_FOCUS = "away";
+		let records: Array<{ hint: string; event: Record<string, any> }> = [];
+		let parentAfter: string | undefined;
+		try {
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Finished.");
+			input.emit("\u001b[I");
+			await replyRun(api, ctx, "Finished.");
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Which option?");
+			records = readSubprocessRecords(recordPath);
+			parentAfter = process.env.HD_PI_FOOT_FOCUS;
+		} finally {
+			if (previousFootFocus === undefined) delete process.env.HD_PI_FOOT_FOCUS;
+			else process.env.HD_PI_FOOT_FOCUS = previousFootFocus;
+			rmSync(dir, { recursive: true, force: true });
+		}
+		expect(parentEnv).toEqual({ HD_PI_FOOT_FOCUS: "away" });
+		expect(parentAfter).toBe("away");
+		expect(records.map((r) => r.event.kind)).toEqual(["start", "done", "done", "visit", "needs_decision"]);
+		expect(records.map((r) => r.hint)).toEqual(["__ABSENT__", "unknown", "focused", "__ABSENT__", "away"]);
+		for (const record of records) {
+			for (const key of Object.keys(record.event)) expect(key.toLowerCase()).not.toContain("focus");
+		}
+		expect(launches.length).toBe(0);
+	});
+
+	test("R1 inherited away stripped on noneligible handback and parent unchanged", async () => {
+		const parentEnv: Record<string, string> = { HD_PI_FOOT_FOCUS: "away" };
+		const { api, dir, recordPath, input, entries } = installFootSubprocess({ env: parentEnv, focusProbe: () => false }, []);
+		const previousFootFocus = process.env.HD_PI_FOOT_FOCUS;
+		process.env.HD_PI_FOOT_FOCUS = "away";
+		let records: Array<{ hint: string; event: Record<string, any> }> = [];
+		let parentAfter: string | undefined;
+		try {
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Finished.");
+			records = readSubprocessRecords(recordPath);
+			parentAfter = process.env.HD_PI_FOOT_FOCUS;
+		} finally {
+			if (previousFootFocus === undefined) delete process.env.HD_PI_FOOT_FOCUS;
+			else process.env.HD_PI_FOOT_FOCUS = previousFootFocus;
+			rmSync(dir, { recursive: true, force: true });
+		}
+		expect(input.onCalls).toBe(0);
+		expect(parentEnv).toEqual({ HD_PI_FOOT_FOCUS: "away" });
+		expect(parentAfter).toBe("away");
+		expect(records.map((r) => r.event.kind)).toEqual(["start", "done"]);
+		expect(records.map((r) => r.hint)).toEqual(["__ABSENT__", "__ABSENT__"]);
 	});
 });

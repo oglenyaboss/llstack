@@ -1214,3 +1214,101 @@ def test_r2_away_pane_without_valid_workspace_fails_closed_before_status(
     assert run_calls[0][0][:3] == ["herdr", "pane", "list"]
     assert adapter.publish(snap(session="w2:p1")).reason == "not_prepared"
     assert configured == {"HERDR_WORKSPACE_ID": "w1", "HC_TERMINAL_ID": "term-1"}
+
+
+def test_r2_plain_focused_hint_suppresses_without_commands() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HD_PI_FOOT_FOCUS": "focused"})
+    snapshot = snap(session="lead-plain")
+    assert adapter.focus_probe(snapshot) is True
+    assert runner.run_calls == []
+    assert runner.launch_calls == []
+    assert adapter.publish(snapshot).reason == "not_prepared"
+    assert runner.launch_calls == []
+
+
+def test_r2_plain_away_hint_prepares_os_single_use() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HD_PI_FOOT_FOCUS": "away"})
+    snapshot = snap(session="lead-plain", pr=128)
+    assert adapter.focus_probe(snapshot) is False
+    assert runner.run_calls == []
+    handle = adapter.publish(snapshot)
+    assert handle.wait() == 0
+    assert runner.launch_calls == [
+        ["notify-send", "-a", "hd", "-u", "normal", "Done", "llstack · Done · PR #128"]
+    ]
+    second = adapter.publish(snapshot)
+    assert second.wait() != 0
+    assert second.reason == "not_prepared"
+    assert len(runner.launch_calls) == 1
+
+
+@pytest.mark.parametrize("hint", ["unknown", "bogus", "", "Focused", "away ", "AWAY"])
+def test_r2_plain_unknown_or_invalid_hint_fails_closed(hint: str) -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HD_PI_FOOT_FOCUS": hint})
+    snapshot = snap(session="lead-plain")
+    with pytest.raises(HdError, match="ambiguous"):
+        adapter.focus_probe(snapshot)
+    assert runner.run_calls == []
+    assert runner.launch_calls == []
+    assert adapter.publish(snapshot).reason == "not_prepared"
+
+
+def test_r2_plain_away_forced_sheprd_unavailable_no_launch() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, route="sheprd", env={"HD_PI_FOOT_FOCUS": "away"})
+    snapshot = snap(session="lead-plain")
+    assert adapter.focus_probe(snapshot) is False
+    assert runner.run_calls == []
+    handle = adapter.publish(snapshot)
+    assert handle.wait() != 0
+    assert handle.reason == "sheprd_unavailable"
+    assert runner.launch_calls == []
+    assert runner.launches_matching("notify-send") == []
+
+
+@pytest.mark.parametrize(
+    "extra_env",
+    [
+        {"HERDR_ENV": "1", "HERDR_PANE_ID": "wA:pA"},
+        {"HERDR_PANE_ID": "wA:pA"},
+        {"HERDR_ENV": "1"},
+    ],
+)
+def test_r2_inside_herdr_away_hint_uses_real_probe_focused_suppressed(
+    extra_env: dict[str, str],
+) -> None:
+    panes = [{"pane_id": "wA:pA", "focused": True, "workspace_id": "wA"}]
+    workspaces = [{"workspace_id": "wA", "focused": True}]
+    windows = [{"id": 1, "active": True, "workspace": "wA"}]
+    runner = FakeRunner(platform_handler(panes, workspaces, windows))
+    env = dict(extra_env)
+    env["HD_PI_FOOT_FOCUS"] = "away"
+    adapter = make_adapter(runner, env=env)
+    assert adapter.focus_probe(snap(session="wA:pA")) is True
+    assert runner.run_calls != []
+    assert runner.launches_matching("notify-send") == []
+    assert adapter.publish(snap(session="wA:pA")).reason == "not_prepared"
+
+
+def test_r2_disabled_and_muted_factory_with_plain_hint_stay_inactive() -> None:
+    assert delivery.create_delivery_adapter(env={"HD_PI_FOOT_FOCUS": "away"}).enabled is False
+    runner = FakeRunner(platform_handler())
+    disabled = DeliveryAdapter(
+        runner=runner,
+        env={"HD_PI_FOOT_FOCUS": "away"},
+        platform="linux",
+        project="llstack",
+    )
+    assert disabled.focus_probe(snap(session="lead-plain")) is False
+    assert disabled.publish(snap(session="lead-plain")).reason == "disabled"
+    muted_runner = FakeRunner(platform_handler())
+    muted = make_adapter(muted_runner, env={"HD_PI_FOOT_FOCUS": "away", "HD_NOTIFY": "off"})
+    assert muted.focus_probe(snap(session="lead-plain")) is False
+    assert muted.publish(snap(session="lead-plain")).reason == "muted"
+    assert runner.run_calls == []
+    assert runner.launch_calls == []
+    assert muted_runner.run_calls == []
+    assert muted_runner.launch_calls == []
