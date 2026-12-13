@@ -462,6 +462,12 @@ def _git(cwd: str | Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def _close_failed_dispatch(name: str, notify_identity: NotifyIdentity | None) -> None:
+    if notify_identity is None or state.read(name, NOTIFY_ASK_ID) == notify_identity.ask_id:
+        state.close_ask(name)
+    publish_notify_close(name, notify_identity=notify_identity)
+
+
 def _dispatch_prompt(
     name: str,
     message: str,
@@ -471,16 +477,16 @@ def _dispatch_prompt(
     *,
     client: HerdrClient,
     zcode: ZCodeAdapter,
+    notify_identity: NotifyIdentity | None = None,
 ) -> tuple[int, str]:
     if _kind(name) == "zcode":
+        identity = notify_identity or capture_notify_identity(name, client=client, zcode=zcode)
         try:
             return 0, zcode.dispatch_prompt(
                 name, message, timeout_ms=timeout, tag=tag, no_wait=no_wait
             )
         except HdError:
-            identity = capture_notify_identity(name)
-            state.close_ask(name)
-            publish_notify_close(name, notify_identity=identity)
+            _close_failed_dispatch(name, identity)
             raise
     if no_wait:
         response = client.agent_prompt(
@@ -500,10 +506,10 @@ def _dispatch_prompt(
     return response.returncode, response.stdout + response.stderr
 
 
-def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
-    identity = capture_notify_identity(name)
-    state.close_ask(name)
-    publish_notify_close(name, notify_identity=identity)
+def _dispatch_error(
+    name: str, output: str, code: int, notify_identity: NotifyIdentity | None = None
+) -> NoReturn:
+    _close_failed_dispatch(name, notify_identity)
     raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
 
 
@@ -806,6 +812,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     state.write_submit_ts(name, submitted)
     state.write_turn_start(name, submitted)
     begin_notify_ask(name, client=client, zcode=zcode)
+    identity = capture_notify_identity(name, client=client, zcode=zcode)
     message = _ask_message(brief, str(out))
     code, result = _dispatch_prompt(
         name,
@@ -815,21 +822,46 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         no_wait,
         client=client,
         zcode=zcode,
+        notify_identity=identity,
     )
     if code != 0:
         if no_wait:
             if "timeout" in result or "agent_prompt_stalled" in result:
-                publish_notify_progress(name, notify_wait_phase(name), client=client, zcode=zcode)
+                publish_notify_progress(
+                    name,
+                    notify_wait_phase(name),
+                    client=client,
+                    zcode=zcode,
+                    notify_identity=identity,
+                )
                 raise HdError(result.strip() or f"could not confirm start for {name} (exit {code})")
-            _dispatch_error(name, result, code)
+            _dispatch_error(name, result, code, notify_identity=identity)
         if "timeout" in result:
             return "\n".join(
-                [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
+                [
+                    *prefix,
+                    still_working(
+                        name,
+                        "has not finished",
+                        client=client,
+                        zcode=zcode,
+                        notify_identity=identity,
+                    ),
+                ]
             )
-        _dispatch_error(name, result, code)
+        _dispatch_error(name, result, code, notify_identity=identity)
     if _kind(name) == "zcode" and result == "timeout":
         return "\n".join(
-            [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
+            [
+                *prefix,
+                still_working(
+                    name,
+                    "has not finished",
+                    client=client,
+                    zcode=zcode,
+                    notify_identity=identity,
+                ),
+            ]
         )
     if no_wait:
         return "\n".join([*prefix, f"asked {name}"])
@@ -1008,7 +1040,9 @@ def _answer_turn(
     notify_identity: NotifyIdentity | None = None,
 ) -> Settlement:
     identity = notify_identity or capture_notify_identity(name, client=client, zcode=zcode)
-    code, result = _dispatch_prompt(name, message, timeout, tag, False, client=client, zcode=zcode)
+    code, result = _dispatch_prompt(
+        name, message, timeout, tag, False, client=client, zcode=zcode, notify_identity=identity
+    )
     if _kind(name) == "zcode":
         marker = zcode.exit_marker(name)
         if marker and Path(marker).is_file():
@@ -1024,7 +1058,7 @@ def _answer_turn(
                 still_working(name, note, client=client, zcode=zcode, notify_identity=identity),
                 False,
             )
-        _dispatch_error(name, result, code)
+        _dispatch_error(name, result, code, notify_identity=identity)
     return settle_ask(name, timeout, client=client, zcode=zcode, notify_identity=identity)
 
 
@@ -1198,6 +1232,12 @@ def settle_ask(
                     state.append_archived_provider_errors(name, archived_errors)
                     _close_turn_model_time(name, failed_at)
                     state.write_turn_start(name, int(time.time()))
+                    if identity is not None:
+                        identity = NotifyIdentity(
+                            ask_id=identity.ask_id,
+                            generation=identity.generation,
+                            pane=_notify_pane(name, client, zcode),
+                        )
                     publish_notify_progress(
                         name, client=client, zcode=zcode, notify_identity=identity
                     )
@@ -1714,7 +1754,14 @@ def settle_ask(
         state.remove(name, "reply-ts")
         state.write_turn_start(name, int(time.time()))
         code, dispatch_output = _dispatch_prompt(
-            name, message, timeout, "autofix", False, client=client, zcode=zcode
+            name,
+            message,
+            timeout,
+            "autofix",
+            False,
+            client=client,
+            zcode=zcode,
+            notify_identity=identity,
         )
         if kind == "zcode":
             marker = zcode.exit_marker(name)
@@ -1739,7 +1786,7 @@ def settle_ask(
             if code != 0:
                 sys.stdout.write(output + "\n")
                 sys.stdout.flush()
-                _dispatch_error(name, dispatch_output, code)
+                _dispatch_error(name, dispatch_output, code, notify_identity=identity)
         elif code != 0:
             if "timeout" in dispatch_output:
                 return Settlement(
@@ -1759,7 +1806,7 @@ def settle_ask(
                 )
             sys.stdout.write(output + "\n")
             sys.stdout.flush()
-            _dispatch_error(name, dispatch_output, code)
+            _dispatch_error(name, dispatch_output, code, notify_identity=identity)
         settled = settle_ask(name, timeout, client=client, zcode=zcode, notify_identity=identity)
         return Settlement("\n".join([output, settled.output]), settled.settled)
 

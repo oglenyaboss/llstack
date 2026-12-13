@@ -410,8 +410,12 @@ def _apply_delegate(snapshot: dict[str, Any], parsed: dict[str, Any]) -> str | N
     if kind in ("close", "done"):
         _close_ask(snapshot, ask_id)
         return None
-    ask["phase"] = str(parsed.get("phase") or kind)
+    phase = str(parsed.get("phase") or kind)
+    ask["phase"] = phase
     ask["generation"] = parsed["generation"]
+    if phase != "reworking":
+        ask["rework_round"] = None
+        ask["rework_limit"] = None
     return None
 
 

@@ -22,7 +22,7 @@ import pytest
 from conftest import HdEnv
 from hdlib.errors import HdError
 from hdlib.herdr import AgentWaitHandle, HerdrClient
-from hdlib.zcode_iface import NullZCodeAdapter
+from hdlib.zcode_iface import NullZCodeAdapter, ZCodeAdapter
 
 SESSION = "test:p0"
 
@@ -966,3 +966,176 @@ def test_review_rework_rounds_in_public_asks(
     assert (entry["rework_round"], entry["rework_limit"], entry["phase"]) == (None, None, "working")
     raw("raw-rework-3", "close", ask_id="raw-rework")
     assert snapshot()["active_asks"] == []
+
+
+def test_final_initial_dispatch_failure_keeps_replacement(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    original: list[str] = []
+
+    def handler(name: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        original.append(ask_id_of(name))
+        ask.begin_notify_ask(name, client=client_of(fake), zcode=NullZCodeAdapter())
+        return completed(returncode=1, stderr="initial boom")
+
+    fake.prompt_handler = handler
+    with pytest.raises(HdError, match="initial boom"):
+        ask.cmd_ask(["w1", "Do it."], client_of(fake), NullZCodeAdapter())
+    replacement = ask_id_of("w1")
+    assert original and replacement != original[0]
+    assert snapshot()["active_asks"] == [replacement]
+    assert not state.exists("w1", "ask-end")
+
+
+def test_final_retry_dispatch_failure_keeps_replacement(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake, "w1")
+    original: list[str] = []
+
+    def handler(name: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 1:
+            append_error(session, "provider overloaded")
+            return completed()
+        original.append(ask_id_of(name))
+        ask.begin_notify_ask(name, client=client_of(fake), zcode=NullZCodeAdapter())
+        return completed(returncode=1, stderr="retry boom")
+
+    fake.prompt_handler = handler
+    with pytest.raises(HdError, match="retry boom"):
+        ask.cmd_ask(["w1", "Do it."], client_of(fake), NullZCodeAdapter())
+    replacement = ask_id_of("w1")
+    assert original and replacement != original[0]
+    assert snapshot()["active_asks"] == [replacement]
+    assert not state.exists("w1", "ask-end")
+
+
+def test_final_zcode_dispatch_exception_keeps_replacement(paths: Paths, fake: FakeHerdr) -> None:
+    zcode_session = setup_agent(paths, fake, "z1", kind="zcode")
+    zdir = paths.run_dir / "z1.zcode"
+    zdir.mkdir(parents=True, exist_ok=True)
+    (zdir / "pane").write_text("p1\n", encoding="utf-8")
+    fake.agents["p1"] = Agent(pane="p1", session=zcode_session)
+    original: list[str] = []
+
+    class ReplacingZCode:
+        def in_flight(self, name: str) -> bool:
+            return False
+
+        def pane(self, name: str) -> str:
+            return "p1"
+
+        def dispatch_prompt(
+            self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
+        ) -> str:
+            original.append(ask_id_of(name))
+            ask.begin_notify_ask(name, client=client_of(fake), zcode=cast(ZCodeAdapter, self))
+            raise HdError("zcode dispatch denied")
+
+    with pytest.raises(HdError, match="zcode dispatch denied"):
+        ask.cmd_ask(["z1", "Do it."], client_of(fake), cast(ZCodeAdapter, ReplacingZCode()))
+    replacement = ask_id_of("z1")
+    assert original and replacement != original[0]
+    assert snapshot()["active_asks"] == [replacement]
+    assert not state.exists("z1", "ask-end")
+
+
+def test_final_fallback_refreshes_pane_and_restart_retains_ask(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake, "w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+
+    def fake_spawn(name: str, slot: str, **kwargs: Any) -> str:
+        assert kwargs.get("keep_ask_state") is True
+        fake.agents[hd_env.target(name)].pane = "p2"
+        state.write(name, "pane", "p2")
+        return "spawned"
+
+    monkeypatch.setattr(spawn, "cmd_spawn", fake_spawn)
+
+    def handler(name: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 3:
+            return completed(returncode=1, stderr="timeout")
+        (paths.run_dir / "w1-01.md").write_text("partial\n", encoding="utf-8")
+        append_error(session, "overloaded")
+        return completed()
+
+    fake.prompt_handler = handler
+    output = ask.cmd_ask(["w1", "Do it."], client_of(fake), NullZCodeAdapter())
+    assert "--- fallback:" in output
+    assert "STATUS: still_working" in output
+    original_id = ask_id_of("w1")
+    snap = snapshot()
+    assert snap["active_asks"] == [original_id]
+    assert snap["asks"][0]["origin_generation"] == 1
+
+    class ProbeClient:
+        def __init__(self) -> None:
+            self.probed: list[str] = []
+
+        def pane_get(
+            self, pane: str, *, timeout: float | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            self.probed.append(pane)
+            if pane == "p2":
+                return completed()
+            return completed(
+                returncode=1,
+                stderr=json.dumps({"error": {"code": "pane_not_found"}}),
+            )
+
+    probe = ProbeClient()
+    started = notify.start(SESSION, client=cast(HerdrClient, probe))
+    assert started["accepted"] is True
+    assert probe.probed == ["p2"]
+    snap = snapshot()
+    assert snap["active_asks"] == [original_id]
+    assert snap["asks"][0]["origin_generation"] == 1
+    assert snap["asks"][0]["generation"] == 2
+
+
+def test_final_delegate_working_clears_rework_counters(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    assert ask_nowait(fake, "w1") == "asked w1"
+    ask_id = ask_id_of("w1")
+    generation = int(snapshot()["generation"])
+    ask.publish_notify_progress(
+        "w1",
+        "reworking",
+        client=client_of(fake),
+        zcode=NullZCodeAdapter(),
+        rework_round=1,
+        rework_limit=2,
+    )
+    entry = snapshot()["asks"][0]
+    assert (entry["rework_round"], entry["rework_limit"], entry["phase"]) == (
+        1,
+        2,
+        "reworking",
+    )
+    delegate_env = {
+        "HOME": str(paths.home),
+        "XDG_CACHE_HOME": str(paths.cache),
+        "HERDR_ENV": "1",
+        "HERDR_PANE_ID": "p1",
+        "HD_WORKER": "1",
+        "HD_NOTIFY": "off",
+    }
+    result = notify.emit(
+        {
+            "v": 1,
+            "session": SESSION,
+            "generation": generation,
+            "id": f"delegate-working-{uuid.uuid4().hex}",
+            "source": "delegate",
+            "kind": "progress",
+            "phase": "working",
+            "ask_id": ask_id,
+        },
+        env=delegate_env,
+    )
+    assert result["accepted"] is True
+    entry = snapshot()["asks"][0]
+    assert (entry["rework_round"], entry["rework_limit"], entry["phase"]) == (
+        None,
+        None,
+        "working",
+    )
