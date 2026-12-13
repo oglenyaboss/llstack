@@ -448,4 +448,69 @@ describe("lead-notify foot focus", () => {
 		await replyRun(api, ctx, "Finished.");
 		expect(launches.length).toBe(1);
 	});
+
+	test("F4 focus in during pending standalone launcher visits immediately", async () => {
+		let resolveLaunch: () => void = () => {};
+		const launchPromise = new Promise<void>((resolve) => { resolveLaunch = resolve; });
+		const launched: string[][] = [];
+		const { api, input, entries } = installFoot({
+			launch: (argv: string[]) => { launched.push([...argv]); return launchPromise; },
+		}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit("\u001b[O");
+		await api.emit("input", { text: "owner reply", source: "interactive" }, ctx);
+		await api.emit("before_agent_start", { prompt: "owner reply" }, ctx);
+		await api.emit("agent_start", {}, ctx);
+		await api.emit("message_end", assistantMsg("Which option?"), ctx);
+		const settling = api.emit("agent_settled", {}, ctx);
+		expect(launched.length).toBe(1);
+		expect(lastState(entries)?.unread).toBe(true);
+		expect(lastState(entries)?.visited).toBe(false);
+		input.emit("\u001b[I");
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(lastState(entries)?.unread).toBe(false);
+		expect(lastState(entries)?.visited).toBe(true);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+		resolveLaunch();
+		await settling;
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(launched.length).toBe(1);
+		expect(lastState(entries)?.unread).toBe(false);
+		expect(lastState(entries)?.visited).toBe(true);
+	});
+
+	test("F5 rejected hd done after focus in reconciles prior unread once", async () => {
+		const hdResult = (generation: number, snapshot: Record<string, unknown>) => ({ status: 0, stdout: JSON.stringify({ accepted: true, generation, snapshot }) });
+		let resolveDone: (value: { status: number; stdout: string }) => void = () => {};
+		const donePromise = new Promise<{ status: number; stdout: string }>((resolve) => { resolveDone = resolve; });
+		const kinds: string[] = [];
+		const { api, launches, input, entries } = installFoot({
+			hdPath: "/fake/hd",
+			runHd: (_path: string, event: Record<string, unknown>) => {
+				const ev = event as Record<string, any>;
+				kinds.push(String(ev.kind));
+				if (ev.kind === "start") return hdResult(1, { generation: 1, attention_id: null, phase: "done", unread: true, visited: false });
+				if (ev.kind === "done") return donePromise;
+				if (ev.kind === "visit") return hdResult(1, { generation: 1, attention_id: null, phase: "visit", unread: false, visited: true });
+				return hdResult(1, { generation: 1, attention_id: null, phase: "idle", unread: false, visited: false });
+			},
+		}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(lastState(entries)?.unread).toBe(true);
+		input.emit("\u001b[O");
+		await api.emit("agent_start", {}, ctx);
+		await api.emit("message_end", assistantMsg("Finished."), ctx);
+		const settling = api.emit("agent_settled", {}, ctx);
+		expect(kinds).toEqual(["start", "done"]);
+		input.emit("\u001b[I");
+		resolveDone({ status: 0, stdout: JSON.stringify({ accepted: false, reason: "stale_generation", generation: 1, snapshot: {} }) });
+		await settling;
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(kinds).toEqual(["start", "done", "visit"]);
+		expect(kinds).not.toContain("reply");
+		expect(launches.length).toBe(0);
+		expect(lastState(entries)?.unread).toBe(false);
+	});
 });

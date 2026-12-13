@@ -685,10 +685,12 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			}
 			st.visited = false;
 			const attId = st.attention?.id;
-			publishPending = true;
+			let fallbackFocus = focusState;
 			try {
 				if (resolveHdPath()) {
+					publishPending = true;
 					const outcome = await sendHd(kind, kind !== "done" && attId ? { attention_id: attId } : {});
+					if (epoch === lifecycleEpoch) publishPending = false;
 					if (outcome === "stale" || epoch !== lifecycleEpoch) return;
 					if (outcome === "ok") {
 						if (focusState === "focused") await forwardVisit();
@@ -701,10 +703,13 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 						st.unread = prior.unread;
 						st.visited = prior.visited;
 						persist();
+						if (epoch === lifecycleEpoch && footVisitDeferred && prior.unread) await forwardVisit();
 						return;
 					}
+					if (footVisitDeferred || focusState === "focused") fallbackFocus = "focused";
+					footVisitDeferred = false;
 				}
-				if (focusState === "focused") {
+				if (fallbackFocus === "focused") {
 					await publishStandalone(kind, "focused");
 					if (epoch !== lifecycleEpoch) return;
 					st.visited = true;
@@ -712,8 +717,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 					persist();
 					return;
 				}
-				await publishStandalone(kind, focusState);
-				if (epoch === lifecycleEpoch && footVisitDeferred && state?.unread) await forwardVisit();
+				await publishStandalone(kind, fallbackFocus);
 			} finally {
 				if (epoch === lifecycleEpoch) {
 					publishPending = false;
