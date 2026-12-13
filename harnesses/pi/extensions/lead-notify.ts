@@ -741,7 +741,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const kind: HandbackKind | null = explicit ?? classifyFinalText(finalText);
 			if (!kind || interrupted) { finish(); return; }
 			if (!idle || pendingMessages) { finish(true); return; }
-			if (wakeRun && !ownerInput) { finish(); return; }
+			if (wakeRun && !ownerInput && !explicit) { finish(); return; }
 			if (!explicit && pendingBackground()) { finish(); return; }
 			if (kind === "done" && st.attention) { finish(); return; }
 			const focusState = focusedNow(kind);

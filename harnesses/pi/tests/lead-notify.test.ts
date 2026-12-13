@@ -71,6 +71,13 @@ async function wakeRun(api: ReturnType<typeof createApi>, ctx: Record<string, un
 	await api.emit("agent_settled", {}, ctx);
 }
 
+async function wakeExplicitRun(api: ReturnType<typeof createApi>, ctx: Record<string, unknown>, tool: Record<string, any>, kind: string, text: string, settled: Record<string, unknown> = {}) {
+	await api.emit("message_start", { message: { role: "custom", customType: "pi-bg-bash", content: "done" } }, ctx);
+	await tool.execute(`wake-${kind}`, { kind }, undefined, undefined, ctx);
+	await api.emit("message_end", assistantMsg(text), ctx);
+	await api.emit("agent_settled", settled, ctx);
+}
+
 function install(deps: Record<string, unknown> = {}, entries: Array<Record<string, unknown>> = []) {
 	const launches: string[][] = [];
 	const hdEvents: Array<{ path: string; event: Record<string, any> }> = [];
@@ -180,6 +187,73 @@ describe("lead-notify", () => {
 		const kinds = hdEvents.map((e: any) => e.event.kind);
 		expect(kinds).toContain("blocked");
 		expect(kinds).not.toContain("done");
+	});
+
+	test("R1 wake explicit needs_decision publishes once at settlement via hd, not at tool time, no done or reply", async () => {
+		const { api, launches, hdEvents } = installHd();
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		const tool = api.tools.find((t: any) => t.name === TOOL_NAME);
+		await api.emit("message_start", { message: { role: "custom", customType: "pi-bg-bash", content: "done" } }, ctx);
+		await tool.execute("c1", { kind: "needs_decision" }, undefined, undefined, ctx);
+		expect(hdEvents.filter((e: any) => e.event.kind === "needs_decision").length).toBe(0);
+		await api.emit("message_end", assistantMsg("Which option should I take?"), ctx);
+		await api.emit("agent_settled", {}, ctx);
+		const kinds = hdEvents.map((e: any) => e.event.kind);
+		expect(kinds.filter((k: string) => k === "needs_decision").length).toBe(1);
+		expect(kinds).not.toContain("done");
+		expect(kinds).not.toContain("reply");
+		expect(launches.length).toBe(0);
+	});
+
+	test("R1 wake explicit blocked publishes once at settlement standalone, not at tool time", async () => {
+		const { api, launches, entries } = install({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		const tool = api.tools.find((t: any) => t.name === TOOL_NAME);
+		await api.emit("message_start", { message: { role: "custom", customType: "pi-bg-bash", content: "done" } }, ctx);
+		await tool.execute("c1", { kind: "blocked" }, undefined, undefined, ctx);
+		expect(launches.length).toBe(0);
+		await api.emit("message_end", assistantMsg("Ordinary prose about the work."), ctx);
+		await api.emit("agent_settled", {}, ctx);
+		expect(launches.length).toBe(1);
+		expect(launches[0]?.join(" ")).toContain("Blocked");
+		expect(lastState(entries)?.attention?.kind).toBe("blocked");
+	});
+
+	test("R2 plain wake without explicit intent remains silent", async () => {
+		const { api, launches, entries } = install({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		await wakeRun(api, ctx, "Which option?");
+		expect(launches.length).toBe(0);
+		expect(lastState(entries)?.attention).toBeNull();
+	});
+
+	test("R2 repeated explicit wake does not rearm attention and emits no reply", async () => {
+		const entries: Array<Record<string, unknown>> = [];
+		const { api, launches } = install({}, entries);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		const tool = api.tools.find((t: any) => t.name === TOOL_NAME);
+		await wakeExplicitRun(api, ctx, tool, "blocked", "Ordinary prose about the work.");
+		expect(launches.length).toBe(1);
+		const firstAttention = lastState(entries)?.attention;
+		expect(firstAttention?.kind).toBe("blocked");
+		await wakeExplicitRun(api, ctx, tool, "blocked", "Ordinary prose about the work.");
+		expect(launches.length).toBe(1);
+		expect(lastState(entries)?.attention?.id).toBe(firstAttention?.id);
+		expect(lastState(entries)?.attention?.kind).toBe("blocked");
+	});
+
+	test("R2 aborted explicit wake publishes nothing", async () => {
+		const { api, launches, entries } = install({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		const tool = api.tools.find((t: any) => t.name === TOOL_NAME);
+		await wakeExplicitRun(api, ctx, tool, "blocked", "Ordinary prose about the work.", { aborted: true });
+		expect(launches.length).toBe(0);
+		expect(lastState(entries)?.attention).toBeNull();
 	});
 
 	test("R2 Russian choice in final paragraph is needs_decision", async () => {
