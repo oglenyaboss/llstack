@@ -1,0 +1,362 @@
+import { describe, expect, test } from "bun:test";
+import { createLeadNotifyExtension } from "../extensions/lead-notify";
+
+type Handler = (event: Record<string, unknown>, ctx: Record<string, unknown>) => unknown;
+
+function createApi(entries: Array<Record<string, unknown>> = []) {
+	const handlers = new Map<string, Handler[]>();
+	const tools: Array<Record<string, any>> = [];
+	const activeTools: string[] = [];
+	const appended: Array<{ customType: string; data: any }> = [];
+	const api = {
+		handlers, tools, activeTools, appended, entries,
+		on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+		registerTool(tool: Record<string, any>) {
+			tools.push(tool);
+			if (!activeTools.includes(tool.name)) activeTools.push(tool.name);
+		},
+		getActiveTools() { return [...activeTools]; },
+		setActiveTools(names: string[]) { activeTools.splice(0, activeTools.length, ...names); },
+		appendEntry(customType: string, data: any) {
+			appended.push({ customType, data });
+			entries.push({ type: "custom", customType, data });
+		},
+		async emit(name: string, event: Record<string, unknown>, ctx: Record<string, unknown>) {
+			let result: unknown;
+			for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
+			return result;
+		},
+	};
+	return api;
+}
+
+function makeCtx(entries: Array<Record<string, unknown>> = [], opts: { mode?: string; sessionId?: string } = {}) {
+	return {
+		mode: opts.mode ?? "tui",
+		cwd: "/tmp/myproj",
+		sessionManager: {
+			getSessionId: () => opts.sessionId ?? "sess-1",
+			getBranch: () => entries,
+			getEntries: () => entries,
+		},
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+	};
+}
+
+function assistantMsg(text: string) {
+	return { message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } };
+}
+
+async function replyRun(api: ReturnType<typeof createApi>, ctx: Record<string, unknown>, text: string) {
+	await api.emit("input", { text: "owner reply", source: "interactive" }, ctx);
+	await api.emit("before_agent_start", { prompt: "owner reply" }, ctx);
+	await api.emit("agent_start", {}, ctx);
+	await api.emit("message_end", assistantMsg(text), ctx);
+	await api.emit("agent_settled", {}, ctx);
+}
+
+async function continuationRun(api: ReturnType<typeof createApi>, ctx: Record<string, unknown>, text: string) {
+	await api.emit("agent_start", {}, ctx);
+	await api.emit("message_end", assistantMsg(text), ctx);
+	await api.emit("agent_settled", {}, ctx);
+}
+
+class FakeInput {
+	listeners = new Set<(data: unknown) => void>();
+	onCalls = 0;
+	removeCalls = 0;
+	saved: ((data: unknown) => void) | null = null;
+	failOn = false;
+	on(_event: string, cb: (data: unknown) => void) {
+		this.onCalls++;
+		if (this.failOn) throw new Error("attach failed");
+		this.listeners.add(cb);
+		this.saved = cb;
+		return this;
+	}
+	removeListener(_event: string, cb: (data: unknown) => void) {
+		this.removeCalls++;
+		this.listeners.delete(cb);
+		return this;
+	}
+	emit(data: unknown) {
+		for (const cb of [...this.listeners]) cb(data);
+	}
+	get count() { return this.listeners.size; }
+}
+
+class FakeOutput {
+	writes: string[] = [];
+	fail = false;
+	onWrite: (() => void) | null = null;
+	write(data: string) {
+		this.writes.push(String(data));
+		if (this.fail) throw new Error("write failed");
+		this.onWrite?.();
+		return true;
+	}
+}
+
+function installFoot(deps: Record<string, unknown> = {}, entries: Array<Record<string, unknown>> = []) {
+	const launches: string[][] = [];
+	const input = new FakeInput();
+	const output = new FakeOutput();
+	const api = createApi(entries);
+	createLeadNotifyExtension({
+		argv: [], env: {}, hdPath: null, platform: "linux",
+		launch: (argv: string[]) => { launches.push([...argv]); },
+		footFocus: { input, output },
+		...deps,
+	} as never)(api as never);
+	return { api, launches, input, output, entries };
+}
+
+function installFootHd(deps: Record<string, unknown> = {}, entries: Array<Record<string, unknown>> = [], restoredSnapshot?: Record<string, unknown>) {
+	const launches: string[][] = [];
+	const hdEvents: Array<{ path: string; event: Record<string, any> }> = [];
+	const input = new FakeInput();
+	const output = new FakeOutput();
+	const api = createApi(entries);
+	let attentionId: string | null = typeof restoredSnapshot?.attention_id === "string" && restoredSnapshot.attention_id ? restoredSnapshot.attention_id : null;
+	let attentionKind: string | null = attentionId && typeof restoredSnapshot?.phase === "string" ? restoredSnapshot.phase : null;
+	const runHd = (path: string, event: Record<string, unknown>) => {
+		const ev = event as Record<string, any>;
+		hdEvents.push({ path, event: ev });
+		const attention = ev.kind === "needs_decision" || ev.kind === "blocked";
+		if (attention) {
+			if (typeof ev.attention_id === "string" && ev.attention_id) attentionId = ev.attention_id;
+			attentionKind = ev.kind;
+		} else if (ev.kind === "reply") {
+			attentionId = null;
+			attentionKind = null;
+		}
+		const retained = ev.kind === "visit";
+		const snapshot = ev.kind === "start" && restoredSnapshot ? restoredSnapshot : {
+			v: 1, session: ev.session, generation: 1, revision: 1,
+			phase: retained && attentionKind ? attentionKind : ev.kind, active_asks: [], asks: [],
+			attention_id: attention || retained ? attentionId : null,
+			attention_unresolved: attention || (retained && attentionId !== null),
+			unread: attention || ev.kind === "done",
+			visited: retained,
+			delivery_eligible: false, delivery_attempts: 0, pr: null, reviewers: null,
+		};
+		return { status: 0, stdout: JSON.stringify({ accepted: true, reason: null, generation: 1, revision: 1, snapshot, delivery_attempted: false, delivered: false, superseded: false }) };
+	};
+	createLeadNotifyExtension({
+		argv: [], env: {}, hdPath: "/fake/hd", platform: "linux", runHd,
+		launch: (argv: string[]) => { launches.push([...argv]); },
+		footFocus: { input, output },
+		...deps,
+	} as never)(api as never);
+	return { api, launches, hdEvents, input, output, entries };
+}
+
+function lastState(entries: Array<Record<string, any>>) {
+	for (let i = entries.length - 1; i >= 0; i--) if (entries[i]?.customType === "lead-notify-state") return entries[i].data;
+	return null;
+}
+
+describe("lead-notify foot focus", () => {
+	test("R1 unknown and nonfocus data suppress launches", async () => {
+		const { api, launches, input, output, entries } = installFoot({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(output.writes).toEqual(["\u001b[?1004h"]);
+		expect(input.count).toBe(1);
+		input.emit("hello");
+		input.emit("\u001b[Iextra");
+		input.emit("\u001b[I\n");
+		input.emit(Buffer.from("\u001b[Ix"));
+		input.emit(Buffer.from("abc"));
+		input.emit(123 as unknown);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
+	});
+
+	test("R1 exact out then ordinary settled launches once", async () => {
+		const { api, launches, input, entries } = installFoot({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit(Buffer.from("\u001b[O"));
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(1);
+		expect(launches[0]?.join(" ")).toContain("Done");
+	});
+
+	test("R1 exact in then ordinary settled launches nothing and marks visited", async () => {
+		const { api, launches, input, entries } = installFoot({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit("\u001b[I");
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
+		expect(lastState(entries)?.visited).toBe(true);
+		expect(lastState(entries)?.unread).toBe(false);
+	});
+
+	test("R2 away question launches once; focus in twice clears unread, preserves attention, no rearm", async () => {
+		const { api, launches, input, entries } = installFoot({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit("\u001b[O");
+		await replyRun(api, ctx, "Which option?");
+		expect(launches.length).toBe(1);
+		const attId = lastState(entries)?.attention?.id;
+		expect(lastState(entries)?.unread).toBe(true);
+		input.emit("\u001b[I");
+		input.emit(Buffer.from("\u001b[I"));
+		expect(lastState(entries)?.unread).toBe(false);
+		expect(lastState(entries)?.visited).toBe(true);
+		expect(lastState(entries)?.attention?.id).toBe(attId);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+		expect(launches.length).toBe(1);
+		await continuationRun(api, ctx, "Which option should I take?");
+		expect(launches.length).toBe(1);
+		expect(lastState(entries)?.attention?.id).toBe(attId);
+	});
+
+	test("R2 hd question plus focus in twice yields exactly one visit and zero reply", async () => {
+		const { api, launches, hdEvents, input, entries } = installFootHd({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit("\u001b[O");
+		await replyRun(api, ctx, "Which option?");
+		expect(hdEvents.filter((e: any) => e.event.kind === "needs_decision").length).toBe(1);
+		expect(launches.length).toBe(0);
+		input.emit("\u001b[I");
+		input.emit("\u001b[I");
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		const kinds = hdEvents.map((e: any) => e.event.kind);
+		expect(kinds.filter((k: string) => k === "visit").length).toBe(1);
+		expect(kinds).not.toContain("reply");
+		expect(lastState(entries)?.unread).toBe(false);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+	});
+
+	test("R2 hd done plus focus in twice yields exactly one visit and zero reply", async () => {
+		const { api, launches, hdEvents, input, entries } = installFootHd({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit("\u001b[O");
+		await replyRun(api, ctx, "Finished.");
+		expect(hdEvents.filter((e: any) => e.event.kind === "done").length).toBe(1);
+		expect(launches.length).toBe(0);
+		input.emit("\u001b[I");
+		input.emit("\u001b[I");
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		const kinds = hdEvents.map((e: any) => e.event.kind);
+		expect(kinds.filter((k: string) => k === "done").length).toBe(1);
+		expect(kinds.filter((k: string) => k === "visit").length).toBe(1);
+		expect(kinds).not.toContain("reply");
+		expect(lastState(entries)?.unread).toBe(false);
+	});
+
+	test("R2 sync initial in on write with restored unread yields one visit", async () => {
+		const snapshot = { v: 1, session: "sess-1", generation: 1, revision: 7, phase: "needs_decision", active_asks: [], asks: [], attention_id: "att-old", attention_unresolved: true, unread: true, visited: false, delivery_eligible: false, delivery_attempts: 1, pr: null, reviewers: null };
+		const { api, hdEvents, input, output, entries } = installFootHd({}, [], snapshot);
+		output.onWrite = () => input.emit("\u001b[I");
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(output.writes).toEqual(["\u001b[?1004h"]);
+		const kinds = hdEvents.map((e: any) => e.event.kind);
+		expect(kinds.filter((k: string) => k === "visit").length).toBe(1);
+		expect(kinds).not.toContain("reply");
+		expect(lastState(entries)?.unread).toBe(false);
+		input.emit("\u001b[I");
+		expect(hdEvents.map((e: any) => e.event.kind).filter((k: string) => k === "visit").length).toBe(1);
+	});
+
+	test("R2 failed write leaks no listener and launches nothing", async () => {
+		const { api, launches, input, output, entries } = installFoot({}, []);
+		output.fail = true;
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(input.count).toBe(0);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
+	});
+
+	test("R2 failed attach writes nothing, leaks nothing, fails closed", async () => {
+		const { api, launches, input, output, entries } = installFoot({}, []);
+		input.failOn = true;
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(input.count).toBe(0);
+		expect(output.writes.length).toBe(0);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
+	});
+
+	test("R3 delayed hd start pending at shutdown never attaches", async () => {
+		let resolveStart: (value: { status: number; stdout: string }) => void = () => {};
+		const startPromise = new Promise<{ status: number; stdout: string }>((resolve) => { resolveStart = resolve; });
+		const { api, input, output, entries } = installFoot({
+			hdPath: "/fake/hd",
+			runHd: (_path: string, event: Record<string, unknown>) => {
+				if (event.kind !== "start") return { status: 0, stdout: JSON.stringify({ accepted: true, generation: 1, snapshot: { generation: 1, attention_id: null, unread: false, visited: true } }) };
+				return startPromise;
+			},
+		}, []);
+		const ctx = makeCtx(entries);
+		const starting = api.emit("session_start", {}, ctx);
+		await api.emit("session_shutdown", {}, ctx);
+		expect(input.count).toBe(0);
+		expect(output.writes).toEqual([]);
+		resolveStart({ status: 0, stdout: JSON.stringify({ accepted: true, generation: 1, snapshot: { generation: 1, attention_id: null, unread: true, visited: false } }) });
+		await starting;
+		expect(input.count).toBe(0);
+		expect(output.writes).toEqual([]);
+	});
+
+	test("R3 restart keeps one listener, gated restart and shutdown remove it, stale callback is inert", async () => {
+		const { api, launches, input, output, entries } = installFoot({}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(input.count).toBe(1);
+		expect(output.writes.length).toBe(1);
+		await api.emit("session_start", {}, ctx);
+		expect(input.count).toBe(1);
+		expect(output.writes.length).toBe(2);
+		input.emit("\u001b[O");
+		await replyRun(api, ctx, "Which option?");
+		expect(launches.length).toBe(1);
+		expect(lastState(entries)?.unread).toBe(true);
+		const stale = input.saved;
+		expect(stale).not.toBeNull();
+		await api.emit("session_shutdown", {}, ctx);
+		expect(input.count).toBe(0);
+		stale?.("\u001b[I");
+		expect(lastState(entries)?.unread).toBe(true);
+		expect(launches.length).toBe(1);
+		await api.emit("session_start", {}, ctx);
+		expect(input.count).toBe(1);
+		await api.emit("session_start", {}, makeCtx(entries, { mode: "rpc" }));
+		expect(input.count).toBe(0);
+		const writesAfterGated = output.writes.length;
+		await api.emit("session_start", {}, makeCtx(entries, { mode: "rpc" }));
+		expect(output.writes.length).toBe(writesAfterGated);
+	});
+
+	test("R3 ineligible sessions touch no streams", async () => {
+		const cases: Array<{ name: string; deps: Record<string, unknown>; ctxOpts?: { mode?: string } }> = [
+			{ name: "worker", deps: { env: { HD_WORKER: "1" } } },
+			{ name: "non-tui", deps: {}, ctxOpts: { mode: "rpc" } },
+			{ name: "muted", deps: { env: { HD_NOTIFY: "off" } } },
+			{ name: "herdr", deps: { env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" } } },
+			{ name: "darwin", deps: { platform: "darwin" } },
+			{ name: "focusProbe", deps: { focusProbe: () => false } },
+		];
+		for (const c of cases) {
+			const entries: Array<Record<string, unknown>> = [];
+			const { api, launches, input, output } = installFoot(c.deps, entries);
+			const ctx = makeCtx(entries, c.ctxOpts);
+			await api.emit("session_start", {}, ctx);
+			expect([c.name, input.onCalls, input.removeCalls, output.writes.length]).toEqual([c.name, 0, 0, 0]);
+			if (c.name === "focusProbe") {
+				await replyRun(api, ctx, "Finished.");
+				expect(launches.length).toBe(1);
+			}
+		}
+	});
+});

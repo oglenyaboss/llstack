@@ -12,6 +12,11 @@ export const STATE_CUSTOM_TYPE = "lead-notify-state";
 export type HandbackKind = "done" | "needs_decision" | "blocked";
 type AttentionKind = "needs_decision" | "blocked";
 
+export interface FootFocusStreams {
+	input: Pick<NodeJS.ReadStream, "on" | "removeListener">;
+	output: Pick<NodeJS.WriteStream, "write">;
+}
+
 export interface HdRunResult {
 	status?: number | null;
 	stdout?: string;
@@ -50,6 +55,7 @@ export interface LeadNotifyDeps {
 	launch?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	launchNotify?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	focusProbe?: (snapshot: LeadNotifySnapshot) => boolean;
+	footFocus?: FootFocusStreams;
 	worktreeStatus?: (argv: string[]) => WorktreeStatusResult;
 	route?: "auto" | "sheprd" | "os";
 	platform?: string;
@@ -306,6 +312,10 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 		let interrupted = false;
 		let finalText = "";
 		let explicitIntent: AttentionKind | null = null;
+		type FocusState = "focused" | "away" | "unknown";
+		let footFocusState: FocusState = "unknown";
+		let footHandler: ((data: unknown) => void) | null = null;
+		let footGeneration = 0;
 
 		const platform = () => (deps.platform ?? process.platform ?? "").toLowerCase();
 		const routePref = deps.route ?? "auto";
@@ -447,9 +457,11 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			return "ok";
 		}
 
-		type FocusState = "focused" | "away" | "unknown";
 		function focusedNow(kind: string): FocusState {
-			if (!deps.focusProbe) return "away";
+			if (!deps.focusProbe) {
+				if (deps.footFocus) return footFocusState;
+				return "away";
+			}
 			try {
 				const value: unknown = deps.focusProbe(snapshotFor(kind));
 				if (value === true) return "focused";
@@ -457,6 +469,69 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 				return "unknown";
 			} catch { return "unknown"; }
 		}
+
+		function classifyFootData(data: unknown): FocusState | null {
+			if (typeof data === "string") {
+				if (data === "\u001b[I") return "focused";
+				if (data === "\u001b[O") return "away";
+				return null;
+			}
+			if (data instanceof Uint8Array) {
+				if (data.length !== 3 || data[0] !== 0x1b || data[1] !== 0x5b) return null;
+				if (data[2] === 0x49) return "focused";
+				if (data[2] === 0x4f) return "away";
+				return null;
+			}
+			return null;
+		}
+
+		function detachFootFocus(): void {
+			footGeneration += 1;
+			const handler = footHandler;
+			footHandler = null;
+			footFocusState = "unknown";
+			if (!handler || !deps.footFocus) return;
+			try { deps.footFocus.input.removeListener("data", handler); } catch {}
+		}
+
+		function footFocusEligible(ctx?: ExtensionContext): boolean {
+			if (!deps.footFocus || deps.focusProbe || worker) return false;
+			if (initialMode !== undefined && initialMode !== "tui") return false;
+			if (ctx?.mode !== "tui") return false;
+			if (platform() !== "linux") return false;
+			if (env.HERDR_ENV === "1" || !!env.HERDR_PANE_ID) return false;
+			if (isMuted(env)) return false;
+			return true;
+		}
+
+		function attachFootFocus(ctx: ExtensionContext | undefined, generation: number): void {
+			if (generation !== footGeneration || !footFocusEligible(ctx)) return;
+			const footFocus = deps.footFocus;
+			if (!footFocus) return;
+			let attaching = true;
+			const handler = (data: unknown): void => {
+				try {
+					if (footHandler !== handler) return;
+					const next = classifyFootData(data);
+					if (!next) return;
+					footFocusState = next;
+					if (next !== "focused" || attaching) return;
+					if (!state?.unread) return;
+					void forwardVisit().catch(() => {});
+				} catch {}
+			};
+			footHandler = handler;
+			footFocusState = "unknown";
+			try {
+				footFocus.input.on("data", handler);
+				footFocus.output.write("\u001b[?1004h");
+			} catch {
+				detachFootFocus();
+			} finally {
+				attaching = false;
+			}
+		}
+
 		function resolveStandaloneRoute(): "os" | "sheprd" | null {
 			if (env.HERDR_ENV !== "1") return routePref === "sheprd" ? "sheprd" : "os";
 			const probe = deps.worktreeStatus;
@@ -620,6 +695,8 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 		}
 
 		pi.on("session_start", async (_event, ctx) => {
+			detachFootFocus();
+			const generation = footGeneration;
 			const mode = (ctx as ExtensionContext | undefined)?.mode;
 			if (worker || (initialMode !== undefined && initialMode !== "tui") || (mode !== undefined && mode !== null && mode !== "tui")) {
 				sessionGated = true;
@@ -634,9 +711,14 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 				await sendHd("start");
 				persist();
 			}
+			attachFootFocus(ctx, generation);
 			if (focusedNow("visit") === "focused" && (st.attention || st.unread)) {
 				await forwardVisit();
 			}
+		});
+
+		pi.on("session_shutdown", async () => {
+			detachFootFocus();
 		});
 
 		pi.on("input", async (event, ctx) => {
