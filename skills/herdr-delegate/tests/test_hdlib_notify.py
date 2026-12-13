@@ -1408,3 +1408,73 @@ def test_binding_old_lead_close(tmp_path: Path) -> None:
     assert after["pr"] is None
     assert after["reviewers"] is None
     assert after["active_asks"] == []
+
+
+def test_r1_new_unread_resets_visited_after_visit(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    notify.start("lead-visited", env=env)
+
+    def visit(event_id: str) -> dict[str, Any]:
+        return notify.emit(event("lead-visited", 1, event_id, "lead", "visit"), env=env)
+
+    def assert_visited_unread(visited: bool, unread: bool) -> dict[str, Any]:
+        snapshot = notify.status("lead-visited", env=env)
+        assert snapshot["visited"] is visited
+        assert snapshot["unread"] is unread
+        return snapshot
+
+    visited = visit("visit-1")
+    assert visited["snapshot"]["visited"] is True
+    assert visited["snapshot"]["unread"] is False
+    assert_visited_unread(True, False)
+
+    done = event("lead-visited", 1, "done-1", "lead", "done")
+    result = notify.emit(done, env=env)
+    assert result["snapshot"]["visited"] is False
+    assert result["snapshot"]["unread"] is True
+    assert_visited_unread(False, True)
+    visited = visit("visit-2")
+    assert visited["snapshot"]["visited"] is True
+    assert visited["snapshot"]["unread"] is False
+    duplicate = notify.emit(done, env=env)
+    assert duplicate["accepted"] is False
+    assert duplicate["reason"] == "duplicate"
+    assert_visited_unread(True, False)
+
+    need = event("lead-visited", 1, "need-1", "lead", "needs_decision")
+    result = notify.emit(need, env=env)
+    attention = result["snapshot"]["attention_id"]
+    assert attention == "att-0001"
+    assert result["snapshot"]["visited"] is False
+    assert result["snapshot"]["unread"] is True
+    assert_visited_unread(False, True)
+    visit("visit-3")
+    assert_visited_unread(True, False)
+    duplicate = notify.emit(need, env=env)
+    assert duplicate["accepted"] is False
+    assert duplicate["reason"] == "duplicate"
+    snapshot = assert_visited_unread(True, False)
+    assert snapshot["attention_id"] == attention
+
+    blocked = event("lead-visited", 1, "blocked-1", "lead", "blocked")
+    result = notify.emit(blocked, env=env)
+    assert result["snapshot"]["attention_id"] == attention
+    assert result["snapshot"]["visited"] is False
+    assert result["snapshot"]["unread"] is True
+    assert_visited_unread(False, True)
+    visit("visit-4")
+    assert_visited_unread(True, False)
+    duplicate = notify.emit(blocked, env=env)
+    assert duplicate["accepted"] is False
+    assert duplicate["reason"] == "duplicate"
+    snapshot = assert_visited_unread(True, False)
+    assert snapshot["attention_id"] == attention
+
+    ignored = notify.emit(event("lead-visited", 1, "done-ignored", "lead", "done"), env=env)
+    assert ignored["snapshot"]["visited"] is True
+    assert ignored["snapshot"]["unread"] is False
+    assert ignored["snapshot"]["attention_id"] == attention
+    assert ignored["snapshot"]["phase"] == "blocked"
+    snapshot = assert_visited_unread(True, False)
+    assert snapshot["attention_id"] == attention
+    assert snapshot["phase"] == "blocked"

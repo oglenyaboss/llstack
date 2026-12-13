@@ -512,6 +512,7 @@ def _apply_lead(
         if snapshot.get("attention_id"):
             return None
         snapshot["unread"] = True
+        snapshot["visited"] = False
         snapshot["phase"] = "done"
         snapshot["lead_return"] = {
             "kind": "done",
@@ -522,6 +523,7 @@ def _apply_lead(
     _attention(snapshot, str(parsed.get("attention_id") or ""))
     snapshot["phase"] = kind
     snapshot["unread"] = True
+    snapshot["visited"] = False
     snapshot["lead_return"] = {
         "kind": kind,
         "event_id": parsed["id"],
