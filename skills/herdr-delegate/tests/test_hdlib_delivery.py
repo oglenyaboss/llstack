@@ -1,0 +1,742 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hdlib import delivery, notify
+from hdlib.delivery import DeliveryAdapter, RunResult, progress_label
+from hdlib.errors import HdError
+
+SENTINEL = "SENTINEL-SECRET-DO-NOT-LEAK"
+RAW_WORKSPACE = "RAW-WORKSPACE-CONTENTS"
+
+
+class FakeHandle:
+    def __init__(self, returncode: int = 0) -> None:
+        self.returncode = returncode
+        self.reason = ""
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
+Handler = Callable[[list[str]], RunResult]
+
+
+class FakeRunner:
+    def __init__(self, handler: Handler | None = None) -> None:
+        self.handler = handler
+        self.run_calls: list[list[str]] = []
+        self.run_timeouts: list[float] = []
+        self.run_phases: list[str] = []
+        self.launch_calls: list[list[str]] = []
+        self.launch_phases: list[str] = []
+        self.phase = "init"
+        self.launch_returncode = 0
+        self.launch_error: Exception | None = None
+
+    def run(self, argv: Sequence[str], *, timeout: float) -> RunResult:
+        call = list(argv)
+        self.run_calls.append(call)
+        self.run_timeouts.append(timeout)
+        self.run_phases.append(self.phase)
+        if self.handler is not None:
+            return self.handler(call)
+        return RunResult(returncode=5)
+
+    def launch(self, argv: Sequence[str]) -> FakeHandle:
+        self.launch_calls.append(list(argv))
+        self.launch_phases.append(self.phase)
+        if self.launch_error is not None:
+            raise self.launch_error
+        return FakeHandle(self.launch_returncode)
+
+    def launches_matching(self, *prefix: str) -> list[list[str]]:
+        return [call for call in self.launch_calls if tuple(call[: len(prefix)]) == prefix]
+
+
+def make_adapter(runner: FakeRunner, **overrides: Any) -> DeliveryAdapter:
+    config: dict[str, Any] = {
+        "enabled": True,
+        "route": "auto",
+        "project": "llstack",
+        "runner": runner,
+        "env": {},
+        "platform": "linux",
+        "timeout_s": 0.25,
+    }
+    config.update(overrides)
+    return DeliveryAdapter(**config)
+
+
+def snap(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "v": 1,
+        "session": "wA:pA",
+        "generation": 1,
+        "revision": 7,
+        "phase": "done",
+        "active_asks": [],
+        "asks": [],
+        "attention_id": None,
+        "attention_unresolved": False,
+        "unread": True,
+        "visited": False,
+        "delivery_eligible": True,
+        "delivery_attempts": 0,
+        "pr": None,
+        "reviewers": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def away_pane(pane_id: str = "wA:pA", workspace_id: str = "wA") -> dict[str, Any]:
+    return {"pane_id": pane_id, "focused": False, "workspace_id": workspace_id}
+
+
+def standalone_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    env = {"XDG_CACHE_HOME": str(tmp_path / "cache"), "HOME": str(tmp_path / "home")}
+    env.update(extra)
+    return env
+
+
+def event(session: str, generation: int, event_id: str, kind: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "session": session,
+        "generation": generation,
+        "id": event_id,
+        "source": "lead",
+        "kind": kind,
+        **extra,
+    }
+
+
+def platform_handler(
+    panes: list[dict[str, Any]] | None = None,
+    workspaces: list[dict[str, Any]] | None = None,
+    windows: list[dict[str, Any]] | None = None,
+    worktree: RunResult | None = None,
+) -> Handler:
+    pane_body = panes if panes is not None else [away_pane()]
+    workspace_body = workspaces if workspaces is not None else []
+    window_body = windows if windows is not None else []
+    status = worktree or RunResult(
+        returncode=0,
+        stdout=json.dumps(
+            {"workspace": RAW_WORKSPACE, "backend": "herdr", "muted": False, "host_muted": False}
+        ),
+    )
+
+    def handler(argv: list[str]) -> RunResult:
+        if argv[:3] == ["herdr", "pane", "list"]:
+            return RunResult(0, stdout=json.dumps({"result": {"panes": pane_body}}))
+        if argv[:3] == ["herdr", "workspace", "list"]:
+            return RunResult(0, stdout=json.dumps({"result": {"workspaces": workspace_body}}))
+        if argv[:3] == ["sheprd", "window", "list"]:
+            return RunResult(0, stdout=json.dumps(window_body))
+        if argv[:3] == ["sheprd", "worktree", "status"]:
+            return status
+        return RunResult(returncode=5)
+
+    return handler
+
+
+def prepared_publish(adapter: DeliveryAdapter, snapshot: Mapping[str, Any]) -> Any:
+    assert adapter.focus_probe(snapshot) is False
+    return adapter.publish(snapshot)
+
+
+def test_r1_verified_pr_progress_label_and_silent_launch() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HERDR_PANE_ID": "wA:pA"})
+    snapshot = snap(phase="reviewing", pr=128, reviewers=2, active_asks=["a", "b"])
+    assert progress_label(snapshot) == "Reviewing PR #128 · 2 agents"
+    handle = adapter.publish_progress(snapshot)
+    assert handle.wait() == 0
+    assert runner.launch_calls == [
+        [
+            "herdr",
+            "pane",
+            "report-metadata",
+            "--source",
+            "hd-notify",
+            "--title",
+            "Reviewing PR #128 · 2 agents",
+            "wA:pA",
+        ]
+    ]
+    assert "--sound" not in runner.launch_calls[0]
+    assert runner.launches_matching("sheprd") == []
+    assert runner.launches_matching("notify-send") == []
+    assert runner.run_calls == []
+
+
+def test_r1_missing_context_progress_never_fabricates() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HERDR_PANE_ID": "wA:pA"})
+    missing = snap(phase="reviewing", pr=None, reviewers=2, active_asks=["a", "b"])
+    assert progress_label(missing) == "Reviewing · 2 agents"
+    handle = adapter.publish_progress(missing)
+    assert handle.wait() == 0
+    assert runner.launch_calls[0][6] == "Reviewing · 2 agents"
+    assert progress_label(snap(phase="reviewing", pr=True, active_asks=["a"])) == (
+        "Reviewing · 1 agent"
+    )
+    assert progress_label(snap(phase="working")) == "Working"
+    assert "PR #" not in progress_label(snap(phase="working", pr="128"))
+    assert "PR #" not in progress_label(snap(phase="working", pr=0))
+
+
+def test_revision_r6_two_adapters_same_workspace_distinct_panes() -> None:
+    runner_a = FakeRunner(platform_handler())
+    runner_b = FakeRunner(platform_handler())
+    adapter_a = make_adapter(runner_a, env={"HERDR_PANE_ID": "wA:pA", "HERDR_WORKSPACE_ID": "wA"})
+    adapter_b = make_adapter(runner_b, env={"HERDR_PANE_ID": "wA:pB", "HERDR_WORKSPACE_ID": "wA"})
+    assert adapter_a.publish_progress(snap(session="wA:pA", phase="working")).wait() == 0
+    assert (
+        adapter_b.publish_progress(
+            snap(session="wA:pB", phase="reviewing", pr=128, active_asks=["x", "y"])
+        ).wait()
+        == 0
+    )
+    assert runner_a.launch_calls == [
+        [
+            "herdr",
+            "pane",
+            "report-metadata",
+            "--source",
+            "hd-notify",
+            "--title",
+            "Working",
+            "wA:pA",
+        ]
+    ]
+    assert runner_b.launch_calls[0][-1] == "wA:pB"
+    assert runner_b.launch_calls[0][6] == "Reviewing PR #128 · 2 agents"
+    for argv in runner_a.launch_calls + runner_b.launch_calls:
+        assert "sheprd" not in argv
+        assert "--window" not in argv
+        assert argv[:3] == ["herdr", "pane", "report-metadata"]
+    assert adapter_a.publish_progress(snap(session="wA:pA", phase="idle")).wait() == 0
+    assert runner_a.launch_calls[-1] == [
+        "herdr",
+        "pane",
+        "report-metadata",
+        "--source",
+        "hd-notify",
+        "--clear-title",
+        "wA:pA",
+    ]
+
+
+def test_revision_r6_progress_requires_own_pane() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={})
+    handle = adapter.publish_progress(snap(phase="working"))
+    assert handle.wait() != 0
+    assert handle.reason == "missing_pane"
+    assert runner.launch_calls == []
+    assert runner.run_calls == []
+
+
+def test_r2_focus_probe_exact_pane_and_active_window() -> None:
+    panes = [
+        {"pane_id": "wA:pA", "focused": True, "workspace_id": "wA"},
+        {"pane_id": "wB:pB", "focused": False, "workspace_id": "wB"},
+    ]
+    workspaces = [
+        {"workspace_id": "wA", "focused": True},
+        {"workspace_id": "wB", "focused": False},
+    ]
+    windows = [{"id": 1, "active": True, "workspace": "wA"}]
+    adapter = make_adapter(FakeRunner(platform_handler(panes, workspaces, windows)))
+    assert adapter.focus_probe(snap(session="wA:pA")) is True
+    assert adapter.focus_probe(snap(session="wB:pB")) is False
+
+
+def test_r2_focused_a_silent_away_b_one_signal_via_notify(tmp_path: Path) -> None:
+    panes = [
+        {"pane_id": "wA:pA", "focused": True, "workspace_id": "wA"},
+        {"pane_id": "wB:pB", "focused": False, "workspace_id": "wB"},
+    ]
+    workspaces = [
+        {"workspace_id": "wA", "focused": True},
+        {"workspace_id": "wB", "focused": False},
+    ]
+    windows = [{"id": 1, "active": True, "workspace": "wA"}]
+    runner = FakeRunner(platform_handler(panes, workspaces, windows))
+    adapter = make_adapter(runner)
+    env = standalone_env(tmp_path)
+    notify.start("wA:pA", env=env)
+    notify.start("wB:pB", env=env)
+    focused = notify.emit(
+        event("wA:pA", 1, "done-a", "done"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert focused["reason"] == "focused"
+    assert runner.launch_calls == []
+    away = notify.emit(
+        event("wB:pB", 1, "done-b", "done"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert away["delivered"] is True
+    assert len(runner.launches_matching("herdr", "notification", "show")) == 1
+
+
+def test_r2_visit_retains_question_until_reply(tmp_path: Path) -> None:
+    runner = FakeRunner(platform_handler(panes=[away_pane("lead-visit", "wV")]))
+    adapter = make_adapter(runner)
+    env = standalone_env(tmp_path)
+    notify.start("lead-visit", env=env)
+    first = notify.emit(
+        event("lead-visit", 1, "need-1", "needs_decision"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    attention = first["snapshot"]["attention_id"]
+    assert attention == "att-0001"
+    assert len(runner.launch_calls) == 1
+    notify.emit(event("lead-visit", 1, "visit-1", "visit"), env=env)
+    midway = notify.status("lead-visit", env=env)
+    assert midway["attention_id"] == attention
+    assert midway["visited"] is True
+    notify.emit(
+        event("lead-visit", 1, "need-2", "needs_decision"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert len(runner.launch_calls) == 1
+    done = notify.emit(
+        event("lead-visit", 1, "done-1", "done", pr=5),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert done["snapshot"]["attention_id"] == attention
+    assert len(runner.launch_calls) == 1
+    notify.emit(event("lead-visit", 1, "reply-1", "reply", attention_id=attention), env=env)
+    assert notify.status("lead-visit", env=env)["attention_id"] is None
+    notify.emit(
+        event("lead-visit", 1, "need-3", "blocked"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert len(runner.launch_calls) == 2
+    assert runner.launch_calls[-1][-1] == "request"
+
+
+def test_r2_never_focuses_or_launches_window_focus() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner)
+    assert prepared_publish(adapter, snap()).wait() == 0
+    assert len(runner.launch_calls) == 1
+    for argv in runner.run_calls + runner.launch_calls:
+        assert "focus" not in argv
+        assert argv[:2] != ["sheprd", "window"] or argv[:3] == ["sheprd", "window", "list"]
+
+
+def test_r2_ambiguous_focus_fails_closed() -> None:
+    panes = [{"pane_id": "wA:pA", "focused": True, "workspace_id": "wA"}]
+    workspaces = [{"workspace_id": "wA", "focused": True}]
+
+    def timing_out(argv: list[str]) -> RunResult:
+        if argv[:3] == ["sheprd", "window", "list"]:
+            return RunResult(returncode=None, timed_out=True)
+        return platform_handler(panes, workspaces, [])(argv)
+
+    adapter = make_adapter(FakeRunner(timing_out))
+    with pytest.raises(HdError, match="ambiguous"):
+        adapter.focus_probe(snap(session="wA:pA"))
+    assert adapter.publish(snap(session="wA:pA")).reason == "not_prepared"
+
+    missing = make_adapter(FakeRunner(platform_handler(panes=[], workspaces=[], windows=[])))
+    with pytest.raises(HdError, match="ambiguous"):
+        missing.focus_probe(snap(session="wA:pA"))
+
+    many_windows = [
+        {"id": 1, "active": True, "workspace": "wA"},
+        {"id": 2, "active": True, "workspace": "wA"},
+    ]
+    multi = make_adapter(FakeRunner(platform_handler(panes, workspaces, many_windows)))
+    with pytest.raises(HdError, match="ambiguous"):
+        multi.focus_probe(snap(session="wA:pA"))
+
+
+def test_r3_auto_no_window_one_os_attempt() -> None:
+    runner = FakeRunner(platform_handler(worktree=RunResult(returncode=5)))
+    adapter = make_adapter(runner, route="auto")
+    handle = prepared_publish(adapter, snap(pr=128))
+    assert handle.wait() == 0
+    assert runner.launch_calls == [
+        ["notify-send", "-a", "hd", "-u", "normal", "Done", "llstack · Done · PR #128"]
+    ]
+
+
+def test_r3_forced_sheprd_failure_zero_os_fallback() -> None:
+    runner = FakeRunner(platform_handler(worktree=RunResult(returncode=5)))
+    forced = make_adapter(runner, route="sheprd")
+    handle = prepared_publish(forced, snap())
+    assert handle.wait() != 0
+    assert handle.reason == "sheprd_unavailable"
+    assert runner.launch_calls == []
+    assert runner.launches_matching("notify-send") == []
+
+    failing = FakeRunner(platform_handler())
+    failing.launch_returncode = 3
+    adapter = make_adapter(failing, route="sheprd")
+    failed = prepared_publish(adapter, snap())
+    assert failed.wait() == 3
+    assert len(failing.launches_matching("herdr", "notification")) == 1
+    assert failing.launches_matching("notify-send") == []
+
+
+def test_r3_muted_route_zero_fallback_and_zero_launch() -> None:
+    for muted_payload in (
+        {"workspace": RAW_WORKSPACE, "muted": True, "host_muted": False},
+        {"workspace": RAW_WORKSPACE, "muted": False, "host_muted": True},
+    ):
+        runner = FakeRunner(
+            platform_handler(worktree=RunResult(0, stdout=json.dumps(muted_payload)))
+        )
+        adapter = make_adapter(runner, route="auto")
+        handle = prepared_publish(adapter, snap())
+        assert handle.wait() != 0
+        assert handle.reason == "muted"
+        assert runner.launch_calls == []
+        assert runner.launches_matching("notify-send") == []
+
+
+def test_r3_hd_notify_off_suppresses_all_adapter_effects() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HD_NOTIFY": "off", "HERDR_PANE_ID": "wA:pA"})
+    assert adapter.publish(snap()).reason == "muted"
+    assert adapter.publish_progress(snap(phase="working")).reason == "muted"
+    assert adapter.focus_probe(snap()) is False
+    assert runner.run_calls == []
+    assert runner.launch_calls == []
+
+
+def test_r3_ambiguous_timeout_and_malformed_status_zero_fallback() -> None:
+    timed = FakeRunner(platform_handler(worktree=RunResult(returncode=None, timed_out=True)))
+    adapter = make_adapter(timed, route="auto")
+    with pytest.raises(HdError, match="ambiguous"):
+        adapter.focus_probe(snap())
+    assert adapter.publish(snap()).reason == "not_prepared"
+    assert timed.launch_calls == []
+
+    malformed = FakeRunner(platform_handler(worktree=RunResult(0, stdout="not-json")))
+    adapter = make_adapter(malformed, route="auto")
+    with pytest.raises(HdError, match="ambiguous"):
+        adapter.focus_probe(snap())
+    assert malformed.launch_calls == []
+
+    partial = FakeRunner(
+        platform_handler(worktree=RunResult(0, stdout=json.dumps({"workspace": "llstack"})))
+    )
+    adapter = make_adapter(partial, route="auto")
+    with pytest.raises(HdError, match="ambiguous"):
+        adapter.focus_probe(snap())
+    assert partial.launch_calls == []
+
+
+def test_r3_duplicate_return_zero_additional_sounds() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner)
+    done = snap()
+    assert prepared_publish(adapter, done).wait() == 0
+    duplicate = adapter.publish(dict(done))
+    assert duplicate.wait() != 0
+    assert duplicate.reason == "not_prepared"
+    assert len(runner.launch_calls) == 1
+
+
+def test_r3_new_work_during_focus_probe_zero_stale_launches(tmp_path: Path) -> None:
+    panes = [{"pane_id": "wB:pB", "focused": False, "workspace_id": "wB"}]
+    runner = FakeRunner(platform_handler(panes=panes))
+    adapter = make_adapter(runner)
+    env = standalone_env(tmp_path)
+    notify.start("wB:pB", env=env)
+
+    def probe(snapshot: Mapping[str, Any]) -> bool:
+        notify.emit(
+            event("wB:pB", 1, "new-work", "progress", phase="working"),
+            env=env,
+        )
+        return adapter.focus_probe(snapshot)
+
+    result = notify.emit(
+        event("wB:pB", 1, "need-1", "needs_decision"),
+        env=env,
+        delivery=adapter,
+        focus_probe=probe,
+    )
+    assert result["superseded"] is True
+    assert result["delivered"] is False
+    assert runner.launch_calls == []
+    assert notify.status("wB:pB", env=env)["delivery_attempts"] == 0
+
+
+def test_r3_disabled_by_default_and_no_module_level_publish(tmp_path: Path) -> None:
+    assert getattr(delivery, "publish", None) is None
+    runner = FakeRunner(platform_handler())
+    adapter = DeliveryAdapter(runner=runner, env={"HERDR_PANE_ID": "wA:pA"}, platform="linux")
+    assert adapter.enabled is False
+    assert adapter.publish(snap()).reason == "disabled"
+    assert adapter.publish_progress(snap(phase="working")).reason == "disabled"
+    assert adapter.focus_probe(snap()) is False
+    assert runner.run_calls == []
+    assert runner.launch_calls == []
+
+    env = standalone_env(tmp_path)
+    notify.start("lead-auto", env=env)
+    result = notify.emit(event("lead-auto", 1, "done-1", "done"), env=env)
+    assert result["accepted"] is True
+    assert result["delivered"] is False
+    assert result["delivery_attempted"] is False
+    assert result["snapshot"]["delivery_attempts"] == 0
+
+
+def test_r3_bounded_runner_calls_and_invalid_config() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, timeout_s=0.25)
+    runs_before = len(runner.run_calls)
+    assert prepared_publish(adapter, snap()).wait() == 0
+    assert len(runner.run_calls) > runs_before
+    assert runner.run_timeouts
+    assert all(timeout == 0.25 for timeout in runner.run_timeouts)
+    with pytest.raises(HdError, match="route"):
+        make_adapter(FakeRunner(), route="carrier-pigeon")
+    with pytest.raises(HdError, match="timeout"):
+        make_adapter(FakeRunner(), timeout_s=0)
+    with pytest.raises(HdError, match="project"):
+        make_adapter(FakeRunner(), project="bad\nproject")
+
+
+def test_r4_sentinel_never_in_argv_storage_or_repr() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner)
+    dirty = snap(
+        pr=128,
+        detail=f"{SENTINEL}; rm -rf / $(touch /tmp/pwned)",
+        log=SENTINEL,
+        error=SENTINEL,
+        token=SENTINEL,
+        title=SENTINEL,
+    )
+    handle = prepared_publish(adapter, dirty)
+    assert handle.wait() == 0
+    argv = runner.launch_calls[0]
+    joined = " ".join(argv)
+    assert SENTINEL not in joined
+    assert RAW_WORKSPACE not in joined
+    assert "rm -rf" not in joined
+    assert "$(" not in joined
+    assert argv == [
+        "herdr",
+        "notification",
+        "show",
+        "Done",
+        "--body",
+        "llstack · Done · PR #128",
+        "--sound",
+        "done",
+    ]
+    assert SENTINEL not in repr(vars(adapter))
+    assert RAW_WORKSPACE not in repr(vars(adapter))
+    bad_pr_runner = FakeRunner(platform_handler())
+    second = make_adapter(bad_pr_runner)
+    assert prepared_publish(second, snap(pr=f"128 {SENTINEL}", revision=11)).wait() == 0
+    flat = [item for call in bad_pr_runner.launch_calls for item in call]
+    assert SENTINEL not in " ".join(flat)
+    assert RAW_WORKSPACE not in " ".join(flat)
+
+
+def test_r4_distinct_done_and_attention_signals_linux() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner)
+    assert prepared_publish(adapter, snap(phase="done")).wait() == 0
+    blocked = snap(
+        phase="blocked", attention_id="att-0001", attention_unresolved=True, pr=7, revision=8
+    )
+    assert prepared_publish(adapter, blocked).wait() == 0
+    decision = snap(
+        phase="needs_decision",
+        attention_id="att-0002",
+        attention_unresolved=True,
+        revision=9,
+    )
+    assert prepared_publish(adapter, decision).wait() == 0
+    assert runner.launch_calls[0] == [
+        "herdr",
+        "notification",
+        "show",
+        "Done",
+        "--body",
+        "llstack · Done",
+        "--sound",
+        "done",
+    ]
+    assert runner.launch_calls[1][3] == "Blocked"
+    assert runner.launch_calls[1][5] == "llstack · Blocked · PR #7"
+    assert runner.launch_calls[1][-1] == "request"
+    assert runner.launch_calls[2][3] == "Needs decision"
+    assert runner.launch_calls[2][-1] == "request"
+
+    os_runner = FakeRunner(platform_handler())
+    os_adapter = make_adapter(os_runner, route="os")
+    assert prepared_publish(os_adapter, snap(phase="blocked", attention_id="att-9")).wait() == 0
+    assert os_runner.launch_calls == [
+        ["notify-send", "-a", "hd", "-u", "critical", "Blocked", "llstack · Blocked"]
+    ]
+    assert os_runner.launches_matching("sheprd", "worktree") == []
+
+
+def test_r4_macos_deferred_no_launch() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, platform="darwin", env={"HERDR_PANE_ID": "wA:pA"})
+    assert adapter.publish(snap()).reason == "unsupported_platform"
+    assert adapter.publish_progress(snap(phase="working")).reason == "unsupported_platform"
+    assert adapter.focus_probe(snap()) is False
+    assert runner.run_calls == []
+    assert runner.launch_calls == []
+
+
+def test_seam_notify_records_receipt_once_with_adapter(tmp_path: Path) -> None:
+    runner = FakeRunner(platform_handler(panes=[away_pane("lead-seam", "wS")]))
+    adapter = make_adapter(runner)
+    env = standalone_env(tmp_path)
+    notify.start("lead-seam", env=env)
+    payload = event("lead-seam", 1, "done-1", "done", pr=42, reviewers=2)
+    result = notify.emit(payload, env=env, delivery=adapter, focus_probe=adapter.focus_probe)
+    assert result["delivered"] is True
+    assert result["snapshot"]["delivery_attempts"] == 1
+    assert notify.status("lead-seam", env=env)["delivery_eligible"] is False
+    replay = notify.emit(payload, env=env, delivery=adapter, focus_probe=adapter.focus_probe)
+    assert replay["accepted"] is False
+    assert replay["reason"] == "duplicate"
+    assert len(runner.launch_calls) == 1
+
+
+def test_revision_runs_outside_locked_launch_via_real_emit(tmp_path: Path) -> None:
+    runner = FakeRunner(platform_handler(panes=[away_pane("lead-rev", "wR")]))
+    adapter = make_adapter(runner)
+
+    class RecordingDelivery:
+        def publish(self, snapshot: dict[str, Any]) -> Any:
+            runner.phase = "publish"
+            return adapter.publish(snapshot)
+
+    def probe(snapshot: Mapping[str, Any]) -> bool:
+        runner.phase = "probe"
+        return adapter.focus_probe(snapshot)
+
+    env = standalone_env(tmp_path)
+    notify.start("lead-rev", env=env)
+    result = notify.emit(
+        event("lead-rev", 1, "done-1", "done", pr=128),
+        env=env,
+        delivery=RecordingDelivery(),
+        focus_probe=probe,
+    )
+    assert result["delivered"] is True
+    assert runner.run_calls
+    assert all(phase == "probe" for phase in runner.run_phases)
+    assert runner.launch_phases == ["publish"]
+    assert runner.launch_calls[0] == [
+        "herdr",
+        "notification",
+        "show",
+        "Done",
+        "--body",
+        "llstack · Done · PR #128",
+        "--sound",
+        "done",
+    ]
+
+
+def test_revision_stale_preparation_cannot_be_used_for_newer_revision() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner)
+    stale = snap(revision=7)
+    newer = snap(revision=8)
+    assert adapter.focus_probe(stale) is False
+    runs_after_probe = len(runner.run_calls)
+    rejected = adapter.publish(newer)
+    assert rejected.wait() != 0
+    assert rejected.reason == "not_prepared"
+    assert len(runner.run_calls) == runs_after_probe
+    assert runner.launch_calls == []
+    assert adapter.publish(stale).reason == "not_prepared"
+    assert runner.launch_calls == []
+    assert adapter.focus_probe(stale) is False
+    assert adapter.publish(stale).wait() == 0
+    assert len(runner.launch_calls) == 1
+    assert adapter.publish(stale).reason == "not_prepared"
+    assert len(runner.launch_calls) == 1
+
+
+def test_revision_disabled_probe_does_not_mark_focused_via_real_emit(tmp_path: Path) -> None:
+    panes = [{"pane_id": "lead-dis", "focused": True, "workspace_id": "wD"}]
+    workspaces = [{"workspace_id": "wD", "focused": True}]
+    windows = [{"id": 1, "active": True, "workspace": "wD"}]
+    runner = FakeRunner(platform_handler(panes, workspaces, windows))
+    adapter = DeliveryAdapter(runner=runner, env={}, platform="linux", project="llstack")
+    assert adapter.focus_probe(snap(session="lead-dis")) is False
+    assert runner.run_calls == []
+    env = standalone_env(tmp_path)
+    notify.start("lead-dis", env=env)
+    result = notify.emit(
+        event("lead-dis", 1, "done-1", "done"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert result["reason"] == "delivery_failed"
+    assert result["delivered"] is False
+    assert result["snapshot"]["unread"] is True
+    assert runner.launch_calls == []
+
+
+def test_revision_auto_definite_unavailable_fallback_via_real_emit(tmp_path: Path) -> None:
+    runner = FakeRunner(
+        platform_handler(
+            panes=[away_pane("lead-auto5", "wA5")],
+            worktree=RunResult(returncode=5),
+        )
+    )
+    adapter = make_adapter(runner, route="auto")
+    env = standalone_env(tmp_path)
+    notify.start("lead-auto5", env=env)
+    result = notify.emit(
+        event("lead-auto5", 1, "done-1", "done", pr=128),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert result["delivered"] is True
+    assert runner.launch_calls == [
+        ["notify-send", "-a", "hd", "-u", "normal", "Done", "llstack · Done · PR #128"]
+    ]
+    assert runner.launches_matching("herdr", "notification") == []
+
+
+def test_revision_no_raw_workspace_contents_in_signal() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, project="trusted-proj")
+    assert prepared_publish(adapter, snap(pr=9)).wait() == 0
+    joined = " ".join(item for call in runner.launch_calls for item in call)
+    assert RAW_WORKSPACE not in joined
+    assert "trusted-proj" in joined
+    assert RAW_WORKSPACE not in repr(vars(adapter))
