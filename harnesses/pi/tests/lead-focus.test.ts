@@ -359,4 +359,93 @@ describe("lead-notify foot focus", () => {
 			}
 		}
 	});
+
+	test("F1 pending A visit cannot overwrite B after restart", async () => {
+		const hdResult = (generation: number, snapshot: Record<string, unknown>) => ({ status: 0, stdout: JSON.stringify({ accepted: true, generation, snapshot }) });
+		let starts = 0;
+		let resolveVisit: (value: ReturnType<typeof hdResult>) => void = () => {};
+		const visitPromise = new Promise<ReturnType<typeof hdResult>>((resolve) => { resolveVisit = resolve; });
+		const kinds: string[] = [];
+		const { api, input, entries } = installFoot({
+			hdPath: "/fake/hd",
+			runHd: (_path: string, event: Record<string, unknown>) => {
+				const ev = event as Record<string, any>;
+				kinds.push(String(ev.kind));
+				if (ev.kind === "start") {
+					starts++;
+					return starts === 1
+						? hdResult(1, { generation: 1, attention_id: "att-a", phase: "needs_decision", unread: true, visited: false })
+						: hdResult(2, { generation: 2, attention_id: "att-b", phase: "needs_decision", unread: true, visited: false });
+				}
+				if (ev.kind === "visit") return visitPromise;
+				return hdResult(1, { generation: 1, attention_id: null, phase: "idle", unread: false, visited: false });
+			},
+		}, []);
+		const ctxA = makeCtx(entries, { sessionId: "sess-a" });
+		const ctxB = makeCtx(entries, { sessionId: "sess-b" });
+		await api.emit("session_start", {}, ctxA);
+		input.emit("\u001b[I");
+		expect(kinds.filter((k) => k === "visit").length).toBe(1);
+		await api.emit("session_shutdown", {}, ctxA);
+		await api.emit("session_start", {}, ctxB);
+		expect(input.count).toBe(1);
+		expect(lastState(entries)?.session).toBe("sess-b");
+		expect(lastState(entries)?.generation).toBe(2);
+		expect(lastState(entries)?.unread).toBe(true);
+		resolveVisit(hdResult(1, { generation: 1, attention_id: "att-a", phase: "needs_decision", unread: false, visited: true }));
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(lastState(entries)?.session).toBe("sess-b");
+		expect(lastState(entries)?.generation).toBe(2);
+		expect(lastState(entries)?.unread).toBe(true);
+		expect(kinds.filter((k) => k === "visit").length).toBe(1);
+	});
+
+	test("F2 focus in during pending hd done reconciles once after done", async () => {
+		const hdResult = (generation: number, snapshot: Record<string, unknown>) => ({ status: 0, stdout: JSON.stringify({ accepted: true, generation, snapshot }) });
+		let resolveDone: (value: ReturnType<typeof hdResult>) => void = () => {};
+		const donePromise = new Promise<ReturnType<typeof hdResult>>((resolve) => { resolveDone = resolve; });
+		const kinds: string[] = [];
+		const { api, input, entries } = installFoot({
+			hdPath: "/fake/hd",
+			runHd: (_path: string, event: Record<string, unknown>) => {
+				const ev = event as Record<string, any>;
+				kinds.push(String(ev.kind));
+				if (ev.kind === "done") return donePromise;
+				if (ev.kind === "visit") return hdResult(1, { generation: 1, attention_id: null, phase: "visit", unread: false, visited: true });
+				return hdResult(1, { generation: 1, attention_id: null, phase: "idle", unread: false, visited: false });
+			},
+		}, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		input.emit("\u001b[O");
+		await api.emit("input", { text: "owner reply", source: "interactive" }, ctx);
+		await api.emit("before_agent_start", { prompt: "owner reply" }, ctx);
+		await api.emit("agent_start", {}, ctx);
+		await api.emit("message_end", assistantMsg("Finished."), ctx);
+		const settling = api.emit("agent_settled", {}, ctx);
+		expect(kinds).toEqual(["start", "done"]);
+		input.emit("\u001b[I");
+		input.emit("\u001b[O");
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(kinds.filter((k) => k === "visit").length).toBe(0);
+		resolveDone(hdResult(1, { generation: 1, attention_id: null, phase: "done", unread: true, visited: false }));
+		await settling;
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(kinds).toEqual(["start", "done", "visit"]);
+		expect(lastState(entries)?.unread).toBe(false);
+		input.emit("\u001b[I");
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(kinds.filter((k) => k === "visit").length).toBe(1);
+		expect(lastState(entries)?.unread).toBe(false);
+	});
+
+	test("F3 freebsd foot dependency ignored uses away fallback", async () => {
+		const { api, launches, input, output, entries } = installFoot({ platform: "freebsd" }, []);
+		const ctx = makeCtx(entries);
+		await api.emit("session_start", {}, ctx);
+		expect(input.onCalls).toBe(0);
+		expect(output.writes).toEqual([]);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(1);
+	});
 });
