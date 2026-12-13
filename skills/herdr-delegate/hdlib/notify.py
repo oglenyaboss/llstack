@@ -966,6 +966,13 @@ def cmd_notify(
         raise HdError("notify event is not valid JSON") from None
     if not isinstance(value, dict):
         raise HdError("notify event must be a JSON object")
+    from . import delivery as delivery_module
+
+    adapter = delivery_module.create_delivery_adapter(env=env)
+    if adapter.enabled:
+        return emit(
+            value, env=env, client=client, delivery=adapter, focus_probe=adapter.focus_probe
+        )
     return emit(value, env=env, client=client)
 
 

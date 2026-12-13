@@ -149,7 +149,25 @@ def _notify_emit(event: Mapping[str, Any]) -> dict[str, Any] | None:
         result = notify_module.emit(event, delivery=False)
     except Exception:
         return None
-    return result if isinstance(result, dict) else None
+    if not isinstance(result, dict):
+        return None
+    if (
+        result.get("accepted") is True
+        and event.get("source") == "lead"
+        and event.get("kind") in ("progress", "close")
+    ):
+        snapshot = result.get("snapshot")
+        if isinstance(snapshot, Mapping):
+            try:
+                from . import delivery as delivery_module
+
+                adapter = delivery_module.create_delivery_adapter()
+                if adapter.enabled:
+                    handle = adapter.publish_progress(snapshot)
+                    handle.wait(10.0)
+            except Exception:
+                pass
+    return result
 
 
 def _notify_stored_generation(name: str) -> int | None:

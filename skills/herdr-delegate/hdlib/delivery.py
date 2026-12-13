@@ -589,3 +589,10 @@ class DeliveryAdapter:
             return self._launch(argv)
         except Exception:
             return _StaticHandle(1, "launch_failed")
+
+
+def create_delivery_adapter(
+    *,
+    env: Mapping[str, str] | None = None,
+) -> DeliveryAdapter:
+    return DeliveryAdapter(env=env)
