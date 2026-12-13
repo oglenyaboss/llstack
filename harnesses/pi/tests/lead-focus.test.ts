@@ -192,6 +192,24 @@ function lastState(entries: Array<Record<string, any>>) {
 	return null;
 }
 
+function makeOmarchyHelper(opts: { fail?: boolean } = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "lead-omarchy-"));
+	const recordPath = join(dir, "argv.txt");
+	const helperPath = join(dir, "omarchy.py");
+	writeFileSync(recordPath, "");
+	const lines = [
+		"import sys",
+		`with open(${JSON.stringify(recordPath)}, "a", encoding="utf-8") as fh: fh.write("\\n".join(sys.argv[1:]) + "\\n---\\n")`,
+	];
+	if (opts.fail) lines.push("raise SystemExit(3)");
+	writeFileSync(helperPath, lines.join("\n") + "\n");
+	return { dir, recordPath, helperPath };
+}
+
+function readOmarchyRecord(recordPath: string): string {
+	return readFileSync(recordPath, "utf8");
+}
+
 describe("lead-notify foot focus", () => {
 	test("R1 unknown and nonfocus data suppress launches", async () => {
 		const { api, launches, input, output, entries } = installFoot({}, []);
@@ -604,5 +622,165 @@ describe("lead-notify foot focus", () => {
 		expect(parentAfter).toBe("away");
 		expect(records.map((r) => r.event.kind)).toEqual(["start", "done"]);
 		expect(records.map((r) => r.hint)).toEqual(["__ABSENT__", "__ABSENT__"]);
+	});
+
+	test("R2 plain omarchy unknown/focused then away done calls helper once with safe normal argv", async () => {
+		const { dir, recordPath, helperPath } = makeOmarchyHelper();
+		try {
+			const { api, launches, input, entries } = installFoot(
+				{ launch: undefined, launchNotify: undefined, omarchyHelper: helperPath },
+				[],
+			);
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Finished. RAW-REPLY-SENTINEL");
+			expect(readOmarchyRecord(recordPath)).toBe("");
+			input.emit("\u001b[I");
+			await replyRun(api, ctx, "Finished. RAW-REPLY-SENTINEL");
+			expect(readOmarchyRecord(recordPath)).toBe("");
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Finished. RAW-REPLY-SENTINEL");
+			const record = readOmarchyRecord(recordPath);
+			expect(record.split("\n---\n").filter(Boolean)).toEqual([
+				["notify-send", "-a", "hd", "-u", "normal", "Done", "myproj · Done"].join("\n"),
+			]);
+			expect(record).not.toContain("RAW-REPLY-SENTINEL");
+			expect(record).not.toContain("owner reply");
+			expect(launches).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("R2 plain omarchy relative helper path never calls helper", async () => {
+		const { dir, recordPath } = makeOmarchyHelper();
+		const previousCwd = process.cwd();
+		try {
+			process.chdir(dir);
+			const { api, launches, input, entries } = installFoot(
+				{ launch: undefined, launchNotify: undefined, omarchyHelper: "omarchy.py" },
+				[],
+			);
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Finished.");
+			expect(readOmarchyRecord(recordPath)).toBe("");
+			expect(launches).toEqual([]);
+		} finally {
+			process.chdir(previousCwd);
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("R2 plain omarchy injected launcher wins and helper not called", async () => {
+		const { dir, recordPath, helperPath } = makeOmarchyHelper();
+		try {
+			const { api, launches, input, entries } = installFoot({ omarchyHelper: helperPath }, []);
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Finished.");
+			expect(launches).toEqual([
+				["notify-send", "-a", "hd", "-u", "normal", "Done", "myproj · Done"],
+			]);
+			expect(readOmarchyRecord(recordPath)).toBe("");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("R2 plain omarchy injected launchNotify wins and helper not called", async () => {
+		const { dir, recordPath, helperPath } = makeOmarchyHelper();
+		const notifyLaunches: string[][] = [];
+		try {
+			const { api, launches, input, entries } = installFoot(
+				{
+					launch: undefined,
+					launchNotify: (argv: string[]) => { notifyLaunches.push([...argv]); },
+					omarchyHelper: helperPath,
+				},
+				[],
+			);
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Finished.");
+			expect(notifyLaunches).toEqual([
+				["notify-send", "-a", "hd", "-u", "normal", "Done", "myproj · Done"],
+			]);
+			expect(launches).toEqual([]);
+			expect(readOmarchyRecord(recordPath)).toBe("");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("R2 plain omarchy hd success remains authority and helper not called", async () => {
+		const { dir, recordPath, helperPath } = makeOmarchyHelper();
+		try {
+			const { api, launches, hdEvents, input, entries } = installFootHd(
+				{ launch: undefined, launchNotify: undefined, omarchyHelper: helperPath },
+				[],
+			);
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Finished.");
+			expect(hdEvents.filter((e: any) => e.event.kind === "done").length).toBe(1);
+			expect(launches).toEqual([]);
+			expect(readOmarchyRecord(recordPath)).toBe("");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("R2 plain omarchy noneligible cases never call helper", async () => {
+		const cases: Array<{ name: string; deps: Record<string, unknown> }> = [
+			{ name: "darwin", deps: { platform: "darwin" } },
+			{ name: "freebsd", deps: { platform: "freebsd" } },
+			{ name: "sheprd-route", deps: { route: "sheprd" } },
+			{ name: "focusProbe", deps: { focusProbe: () => false } },
+			{ name: "muted", deps: { env: { HD_NOTIFY: "off" } } },
+			{ name: "herdr", deps: { env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" } } },
+			{ name: "worker", deps: { env: { HD_WORKER: "1" } } },
+		];
+		for (const c of cases) {
+			const { dir, recordPath, helperPath } = makeOmarchyHelper();
+			try {
+				const { api, launches, input, entries } = installFoot(
+					{ launch: undefined, launchNotify: undefined, omarchyHelper: helperPath, ...c.deps },
+					[],
+				);
+				const ctx = makeCtx(entries);
+				await api.emit("session_start", {}, ctx);
+				input.emit("\u001b[O");
+				await replyRun(api, ctx, "Finished.");
+				expect([c.name, readOmarchyRecord(recordPath)]).toEqual([c.name, ""]);
+				expect(launches).toEqual([]);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	test("R2 plain omarchy helper failure is swallowed with no retry", async () => {
+		const { dir, recordPath, helperPath } = makeOmarchyHelper({ fail: true });
+		try {
+			const { api, launches, input, entries } = installFoot(
+				{ launch: undefined, launchNotify: undefined, omarchyHelper: helperPath },
+				[],
+			);
+			const ctx = makeCtx(entries);
+			await api.emit("session_start", {}, ctx);
+			input.emit("\u001b[O");
+			await replyRun(api, ctx, "Finished.");
+			const record = readOmarchyRecord(recordPath);
+			expect(record.split("\n---\n").filter(Boolean).length).toBe(1);
+			expect(record).toContain("Done");
+			expect(launches).toEqual([]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

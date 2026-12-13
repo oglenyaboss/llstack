@@ -8,6 +8,7 @@ import sys
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from . import env as environment
@@ -269,6 +270,7 @@ class DeliveryAdapter:
         runner: Runner | None = None,
         env: Mapping[str, str] | None = None,
         platform: str | None = None,
+        plain_omarchy: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         launch_wait_timeout_s: float = LAUNCH_WAIT_TIMEOUT_S,
     ) -> None:
@@ -295,6 +297,8 @@ class DeliveryAdapter:
         self._project = _trusted_project(project)
         self._env = dict(env) if env is not None else None
         self._platform = (platform or sys.platform).lower()
+        self._plain_omarchy = bool(plain_omarchy)
+        self._omarchy_helper = str(Path(__file__).with_name("omarchy.py").resolve())
         self._timeout_s = float(timeout_s)
         self._runner: Runner = (
             runner
@@ -519,7 +523,12 @@ class DeliveryAdapter:
                     outcome = "os"
                 elif hint == "away":
                     focused = False
-                    outcome = "unavailable" if self._route == "sheprd" else "os"
+                    if self._route == "sheprd":
+                        outcome = "unavailable"
+                    elif self._plain_omarchy:
+                        outcome = "omarchy"
+                    else:
+                        outcome = "os"
                 else:
                     raise HdError("focus probe ambiguous")
             else:
@@ -565,7 +574,14 @@ class DeliveryAdapter:
             return _StaticHandle(1, "muted")
         if outcome == "unavailable":
             return _StaticHandle(1, "sheprd_unavailable")
-        if outcome == "os":
+        if outcome == "omarchy":
+            argv = [
+                sys.executable,
+                "-I",
+                self._omarchy_helper,
+                *self._os_argv(snapshot, state, request),
+            ]
+        elif outcome == "os":
             argv = self._os_argv(snapshot, state, request)
         else:
             argv = [
