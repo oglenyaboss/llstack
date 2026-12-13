@@ -12,6 +12,11 @@ export const STATE_CUSTOM_TYPE = "lead-notify-state";
 export type HandbackKind = "done" | "needs_decision" | "blocked";
 type AttentionKind = "needs_decision" | "blocked";
 
+export interface FootFocusStreams {
+	input: Pick<NodeJS.ReadStream, "on" | "removeListener">;
+	output: Pick<NodeJS.WriteStream, "write">;
+}
+
 export interface HdRunResult {
 	status?: number | null;
 	stdout?: string;
@@ -50,6 +55,7 @@ export interface LeadNotifyDeps {
 	launch?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	launchNotify?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	focusProbe?: (snapshot: LeadNotifySnapshot) => boolean;
+	footFocus?: FootFocusStreams;
 	worktreeStatus?: (argv: string[]) => WorktreeStatusResult;
 	route?: "auto" | "sheprd" | "os";
 	platform?: string;
@@ -306,6 +312,13 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 		let interrupted = false;
 		let finalText = "";
 		let explicitIntent: AttentionKind | null = null;
+		type FocusState = "focused" | "away" | "unknown";
+		let footFocusState: FocusState = "unknown";
+		let footHandler: ((data: unknown) => void) | null = null;
+		let lifecycleEpoch = 0;
+		let footEligible = false;
+		let publishPending = false;
+		let footVisitDeferred = false;
 
 		const platform = () => (deps.platform ?? process.platform ?? "").toLowerCase();
 		const routePref = deps.route ?? "auto";
@@ -394,7 +407,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			return hdPath;
 		}
 
-		type HdOutcome = "ok" | "unavailable" | "rejected" | "ambiguous" | "malformed";
+		type HdOutcome = "ok" | "unavailable" | "rejected" | "ambiguous" | "malformed" | "stale";
 		function applySnapshot(parsed: Record<string, unknown>): void {
 			const st = ensureState();
 			if (typeof parsed.generation === "number" && parsed.generation >= 1) st.generation = parsed.generation;
@@ -416,6 +429,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 		}
 		async function sendHd(kind: string, extra: Record<string, unknown> = {}): Promise<HdOutcome> {
 			const st = ensureState();
+			const epoch = lifecycleEpoch;
 			const path = resolveHdPath();
 			if (!path) return "unavailable";
 			if (kind !== "start" && st.generation == null) return "malformed";
@@ -427,11 +441,13 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			try {
 				raw = deps.runHd ? await deps.runHd(path, event) : defaultRunHd(path, event);
 			} catch (error) {
+				if (epoch !== lifecycleEpoch) return "stale";
 				const rec = asRecord(error) ?? {};
 				const code = typeof rec.code === "string" ? rec.code : "";
 				if (code === "ENOENT" || code === "ENOTDIR") { hdPath = null; return "unavailable"; }
 				return "ambiguous";
 			}
+			if (epoch !== lifecycleEpoch) return "stale";
 			const result: HdRunResult = raw ?? {};
 			if (result.timedOut || result.status === 124) return "ambiguous";
 			if (result.errorCode === "ENOENT" || result.errorCode === "ENOTDIR") { hdPath = null; return "unavailable"; }
@@ -447,9 +463,11 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			return "ok";
 		}
 
-		type FocusState = "focused" | "away" | "unknown";
 		function focusedNow(kind: string): FocusState {
-			if (!deps.focusProbe) return "away";
+			if (!deps.focusProbe) {
+				if (deps.footFocus && footEligible) return footFocusState;
+				return "away";
+			}
 			try {
 				const value: unknown = deps.focusProbe(snapshotFor(kind));
 				if (value === true) return "focused";
@@ -457,6 +475,72 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 				return "unknown";
 			} catch { return "unknown"; }
 		}
+
+		function classifyFootData(data: unknown): FocusState | null {
+			if (typeof data === "string") {
+				if (data === "\u001b[I") return "focused";
+				if (data === "\u001b[O") return "away";
+				return null;
+			}
+			if (data instanceof Uint8Array) {
+				if (data.length !== 3 || data[0] !== 0x1b || data[1] !== 0x5b) return null;
+				if (data[2] === 0x49) return "focused";
+				if (data[2] === 0x4f) return "away";
+				return null;
+			}
+			return null;
+		}
+
+		function detachFootFocus(): void {
+			lifecycleEpoch += 1;
+			const handler = footHandler;
+			footHandler = null;
+			footFocusState = "unknown";
+			publishPending = false;
+			footVisitDeferred = false;
+			if (!handler || !deps.footFocus) return;
+			try { deps.footFocus.input.removeListener("data", handler); } catch {}
+		}
+
+		function footFocusEligible(ctx?: ExtensionContext): boolean {
+			if (!deps.footFocus || deps.focusProbe || worker) return false;
+			if (initialMode !== undefined && initialMode !== "tui") return false;
+			if (ctx?.mode !== "tui") return false;
+			if (platform() !== "linux") return false;
+			if (env.HERDR_ENV === "1" || !!env.HERDR_PANE_ID) return false;
+			if (isMuted(env)) return false;
+			return true;
+		}
+
+		function attachFootFocus(ctx: ExtensionContext | undefined, generation: number): void {
+			if (generation !== lifecycleEpoch || !footFocusEligible(ctx)) return;
+			const footFocus = deps.footFocus;
+			if (!footFocus) return;
+			let attaching = true;
+			const handler = (data: unknown): void => {
+				try {
+					if (footHandler !== handler) return;
+					const next = classifyFootData(data);
+					if (!next) return;
+					footFocusState = next;
+					if (next !== "focused" || attaching) return;
+					if (publishPending) { footVisitDeferred = true; return; }
+					if (!state?.unread) return;
+					void forwardVisit().catch(() => {});
+				} catch {}
+			};
+			footHandler = handler;
+			footFocusState = "unknown";
+			try {
+				footFocus.input.on("data", handler);
+				footFocus.output.write("\u001b[?1004h");
+			} catch {
+				detachFootFocus();
+			} finally {
+				attaching = false;
+			}
+		}
+
 		function resolveStandaloneRoute(): "os" | "sheprd" | null {
 			if (env.HERDR_ENV !== "1") return routePref === "sheprd" ? "sheprd" : "os";
 			const probe = deps.worktreeStatus;
@@ -482,7 +566,9 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const st = ensureState();
 			st.visited = true;
 			st.unread = false;
-			if (resolveHdPath() && st.generation != null) await sendHd("visit");
+			if (resolveHdPath() && st.generation != null) {
+				if ((await sendHd("visit")) === "stale") return;
+			}
 			persist();
 		}
 
@@ -552,7 +638,9 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			st.attention = null;
 			st.unread = false;
 			st.visited = false;
-			if (resolveHdPath() && st.generation != null) await sendHd("reply", attId ? { attention_id: attId } : {});
+			if (resolveHdPath() && st.generation != null) {
+				if ((await sendHd("reply", attId ? { attention_id: attId } : {})) === "stale") return;
+			}
 			persist();
 		}
 
@@ -561,7 +649,9 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			if (wakeForwarded) return;
 			wakeForwarded = true;
 			st.visited = false;
-			if (resolveHdPath() && st.generation != null) await sendHd("wake");
+			if (resolveHdPath() && st.generation != null) {
+				if ((await sendHd("wake")) === "stale") return;
+			}
 			persist();
 		}
 
@@ -582,6 +672,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 		}
 
 		async function publish(kind: HandbackKind, focusState: FocusState): Promise<void> {
+			const epoch = lifecycleEpoch;
 			const st = ensureState();
 			const prior = { attention: st.attention ? { ...st.attention } : null, unread: st.unread, visited: st.visited };
 			if (kind === "done") {
@@ -594,32 +685,51 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			}
 			st.visited = false;
 			const attId = st.attention?.id;
-			if (resolveHdPath()) {
-				const outcome = await sendHd(kind, kind !== "done" && attId ? { attention_id: attId } : {});
-				if (outcome === "ok") {
-					if (focusState === "focused") await forwardVisit();
-					else persist();
-					return;
+			let fallbackFocus = focusState;
+			try {
+				if (resolveHdPath()) {
+					publishPending = true;
+					const outcome = await sendHd(kind, kind !== "done" && attId ? { attention_id: attId } : {});
+					if (epoch === lifecycleEpoch) publishPending = false;
+					if (outcome === "stale" || epoch !== lifecycleEpoch) return;
+					if (outcome === "ok") {
+						if (focusState === "focused") await forwardVisit();
+						else persist();
+						if (epoch === lifecycleEpoch && footVisitDeferred && state?.unread) await forwardVisit();
+						return;
+					}
+					if (outcome !== "unavailable") {
+						st.attention = prior.attention;
+						st.unread = prior.unread;
+						st.visited = prior.visited;
+						persist();
+						if (epoch === lifecycleEpoch && footVisitDeferred && prior.unread) await forwardVisit();
+						return;
+					}
+					if (footVisitDeferred || focusState === "focused") fallbackFocus = "focused";
+					footVisitDeferred = false;
 				}
-				if (outcome !== "unavailable") {
-					st.attention = prior.attention;
-					st.unread = prior.unread;
-					st.visited = prior.visited;
+				if (fallbackFocus === "focused") {
+					await publishStandalone(kind, "focused");
+					if (epoch !== lifecycleEpoch) return;
+					st.visited = true;
+					st.unread = false;
 					persist();
 					return;
 				}
+				await publishStandalone(kind, fallbackFocus);
+			} finally {
+				if (epoch === lifecycleEpoch) {
+					publishPending = false;
+					footVisitDeferred = false;
+				}
 			}
-			if (focusState === "focused") {
-				await publishStandalone(kind, "focused");
-				st.visited = true;
-				st.unread = false;
-				persist();
-				return;
-			}
-			await publishStandalone(kind, focusState);
 		}
 
 		pi.on("session_start", async (_event, ctx) => {
+			detachFootFocus();
+			const generation = lifecycleEpoch;
+			footEligible = footFocusEligible(ctx);
 			const mode = (ctx as ExtensionContext | undefined)?.mode;
 			if (worker || (initialMode !== undefined && initialMode !== "tui") || (mode !== undefined && mode !== null && mode !== "tui")) {
 				sessionGated = true;
@@ -631,12 +741,17 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			restore(ctx);
 			const st = state as PersistedState;
 			if (resolveHdPath()) {
-				await sendHd("start");
+				if ((await sendHd("start")) === "stale") return;
 				persist();
 			}
+			attachFootFocus(ctx, generation);
 			if (focusedNow("visit") === "focused" && (st.attention || st.unread)) {
 				await forwardVisit();
 			}
+		});
+
+		pi.on("session_shutdown", async () => {
+			detachFootFocus();
 		});
 
 		pi.on("input", async (event, ctx) => {
