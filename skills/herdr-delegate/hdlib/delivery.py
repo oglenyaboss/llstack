@@ -5,6 +5,7 @@ import math
 import subprocess
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -16,6 +17,7 @@ DEFAULT_TIMEOUT_S = 5.0
 LAUNCH_WAIT_TIMEOUT_S = 10.0
 MAX_PR = 999_999_999
 MAX_COUNT = 1_000_000
+MAX_PREPARED = 64
 
 PHASE_LABELS = {
     "working": "Working",
@@ -163,11 +165,31 @@ def _pr_detail(snapshot: Mapping[str, Any]) -> str:
     return f"PR #{pr}" if pr is not None else ""
 
 
+def _round_detail(snapshot: Mapping[str, Any], phase: str) -> str:
+    if phase != "reworking":
+        return ""
+    asks = snapshot.get("asks")
+    if not isinstance(asks, list):
+        return ""
+    reworking = [ask for ask in asks if isinstance(ask, dict) and ask.get("phase") == "reworking"]
+    if len(reworking) != 1:
+        return ""
+    ask = reworking[0]
+    round_no = _positive_int(ask.get("rework_round"), MAX_COUNT)
+    limit = _positive_int(ask.get("rework_limit"), MAX_COUNT)
+    if round_no is None or limit is None or round_no > limit:
+        return ""
+    return f"{round_no}/{limit}"
+
+
 def progress_label(snapshot: Mapping[str, Any]) -> str:
     if not isinstance(snapshot, Mapping):
         return PHASE_LABELS["working"]
     phase = _phase_of(snapshot)
     label = PHASE_LABELS[phase] if phase else PHASE_LABELS["working"]
+    round_detail = _round_detail(snapshot, phase)
+    if round_detail:
+        label = f"{label} · {round_detail}"
     detail = _pr_detail(snapshot)
     if detail:
         label = f"{label} {detail}"
@@ -271,7 +293,7 @@ class DeliveryAdapter:
             else SubprocessRunner(env=self._env, wait_timeout_s=float(launch_wait_timeout_s))
         )
         self._lock = threading.Lock()
-        self._prepared: tuple[tuple[str, int, int], str] | None = None
+        self._prepared: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 
     @property
     def enabled(self) -> bool:
@@ -300,9 +322,11 @@ class DeliveryAdapter:
             return "unsupported_platform"
         return None
 
-    def _clear_prepared(self) -> None:
+    def _discard_prepared(self, key: tuple[str, int, int] | None) -> None:
+        if key is None:
+            return
         with self._lock:
-            self._prepared = None
+            self._prepared.pop(key, None)
 
     def _run(self, argv: Sequence[str]) -> RunResult:
         raw = self._runner.run(list(argv), timeout=self._timeout_s)
@@ -321,7 +345,7 @@ class DeliveryAdapter:
     def _launch(self, argv: Sequence[str]) -> Any:
         raw = self._runner.launch(list(argv))
         if raw is None:
-            return _StaticHandle(0)
+            return _StaticHandle(1, "launch_failed")
         if isinstance(raw, int) and not isinstance(raw, bool):
             return _StaticHandle(raw)
         if callable(getattr(raw, "wait", None)):
@@ -348,8 +372,6 @@ class DeliveryAdapter:
         ]
 
     def _route_outcome(self) -> str:
-        if self._route == "os":
-            return "os"
         try:
             result = self._run(["sheprd", "worktree", "status", "--json"])
         except Exception:
@@ -357,7 +379,9 @@ class DeliveryAdapter:
         if result.timed_out:
             raise HdError("focus probe ambiguous")
         if result.returncode in SHEPRD_DEFINITE_UNAVAILABLE:
-            return "os" if self._route == "auto" else "unavailable"
+            if self._route == "sheprd":
+                return "unavailable"
+            return "os"
         if result.returncode != 0:
             raise HdError("focus probe ambiguous")
         payload = _json_value(result.stdout)
@@ -369,7 +393,7 @@ class DeliveryAdapter:
             raise HdError("focus probe ambiguous")
         if muted or host_muted:
             return "muted"
-        return "sheprd"
+        return "os" if self._route == "os" else "sheprd"
 
     def _probe_run(self, argv: Sequence[str]) -> RunResult:
         try:
@@ -427,7 +451,11 @@ class DeliveryAdapter:
             window_result = self._run(["sheprd", "window", "list", "--json"])
         except Exception:
             raise HdError("focus probe ambiguous") from None
-        if window_result.timed_out or window_result.returncode != 0:
+        if window_result.timed_out:
+            raise HdError("focus probe ambiguous")
+        if window_result.returncode in SHEPRD_DEFINITE_UNAVAILABLE:
+            return False
+        if window_result.returncode != 0:
             raise HdError("focus probe ambiguous")
         windows = _windows_from(window_result.stdout)
         if windows is None:
@@ -451,11 +479,11 @@ class DeliveryAdapter:
         return active_workspace == workspace_id
 
     def focus_probe(self, snapshot: Mapping[str, Any]) -> bool:
+        key = _prep_key(snapshot) if isinstance(snapshot, Mapping) else None
         if not isinstance(snapshot, Mapping):
-            self._clear_prepared()
             raise HdError("focus probe ambiguous")
         if self._inactive_reason() is not None:
-            self._clear_prepared()
+            self._discard_prepared(key)
             return False
         session = snapshot.get("session")
         if (
@@ -465,17 +493,20 @@ class DeliveryAdapter:
             or session.strip() != session
             or any(ord(char) < 32 or ord(char) == 127 for char in session)
         ):
-            self._clear_prepared()
+            self._discard_prepared(key)
             raise HdError("focus probe ambiguous")
         try:
             focused = self._focused(session)
             outcome = self._route_outcome()
         except HdError:
-            self._clear_prepared()
+            self._discard_prepared(key)
             raise
-        key = _prep_key(snapshot)
-        with self._lock:
-            self._prepared = (key, outcome) if key is not None else None
+        if key is not None:
+            with self._lock:
+                self._prepared[key] = outcome
+                self._prepared.move_to_end(key)
+                while len(self._prepared) > MAX_PREPARED:
+                    self._prepared.popitem(last=False)
         return focused
 
     def publish(self, snapshot: Mapping[str, Any]) -> Any:
@@ -493,11 +524,9 @@ class DeliveryAdapter:
         if key is None:
             return _StaticHandle(1, "not_prepared")
         with self._lock:
-            prepared = self._prepared
-            self._prepared = None
-        if prepared is None or prepared[0] != key:
+            outcome = self._prepared.pop(key, None)
+        if outcome is None:
             return _StaticHandle(1, "not_prepared")
-        outcome = prepared[1]
         if outcome == "muted":
             return _StaticHandle(1, "muted")
         if outcome == "unavailable":

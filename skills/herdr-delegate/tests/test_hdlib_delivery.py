@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from hdlib import delivery, notify
+from hdlib.delivery import MAX_COUNT as MAX_COUNT_VALUE
 from hdlib.delivery import DeliveryAdapter, RunResult, progress_label
 from hdlib.errors import HdError
 
@@ -678,9 +679,6 @@ def test_revision_stale_preparation_cannot_be_used_for_newer_revision() -> None:
     assert rejected.reason == "not_prepared"
     assert len(runner.run_calls) == runs_after_probe
     assert runner.launch_calls == []
-    assert adapter.publish(stale).reason == "not_prepared"
-    assert runner.launch_calls == []
-    assert adapter.focus_probe(stale) is False
     assert adapter.publish(stale).wait() == 0
     assert len(runner.launch_calls) == 1
     assert adapter.publish(stale).reason == "not_prepared"
@@ -732,6 +730,125 @@ def test_revision_auto_definite_unavailable_fallback_via_real_emit(tmp_path: Pat
     assert runner.launches_matching("herdr", "notification") == []
 
 
+def reworking_ask(round_value: Any = 1, limit_value: Any = 2, **extra: Any) -> dict[str, Any]:
+    ask: dict[str, Any] = {
+        "ask_id": "a",
+        "phase": "reworking",
+        "generation": 1,
+        "origin_generation": 1,
+        "rework_round": round_value,
+        "rework_limit": limit_value,
+    }
+    ask.update(extra)
+    return ask
+
+
+def test_round_valid_fraction_starts_label_and_retains_agent_count() -> None:
+    snapshot = snap(
+        phase="reworking",
+        active_asks=["a"],
+        asks=[reworking_ask(1, 2)],
+    )
+    label = progress_label(snapshot)
+    assert label.startswith("Reworking · 1/2")
+    assert label == "Reworking · 1/2 · 1 agent"
+
+
+def test_round_valid_fraction_with_pr_and_other_asks_retains_count() -> None:
+    other = {"ask_id": "b", "phase": "working", "generation": 1, "origin_generation": 1}
+    snapshot = snap(
+        phase="reworking",
+        pr=128,
+        active_asks=["a", "b"],
+        asks=[reworking_ask(1, 2), other],
+    )
+    label = progress_label(snapshot)
+    assert label.startswith("Reworking · 1/2")
+    assert label == "Reworking · 1/2 PR #128 · 2 agents"
+
+
+def test_round_valid_boundary_round_equals_limit_at_max() -> None:
+    snapshot = snap(
+        phase="reworking",
+        active_asks=["a"],
+        asks=[reworking_ask(MAX_COUNT_VALUE, MAX_COUNT_VALUE)],
+    )
+    assert progress_label(snapshot) == f"Reworking · {MAX_COUNT_VALUE}/{MAX_COUNT_VALUE} · 1 agent"
+
+
+def test_round_invalid_or_missing_fields_no_fraction() -> None:
+    base_asks = [reworking_ask(1, 2)]
+    variants: list[list[dict[str, Any]]] = [
+        [reworking_ask(0, 2)],
+        [reworking_ask(-1, 2)],
+        [reworking_ask("1", 2)],
+        [reworking_ask(True, 2)],
+        [reworking_ask(1.0, 2)],
+        [reworking_ask(1, 0)],
+        [reworking_ask(1, "2")],
+        [reworking_ask(1, MAX_COUNT_VALUE + 1)],
+        [reworking_ask(3, 2)],
+        [{"ask_id": "a", "phase": "reworking"}],
+        [reworking_ask(1, 2, rework_round=f"1 {SENTINEL}")],
+    ]
+    for asks in variants:
+        snapshot = snap(phase="reworking", active_asks=["a"], asks=asks)
+        label = progress_label(snapshot)
+        assert "/" not in label
+        assert SENTINEL not in label
+        assert label == "Reworking · 1 agent"
+    assert progress_label(snap(phase="reworking", active_asks=["a"], asks=base_asks)) == (
+        "Reworking · 1/2 · 1 agent"
+    )
+
+
+def test_round_ambiguous_or_absent_reworking_ask_no_fraction() -> None:
+    two = snap(
+        phase="reworking",
+        active_asks=["a", "b"],
+        asks=[reworking_ask(1, 2), reworking_ask(1, 3, ask_id="b")],
+    )
+    assert progress_label(two) == "Reworking · 2 agents"
+    none_reworking = snap(
+        phase="reworking",
+        active_asks=["a"],
+        asks=[dict(reworking_ask(1, 2), phase="working")],
+    )
+    assert progress_label(none_reworking) == "Reworking · 1 agent"
+    empty = snap(phase="reworking", active_asks=["a"], asks=[])
+    assert progress_label(empty) == "Reworking · 1 agent"
+
+
+def test_round_nonreworking_phase_no_fraction() -> None:
+    for phase in ("working", "reviewing", "verifying", "done"):
+        snapshot = snap(phase=phase, active_asks=["a"], asks=[reworking_ask(1, 2)])
+        label = progress_label(snapshot)
+        assert "/" not in label
+
+
+def test_round_progress_title_via_publish_progress() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, env={"HERDR_PANE_ID": "wA:pA"})
+    snapshot = snap(
+        phase="reworking",
+        active_asks=["a"],
+        asks=[reworking_ask(2, 3)],
+    )
+    assert adapter.publish_progress(snapshot).wait() == 0
+    assert runner.launch_calls == [
+        [
+            "herdr",
+            "pane",
+            "report-metadata",
+            "--source",
+            "hd-notify",
+            "--title",
+            "Reworking · 2/3 · 1 agent",
+            "wA:pA",
+        ]
+    ]
+
+
 def test_revision_no_raw_workspace_contents_in_signal() -> None:
     runner = FakeRunner(platform_handler())
     adapter = make_adapter(runner, project="trusted-proj")
@@ -740,3 +857,133 @@ def test_revision_no_raw_workspace_contents_in_signal() -> None:
     assert RAW_WORKSPACE not in joined
     assert "trusted-proj" in joined
     assert RAW_WORKSPACE not in repr(vars(adapter))
+
+
+def test_review_f1_forced_os_respects_both_mute_flags_via_real_emit(tmp_path: Path) -> None:
+    payloads = (
+        {"workspace": RAW_WORKSPACE, "muted": True, "host_muted": False},
+        {"workspace": RAW_WORKSPACE, "muted": False, "host_muted": True},
+        {"workspace": RAW_WORKSPACE, "muted": True, "host_muted": True},
+    )
+    for index, muted_payload in enumerate(payloads):
+        runner = FakeRunner(
+            platform_handler(
+                panes=[away_pane("lead-f1", "wF1")],
+                worktree=RunResult(0, stdout=json.dumps(muted_payload)),
+            )
+        )
+        adapter = make_adapter(runner, route="os")
+        env = standalone_env(tmp_path / f"case{index}")
+        notify.start("lead-f1", env=env)
+        result = notify.emit(
+            event("lead-f1", 1, "done-1", "done"),
+            env=env,
+            delivery=adapter,
+            focus_probe=adapter.focus_probe,
+        )
+        assert result["delivered"] is False
+        assert result["reason"] == "delivery_failed"
+        assert result["snapshot"]["unread"] is True
+        assert result["snapshot"]["delivery_attempts"] == 1
+        assert runner.launch_calls == []
+        assert runner.launches_matching("notify-send") == []
+
+
+def test_review_f2_interleaved_probes_both_launch_once_via_real_emit(tmp_path: Path) -> None:
+    panes = [away_pane("lead-a2", "wA"), away_pane("lead-b2", "wB")]
+    runner = FakeRunner(platform_handler(panes=panes))
+    adapter = make_adapter(runner)
+    env = standalone_env(tmp_path)
+    notify.start("lead-a2", env=env)
+    notify.start("lead-b2", env=env)
+    nested_done: dict[str, Any] = {}
+
+    def probe(snapshot: Mapping[str, Any]) -> bool:
+        focused = adapter.focus_probe(snapshot)
+        if snapshot.get("session") == "lead-a2" and not nested_done:
+            nested_done.update(
+                notify.emit(
+                    event("lead-b2", 1, "done-b", "done"),
+                    env=env,
+                    delivery=adapter,
+                    focus_probe=adapter.focus_probe,
+                )
+            )
+        return focused
+
+    result_a = notify.emit(
+        event("lead-a2", 1, "done-a", "done"),
+        env=env,
+        delivery=adapter,
+        focus_probe=probe,
+    )
+    assert nested_done["delivered"] is True
+    assert result_a["delivered"] is True
+    assert result_a["snapshot"]["delivery_attempts"] == 1
+    assert nested_done["snapshot"]["delivery_attempts"] == 1
+    assert len(runner.launch_calls) == 2
+    assert len(runner.launches_matching("herdr", "notification", "show")) == 2
+
+
+def test_review_f3_selected_pane_absent_sheprd_auto_one_os_via_real_emit(tmp_path: Path) -> None:
+    panes = [{"pane_id": "lead-f3", "focused": True, "workspace_id": "wF3"}]
+    workspaces = [{"workspace_id": "wF3", "focused": True}]
+    runner = FakeRunner(
+        platform_handler(
+            panes,
+            workspaces,
+            windows=[],
+            worktree=RunResult(returncode=3),
+        )
+    )
+
+    base_handler = runner.handler
+
+    def handler(argv: list[str]) -> RunResult:
+        if argv[:2] == ["sheprd", "window"]:
+            return RunResult(returncode=3)
+        return base_handler(argv) if base_handler else RunResult(returncode=5)
+
+    runner.handler = handler
+    adapter = make_adapter(runner, route="auto")
+    assert adapter.focus_probe(snap(session="lead-f3")) is False
+    runner.launch_calls.clear()
+    env = standalone_env(tmp_path)
+    notify.start("lead-f3", env=env)
+    result = notify.emit(
+        event("lead-f3", 1, "done-1", "done", pr=3),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert result["delivered"] is True
+    assert runner.launch_calls == [
+        ["notify-send", "-a", "hd", "-u", "normal", "Done", "llstack · Done · PR #3"]
+    ]
+    assert runner.launches_matching("herdr", "notification") == []
+
+
+def test_review_f4_missing_launch_result_no_receipt_via_real_emit(tmp_path: Path) -> None:
+    class NoneLaunchRunner(FakeRunner):
+        def launch(self, argv: Sequence[str]) -> Any:
+            self.launch_calls.append(list(argv))
+            self.launch_phases.append(self.phase)
+            return None
+
+    runner = NoneLaunchRunner(platform_handler(panes=[away_pane("lead-f4", "wF4")]))
+    adapter = make_adapter(runner, route="os")
+    env = standalone_env(tmp_path)
+    notify.start("lead-f4", env=env)
+    result = notify.emit(
+        event("lead-f4", 1, "done-1", "done"),
+        env=env,
+        delivery=adapter,
+        focus_probe=adapter.focus_probe,
+    )
+    assert result["delivered"] is False
+    assert result["reason"] == "delivery_failed"
+    assert result["delivery_attempted"] is True
+    assert result["snapshot"]["delivery_attempts"] == 1
+    assert result["snapshot"]["delivery_eligible"] is True
+    assert result["snapshot"]["unread"] is True
+    assert len(runner.launch_calls) == 1
