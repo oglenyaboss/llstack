@@ -79,13 +79,14 @@ def _positive_int(raw: Mapping[str, Any], field: str) -> int | None:
 
 
 def _parse(raw: Mapping[str, Any], env: Mapping[str, str] | None) -> dict[str, Any]:
-    if raw.get("v") != 1 or isinstance(raw.get("v"), bool):
+    version = raw.get("v")
+    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
         raise HdError("notify event v must be 1")
     source_env = environment.environment(env)
     session = _valid_id(raw.get("session"), "session")
     event_id = _valid_id(raw.get("id"), "id")
     source = raw.get("source")
-    if source not in ("lead", "delegate"):
+    if not isinstance(source, str) or source not in ("lead", "delegate"):
         raise HdError("notify event source must be lead or delegate")
     kind = raw.get("kind")
     if not isinstance(kind, str) or not kind:
@@ -94,9 +95,13 @@ def _parse(raw: Mapping[str, Any], env: Mapping[str, str] | None) -> dict[str, A
         raise HdError(f"delegate kind not allowed: {kind}")
     if source == "lead" and kind not in LEAD_KINDS:
         raise HdError(f"invalid kind in notify event: {kind}")
-    phase = raw.get("phase") or ""
-    if phase and phase not in PHASES:
+    raw_phase = raw.get("phase")
+    if raw_phase is None:
+        phase = ""
+    elif not isinstance(raw_phase, str) or (raw_phase and raw_phase not in PHASES):
         raise HdError("invalid phase in notify event")
+    else:
+        phase = raw_phase
     if kind == "progress" and not phase:
         phase = "working"
     generation_value = raw.get("generation")
@@ -280,7 +285,10 @@ def _dedup_key(snapshot: dict[str, Any]) -> str:
     generation = int(snapshot.get("generation") or 0)
     if isinstance(lead_return, dict):
         if lead_return.get("kind") in ATTENTION_KINDS or snapshot.get("attention_id"):
-            return f"attention:{snapshot.get('attention_id') or ''}"
+            return (
+                f"attention:{int(snapshot.get('attention_seq') or 0)}:"
+                f"{snapshot.get('attention_id') or ''}"
+            )
         return f"{generation}:event:{lead_return.get('event_id') or ''}"
     return ""
 
@@ -294,7 +302,7 @@ def _eligible(snapshot: dict[str, Any]) -> bool:
     if _asks(snapshot):
         return False
     if snapshot.get("attention_id"):
-        return not _receipted(snapshot)
+        return False
     return not _receipted(snapshot)
 
 
@@ -391,6 +399,8 @@ def _apply_delegate(snapshot: dict[str, Any], parsed: dict[str, Any]) -> str | N
             return "closed_ask"
         if kind in ("close", "done"):
             return None
+    if ask is None and parsed.get("origin_pane"):
+        return "unregistered_ask"
     if kind in ("close", "done"):
         _close_ask(snapshot, ask_id)
         return None
@@ -423,12 +433,9 @@ def _apply_delegate(snapshot: dict[str, Any], parsed: dict[str, Any]) -> str | N
 def _attention(snapshot: dict[str, Any], supplied: str) -> None:
     if snapshot.get("attention_id"):
         return
-    if supplied:
-        snapshot["attention_id"] = supplied
-        return
     sequence = int(snapshot.get("attention_seq") or 0) + 1
     snapshot["attention_seq"] = sequence
-    snapshot["attention_id"] = f"att-{sequence:04d}"
+    snapshot["attention_id"] = supplied or f"att-{sequence:04d}"
 
 
 def _apply_lead(
@@ -438,9 +445,30 @@ def _apply_lead(
     if kind in ("progress", "idle"):
         snapshot["phase"] = str(parsed.get("phase") or kind)
         snapshot["lead_return"] = None
-        ask = _find_ask(snapshot, str(parsed.get("ask_id") or ""))
-        if ask is not None:
-            ask["phase"] = str(parsed.get("phase") or kind)
+        ask_id = str(parsed.get("ask_id") or "")
+        ask = _find_ask(snapshot, ask_id)
+        if ask_id and ask_id not in _closed(snapshot):
+            if ask is None:
+                ask = {
+                    "ask_id": ask_id,
+                    "phase": str(parsed.get("phase") or kind),
+                    "generation": parsed["generation"],
+                    "origin_generation": parsed["generation"],
+                    "origin_pane": str(parsed.get("pane") or ""),
+                    "pane": str(parsed.get("pane") or ""),
+                    "target": str(parsed.get("target") or ""),
+                }
+                asks = _asks(snapshot)
+                asks.append(ask)
+                snapshot["active_asks"] = asks
+            else:
+                ask["phase"] = str(parsed.get("phase") or kind)
+                if parsed.get("pane"):
+                    ask["pane"] = parsed["pane"]
+                    if not ask.get("origin_pane"):
+                        ask["origin_pane"] = parsed["pane"]
+                if parsed.get("target"):
+                    ask["target"] = parsed["target"]
         return None
     if kind == "visit":
         snapshot["visited"] = True
@@ -467,9 +495,10 @@ def _apply_lead(
         _reconcile_dead(snapshot, client)
         if _asks(snapshot):
             return None
+        if snapshot.get("attention_id"):
+            return None
         snapshot["unread"] = True
-        if not snapshot.get("attention_id"):
-            snapshot["phase"] = "done"
+        snapshot["phase"] = "done"
         snapshot["lead_return"] = {
             "kind": "done",
             "event_id": parsed["id"],
@@ -495,8 +524,8 @@ def _apply_start(snapshot: dict[str, Any], client: HerdrClient | None) -> int:
         ask["generation"] = generation
     snapshot["phase"] = "idle"
     snapshot["visited"] = False
-    if not snapshot.get("attention_id"):
-        snapshot["unread"] = False
+    snapshot["pr"] = None
+    snapshot["reviewers"] = None
     snapshot["lead_return"] = None
     return generation
 
@@ -535,6 +564,24 @@ def _result(snapshot: dict[str, Any], accepted: bool, reason: str | None) -> dic
         "delivered": False,
         "superseded": False,
     }
+
+
+def _suppress_attention(snapshot: dict[str, Any], lead_return: Any, fallback_key: str = "") -> None:
+    if not isinstance(lead_return, dict) or lead_return.get("kind") not in ATTENTION_KINDS:
+        return
+    key = _dedup_key(snapshot) or fallback_key
+    if not key:
+        return
+    delivery_state = snapshot.get("delivery")
+    if not isinstance(delivery_state, dict):
+        delivery_state = {"receipts": [], "attempts": [], "claim": None}
+        snapshot["delivery"] = delivery_state
+    receipts = delivery_state.get("receipts")
+    if not isinstance(receipts, list):
+        receipts = []
+    if not any(isinstance(item, dict) and item.get("key") == key for item in receipts):
+        receipts.append({"key": key, "event_id": lead_return.get("event_id")})
+        delivery_state["receipts"] = receipts
 
 
 def _dispatch(
@@ -583,6 +630,7 @@ def _dispatch(
             return result
         if focused:
             _clear_own_claim(current, str(claim["token"]))
+            _suppress_attention(current, current.get("lead_return"), str(claim["key"]))
             current["lead_return"] = None
             current["unread"] = False
             _save(session, current, env)
@@ -612,8 +660,21 @@ def _dispatch(
     wait = getattr(handle, "wait", None)
     if callable(wait):
         try:
-            wait()
+            waited = wait()
         except Exception:
+            wait_error = True
+        else:
+            if isinstance(waited, bool):
+                pass
+            elif isinstance(waited, int):
+                wait_error = waited != 0
+            elif waited is None:
+                code = getattr(handle, "returncode", None)
+                if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+                    wait_error = True
+    elif handle is not None:
+        code = getattr(handle, "returncode", None)
+        if isinstance(code, int) and not isinstance(code, bool) and code != 0:
             wait_error = True
     with _locked(session, env):
         current = _load(session, env)
@@ -648,6 +709,47 @@ def _dispatch(
         return result
 
 
+def _focused_read(
+    session: str,
+    env: Mapping[str, str] | None,
+    marker: dict[str, Any],
+    focus_probe: FocusProbe,
+) -> dict[str, Any]:
+    try:
+        focused = bool(focus_probe(_public(_load(session, env) or _new(session))))
+    except Exception:
+        loaded = _load(session, env) or _new(session)
+        return _result(loaded, True, "focus_probe_failed")
+    if not focused:
+        loaded = _load(session, env) or _new(session)
+        result = _result(loaded, True, None)
+        if (
+            loaded.get("generation") != marker["generation"]
+            or loaded.get("revision") != marker["revision"]
+        ):
+            result["reason"] = "superseded"
+            result["superseded"] = True
+        return result
+    with _locked(session, env):
+        current = _load(session, env)
+        if current is None:
+            raise HdError("notify snapshot disappeared")
+        if (
+            current.get("generation") != marker["generation"]
+            or current.get("revision") != marker["revision"]
+            or not _eligible(current)
+            or _receipted(current)
+        ):
+            result = _result(current, True, "superseded")
+            result["superseded"] = True
+            return result
+        _suppress_attention(current, current.get("lead_return"))
+        current["lead_return"] = None
+        current["unread"] = False
+        _save(session, current, env)
+        return _result(current, True, "focused")
+
+
 def emit(
     raw: Mapping[str, Any],
     *,
@@ -660,6 +762,8 @@ def emit(
     session = str(parsed["session"])
     pending_claim: dict[str, Any] | None = None
     pending_publish: DeliveryCallable | None = None
+    pending_focus: dict[str, Any] | None = None
+    pending_result: dict[str, Any] | None = None
     with _locked(session, env):
         snapshot = _load(session, env)
         if snapshot is None:
@@ -722,6 +826,7 @@ def emit(
         if (
             parsed["source"] == "lead"
             and parsed["kind"] in ("done", "needs_decision", "blocked")
+            and not (parsed["kind"] == "done" and snapshot.get("attention_id"))
             and _eligible(snapshot)
             and not environment.notify_muted(env)
             and not _receipted(snapshot)
@@ -742,15 +847,34 @@ def emit(
                         delivery_state = {"receipts": [], "attempts": [], "claim": None}
                     delivery_state["claim"] = claim
                     snapshot["delivery"] = delivery_state
+        focus_check: dict[str, Any] | None = None
+        if (
+            claim is None
+            and focus_probe is not None
+            and parsed["source"] == "lead"
+            and parsed["kind"] in ("done", "needs_decision", "blocked")
+            and not (parsed["kind"] == "done" and snapshot.get("attention_id"))
+            and _eligible(snapshot)
+            and not _receipted(snapshot)
+        ):
+            focus_key = _dedup_key(snapshot)
+            if not focus_key or not _attempted(snapshot, focus_key):
+                focus_check = {
+                    "generation": generation,
+                    "revision": snapshot["revision"],
+                }
         _save(session, snapshot, env)
-        result = _result(snapshot, True, None)
-        if claim is None or publish is None:
-            return result
+        pending_result = _result(snapshot, True, None)
         pending_claim = claim
         pending_publish = publish
-    if pending_claim is None or pending_publish is None:
-        raise AssertionError("delivery claim missing")
-    return _dispatch(session, env, pending_claim, pending_publish, focus_probe)
+        pending_focus = focus_check
+    if pending_claim is not None and pending_publish is not None:
+        return _dispatch(session, env, pending_claim, pending_publish, focus_probe)
+    if pending_focus is not None and focus_probe is not None:
+        return _focused_read(session, env, pending_focus, focus_probe)
+    if pending_result is not None:
+        return pending_result
+    raise AssertionError("delivery claim missing")
 
 
 def start(
