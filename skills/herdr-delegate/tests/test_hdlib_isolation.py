@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -13,6 +14,7 @@ import hdlib.spawn as spawn
 import hdlib.wt as wt_module
 import pytest
 from hdlib.errors import HdError
+from hdlib.herdr import SubprocessHerdr
 
 
 def completed(
@@ -32,8 +34,9 @@ def pane_record(pane: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class FakeHerdr:
+class FakeHerdr(SubprocessHerdr):
     def __init__(self, repo: Path) -> None:
+        super().__init__()
         self.repo = str(repo)
         self.workspaces: dict[str, dict[str, Any]] = {
             "w1": {"label": "~", "focused": True, "checkout_path": str(repo)}
@@ -60,6 +63,8 @@ class FakeHerdr:
         self.tab_mode = "ok"
         self.tab_terminal_bogus = False
         self.on_tab_create: Callable[[], None] | None = None
+        self.unicode_panes = False
+        self.replay_root: dict[str, Any] = {}
 
     def new_terminal(self) -> str:
         self.term_seq += 1
@@ -101,8 +106,25 @@ class FakeHerdr:
             return completed(returncode=1, stderr="boom")
         if self.create_mode == "timeout":
             raise subprocess.TimeoutExpired(args[0], timeout or 1)
+        if self.create_mode == "unicode":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
         if self.create_mode == "malformed":
             return completed("not json")
+        if self.create_mode == "wrong_type_personal":
+            workspace = self.add_workspace("personal")
+            self.tab_seq = 0
+            self.pane_seq = 0
+            tab = f"{workspace}:t1"
+            root = self.add_pane(workspace, tab, args[args.index("--cwd") + 1])
+            payload = {
+                "result": {
+                    "type": "workspace_info",
+                    "workspace": {"workspace_id": workspace, "focused": False, "label": "personal"},
+                    "root_pane": pane_record(root),
+                    "tab": {"tab_id": tab, "workspace_id": workspace},
+                }
+            }
+            return completed(json.dumps(payload))
         if self.create_mode == "existing":
             payload = {
                 "result": {
@@ -120,12 +142,36 @@ class FakeHerdr:
         label = args[args.index("--label") + 1]
         cwd = args[args.index("--cwd") + 1]
         workspace = self.add_workspace(label)
-        self.tab_seq = 0
+        self.tab_seq = 1
         self.pane_seq = 0
         tab = f"{workspace}:t1"
         root = self.add_pane(workspace, tab, cwd)
         if self.create_mode == "focused":
             self.workspaces[workspace]["focused"] = True
+        if self.create_mode == "root_focused":
+            root["focused"] = True
+        if self.create_mode == "live_focused":
+            root["focused"] = True
+        if self.create_mode == "padded_terminal":
+            root["terminal_id"] = f" {root['terminal_id']} "
+        if self.create_mode == "lead_terminal":
+            root["terminal_id"] = "term_lead"
+        if self.create_mode in ("blank_ws", "padded_ws"):
+            renamed = "   " if self.create_mode == "blank_ws" else " w2 "
+            self.workspaces[renamed] = self.workspaces.pop(workspace)
+            old_pane = str(root["pane_id"])
+            root["workspace_id"] = renamed
+            root["pane_id"] = f"{renamed}:p1"
+            self.panes[str(root["pane_id"])] = self.panes.pop(old_pane)
+            workspace = renamed
+        if self.create_mode == "lead_pane":
+            old_pane = str(root["pane_id"])
+            root["pane_id"] = "w1:p1"
+            self.panes["w1:p1"] = root
+            del self.panes[old_pane]
+        reported = dict(root)
+        if self.create_mode == "live_focused":
+            reported["focused"] = False
         payload = {
             "result": {
                 "type": "workspace_created",
@@ -134,7 +180,7 @@ class FakeHerdr:
                     "focused": self.workspaces[workspace]["focused"],
                     "label": label,
                 },
-                "root_pane": pane_record(root),
+                "root_pane": pane_record(reported),
                 "tab": {"tab_id": tab, "workspace_id": workspace},
             }
         }
@@ -159,6 +205,8 @@ class FakeHerdr:
     def pane_list(
         self, workspace: str, *, timeout: float | None = None
     ) -> subprocess.CompletedProcess[str]:
+        if self.unicode_panes:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
         if workspace not in self.workspaces:
             return completed(returncode=1, stderr="workspace not found")
         panes = [
@@ -180,7 +228,7 @@ class FakeHerdr:
         *,
         cwd: str,
         label: str,
-        env: Any = None,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -199,6 +247,22 @@ class FakeHerdr:
             raise subprocess.TimeoutExpired("tab", timeout or 1)
         if self.tab_mode == "malformed":
             return completed("not json")
+        if self.tab_mode == "unicode":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+        if self.tab_mode in ("replay", "replay_wrong_type"):
+            root = self.replay_root
+            payload = {
+                "result": {
+                    "type": "tab_created" if self.tab_mode == "replay" else "tab_info",
+                    "root_pane": pane_record(root),
+                    "tab": {
+                        "tab_id": root["tab_id"],
+                        "workspace_id": root["workspace_id"],
+                        "focused": False,
+                    },
+                }
+            }
+            return completed(json.dumps(payload))
         if workspace not in self.workspaces:
             return completed(returncode=1, stderr="workspace not found")
         self.tab_seq += 1
@@ -206,13 +270,24 @@ class FakeHerdr:
         root = self.add_pane(workspace, tab, cwd)
         if self.on_tab_create is not None:
             self.on_tab_create()
+        if self.tab_mode == "lead_terminal":
+            root["terminal_id"] = "term_lead"
+        if self.tab_mode == "live_focused":
+            root["focused"] = True
         reported = dict(root)
         if self.tab_terminal_bogus:
             reported["terminal_id"] = "term_bogus"
+        if self.tab_mode == "root_focused":
+            reported["focused"] = True
+        if self.tab_mode == "live_focused":
+            reported["focused"] = False
+        reported_root = pane_record(reported)
+        if self.tab_mode == "root_focus_missing":
+            reported_root.pop("focused", None)
         payload = {
             "result": {
                 "type": "tab_created",
-                "root_pane": pane_record(reported),
+                "root_pane": reported_root,
                 "tab": {"tab_id": tab, "workspace_id": workspace},
             }
         }
@@ -224,7 +299,7 @@ class FakeHerdr:
         *,
         direction: str,
         cwd: str,
-        env: Any = None,
+        env: Mapping[str, str] | None = None,
         no_focus: bool = True,
         timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -257,6 +332,8 @@ class FakeSheprd:
         self.fail_mute: set[str] = set()
         self.status_mode = "ok"
         self.lead_backend = "herdr"
+        self.mute_mode = "ok"
+        self.status_hooks: list[Callable[[str], None]] = []
 
     def status_payload(self, workspace: str) -> str:
         backend = self.lead_backend if workspace == "w1" else "herdr"
@@ -276,8 +353,12 @@ class FakeSheprd:
         if argv[:2] == ("worktree", "status"):
             if self.status_mode == "timeout":
                 raise subprocess.TimeoutExpired("sheprd", 1)
+            if self.status_mode == "unicode":
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
             if self.status_mode == "malformed":
                 return completed("junk")
+            for hook in self.status_hooks:
+                hook(workspace_id)
             if workspace_id not in self.client.workspaces:
                 return completed(
                     json.dumps(
@@ -290,6 +371,9 @@ class FakeSheprd:
             self.mute_calls.append(workspace_id)
             if workspace_id not in self.client.workspaces:
                 return completed(returncode=5, stderr="not found")
+            if self.mute_mode == "error_payload":
+                self.muted[workspace_id] = True
+                return completed(json.dumps({"error": "ambiguous"}))
             if workspace_id in self.fail_mute:
                 return completed(returncode=1, stderr="refused")
             if workspace_id not in self.stays_unmuted:
@@ -327,7 +411,7 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Setup:
 
 
 def place(setup: Setup, cwd: Path | None = None) -> str:
-    return spawn.place_pane(str(cwd or setup.repo), client=setup.client)  # type: ignore[arg-type]
+    return spawn.place_pane(str(cwd or setup.repo), client=setup.client)
 
 
 def saved_state(setup: Setup) -> dict[str, Any]:
@@ -667,3 +751,215 @@ def test_sheprd_child_env_is_explicit_and_clears_terminal_routing(
     assert captured.get("shell", False) is False
     assert captured["timeout"] is not None
     assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("mode", ["replay", "replay_wrong_type"])
+def test_tab_replay_of_existing_pane_is_rejected_without_close_or_launch(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    place(setup)
+    unrelated = setup.client.add_pane("w2", "w2:t99", str(setup.repo))
+    setup.client.replay_root = unrelated
+    setup.client.tab_mode = mode
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.closed_panes == []
+    assert str(unrelated["pane_id"]) in setup.client.panes
+    assert saved_state(setup) == {"workspace_id": "w2", "terminal_ids": ["term_0001"]}
+    assert setup.sheprd.mute_calls == ["w2"]
+
+
+def test_wrong_type_fresh_reply_never_closes_personal_pane(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    setup.client.create_mode = "wrong_type_personal"
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.closed_panes == []
+    assert "w2:p1" in setup.client.panes
+    assert setup.sheprd.mute_calls == []
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
+
+
+def test_fresh_swap_during_pre_mute_status_never_mutes(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+
+    def swap(workspace: str) -> None:
+        if workspace == "w2":
+            setup.client.panes["w2:p1"]["terminal_id"] = "term_swap"
+            setup.client.workspaces["w2"]["label"] = "other"
+
+    setup.sheprd.status_hooks.append(swap)
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == []
+    assert setup.client.closed_panes == []
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
+
+
+def test_fresh_swap_after_final_status_is_not_handed_off(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    swapped = [False]
+
+    def swap(workspace: str) -> None:
+        if workspace == "w1" and setup.sheprd.muted.get("w2") and not swapped[0]:
+            swapped[0] = True
+            setup.client.panes["w2:p1"]["terminal_id"] = "term_swap"
+
+    setup.sheprd.status_hooks.append(swap)
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == ["w2"]
+    assert setup.client.closed_panes == []
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
+
+
+def test_tab_ownership_lost_after_status_creates_fresh_workspace(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    place(setup)
+    swapped = [False]
+
+    def swap(workspace: str) -> None:
+        if workspace == "w2" and not swapped[0]:
+            swapped[0] = True
+            setup.client.panes["w2:p1"]["terminal_id"] = "term_other"
+
+    setup.sheprd.status_hooks.append(swap)
+    pane = place(setup)
+    assert pane == "w3:p1"
+    assert setup.client.tab_calls == []
+    assert setup.sheprd.mute_calls == ["w2", "w3"]
+    assert saved_state(setup) == {"workspace_id": "w3", "terminal_ids": ["term_0002"]}
+
+
+def test_tab_final_ownership_loss_aborts_and_closes_only_new_pane(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    place(setup)
+    removed = [False]
+
+    def hook(workspace: str) -> None:
+        if workspace == "w1" and setup.client.tab_calls and not removed[0]:
+            removed[0] = True
+            setup.client.remove_pane("w2:p1")
+
+    setup.sheprd.status_hooks.append(hook)
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.closed_panes == ["w2:p2"]
+    assert "w2:p2" not in setup.client.panes
+    assert saved_state(setup) == {"workspace_id": "w2", "terminal_ids": ["term_0001"]}
+
+
+@pytest.mark.parametrize(
+    "mode", ["blank_ws", "padded_ws", "padded_terminal", "lead_terminal", "lead_pane"]
+)
+def test_fresh_identity_attacks_rejected_without_mute_or_close(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    setup.client.create_mode = mode
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == []
+    assert setup.client.closed_panes == []
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
+
+
+def test_tab_claiming_lead_terminal_is_rejected_without_close(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    place(setup)
+    setup.client.tab_mode = "lead_terminal"
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.closed_panes == []
+    assert saved_state(setup) == {"workspace_id": "w2", "terminal_ids": ["term_0001"]}
+    assert setup.sheprd.mute_calls == ["w2"]
+
+
+def test_bad_mute_acknowledgment_aborts_despite_true_post_status(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    setup.sheprd.mute_mode = "error_payload"
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == ["w2"]
+    assert setup.client.closed_panes == ["w2:p1"]
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["root_focused", "live_focused"])
+def test_fresh_focus_conflicts_abort_without_mute(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    setup.client.create_mode = mode
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == []
+    assert setup.client.closed_panes == ["w2:p1"]
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["root_focused", "live_focused", "root_focus_missing"])
+def test_tab_focus_conflicts_abort_without_launch(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    place(setup)
+    setup.client.tab_mode = mode
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.closed_panes == ["w2:p2"]
+    assert "w2:p1" in setup.client.panes
+    assert saved_state(setup) == {"workspace_id": "w2", "terminal_ids": ["term_0001"]}
+
+
+def test_undecodable_sheprd_output_is_sanitized_hd_error(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    setup.sheprd.status_mode = "unicode"
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.run_calls == []
+    assert setup.sheprd.mute_calls == []
+
+
+@pytest.mark.parametrize("source", ["pane_list", "create"])
+def test_undecodable_herdr_output_is_sanitized_hd_error(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    if source == "pane_list":
+        setup.client.unicode_panes = True
+    else:
+        setup.client.create_mode = "unicode"
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == []
+
+
+def test_undecodable_saved_state_is_sanitized_hd_error(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    state_dir = setup.run_dir / "isolation"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "state.json").write_bytes(b"\xff\xfe{}")
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == []
+    assert setup.client.run_calls == []
