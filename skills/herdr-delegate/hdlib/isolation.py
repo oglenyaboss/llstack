@@ -316,7 +316,7 @@ def _parse_created(
     if pane_id in snapshot_panes or terminal_id in snapshot_terminals or tab_id in snapshot_tabs:
         raise _fail(message)
     focus_ok = root.get("focused") is False and workspace_focused_ok
-    if expected_workspace is not None and "focused" in tab:
+    if "focused" in tab:
         focus_ok = focus_ok and tab.get("focused") is False
     return (_Created(workspace, pane_id, terminal_id, tab_id), focus_ok)
 
@@ -471,12 +471,12 @@ def _place_locked(
     if saved is not None:
         workspace, terminals = saved
         if terminals and workspace in pre_create_ids:
-            panes = _panes(client, workspace)
-            if _live_terminals(panes, workspace, terminals):
+            first_panes = _panes(client, workspace)
+            if _live_terminals(first_panes, workspace, terminals):
                 if not _sheprd_status(workspace)[0]:
                     raise _fail("isolated workspace was unmuted")
-                panes = _panes(client, workspace)
-                if _live_terminals(panes, workspace, terminals):
+                latest_panes = _panes(client, workspace)
+                if _live_terminals(latest_panes, workspace, terminals):
                     return _place_in_existing(
                         cwd,
                         client=client,
@@ -485,7 +485,7 @@ def _place_locked(
                         lead_status=lead_status,
                         workspace=workspace,
                         tracked_terminals=terminals,
-                        pre_tab_panes=panes,
+                        pre_tab_panes=first_panes + latest_panes,
                     )
     return _place_fresh(
         cwd,

@@ -65,6 +65,8 @@ class FakeHerdr(SubprocessHerdr):
         self.on_tab_create: Callable[[], None] | None = None
         self.unicode_panes = False
         self.replay_root: dict[str, Any] = {}
+        self.stale_listing: tuple[str, str] | None = None
+        self.pane_list_counts: dict[str, int] = {}
 
     def new_terminal(self) -> str:
         self.term_seq += 1
@@ -89,6 +91,10 @@ class FakeHerdr(SubprocessHerdr):
         workspace = f"w{self.ws_seq}"
         self.workspaces[workspace] = {"label": label, "focused": False}
         return workspace
+
+    def arm_stale_listing(self, workspace: str, exclude_pane: str) -> None:
+        self.stale_listing = (workspace, exclude_pane)
+        self.pane_list_counts[workspace] = 0
 
     def remove_pane(self, pane_id: str) -> None:
         pane = self.panes.pop(pane_id, None)
@@ -172,6 +178,9 @@ class FakeHerdr(SubprocessHerdr):
         reported = dict(root)
         if self.create_mode == "live_focused":
             reported["focused"] = False
+        tab_record: dict[str, Any] = {"tab_id": tab, "workspace_id": workspace}
+        if self.create_mode == "tab_focused":
+            tab_record["focused"] = True
         payload = {
             "result": {
                 "type": "workspace_created",
@@ -181,7 +190,7 @@ class FakeHerdr(SubprocessHerdr):
                     "label": label,
                 },
                 "root_pane": pane_record(reported),
-                "tab": {"tab_id": tab, "workspace_id": workspace},
+                "tab": tab_record,
             }
         }
         return completed(json.dumps(payload))
@@ -209,9 +218,15 @@ class FakeHerdr(SubprocessHerdr):
             raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
         if workspace not in self.workspaces:
             return completed(returncode=1, stderr="workspace not found")
+        count = self.pane_list_counts.get(workspace, 0) + 1
+        self.pane_list_counts[workspace] = count
         panes = [
             pane_record(pane) for pane in self.panes.values() if pane["workspace_id"] == workspace
         ]
+        if self.stale_listing is not None and count == 2:
+            stale_workspace, excluded = self.stale_listing
+            if stale_workspace == workspace:
+                panes = [pane for pane in panes if pane["pane_id"] != excluded]
         return completed(json.dumps({"result": {"panes": panes}}))
 
     def pane_get(
@@ -963,3 +978,32 @@ def test_undecodable_saved_state_is_sanitized_hd_error(
         place(setup)
     assert setup.sheprd.mute_calls == []
     assert setup.client.run_calls == []
+
+
+def test_stale_second_pane_list_cannot_replay_existing_tab(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    place(setup)
+    unrelated = setup.client.add_pane("w2", "w2:t99", str(setup.repo))
+    setup.client.replay_root = unrelated
+    setup.client.tab_mode = "replay"
+    setup.client.arm_stale_listing("w2", str(unrelated["pane_id"]))
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.client.closed_panes == []
+    assert str(unrelated["pane_id"]) in setup.client.panes
+    assert saved_state(setup) == {"workspace_id": "w2", "terminal_ids": ["term_0001"]}
+    assert setup.sheprd.mute_calls == ["w2"]
+
+
+def test_fresh_tab_focus_flag_conflict_aborts_with_verified_cleanup(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_ISOLATE_WORKERS", "1")
+    setup.client.create_mode = "tab_focused"
+    with pytest.raises(HdError):
+        place(setup)
+    assert setup.sheprd.mute_calls == []
+    assert setup.client.closed_panes == ["w2:p1"]
+    assert not (setup.run_dir / "isolation" / "state.json").exists()
