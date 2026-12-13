@@ -110,6 +110,7 @@ def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv, harness: str) -> None:
         assert result.returncode == 0, result.output
     expected = [
         "HD_MAIN_ROOT=" + str(hd_env.repo.resolve()),
+        "HD_WORKER=1",
         "HD_WORKTREE_BRANCH=feat-a",
         "HD_WORKTREE_NAME=feat-a",
         "HD_WORKTREE_PATH=" + str(root),
@@ -151,7 +152,34 @@ def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv, harness: str) -> None:
         assert hd_env.hd("stop", "w1").returncode == 0
         resumed = hd_env.hd("resume", "w1", "--cwd", str(hd_env.repo))
         assert resumed.returncode == 0, resumed.output
-        assert_env(hd_env.calls_matching("pane", "split")[-1], [])
+        assert_env(hd_env.calls_matching("pane", "split")[-1], ["HD_WORKER=1"])
+
+
+def test_fallback_spawn_propagates_worker_env(hd_env: HdEnv) -> None:
+    (hd_env.fake / "pi-models").write_text("prov m1\nprov m2\n", encoding="utf-8")
+    hd_env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {"worker": {"fallback": [{"model": "prov/m2"}]}},
+        }
+    )
+    spawned = hd_env.hd("spawn", "w1", "worker")
+    assert spawned.returncode == 0, spawned.output
+    hd_env.hook(
+        "on-prompt",
+        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "if attempt < 3:\n"
+        "    turn(session, 'partial', 'error', 'overloaded')\n"
+        "else:\n"
+        "    turn(session, 'fixed\\nSTATUS: done')\n",
+    )
+    answered = hd_env.hd("ask", "w1", "Do the work.")
+    assert answered.returncode == 0, answered.output
+    assert "--- fallback: prov/m1 → prov/m2: overloaded" in answered.output
+    placements = hd_env.calls_matching("tab", "create") + hd_env.calls_matching("pane", "split")
+    assert placements
+    for call in placements:
+        assert [call[i + 1] for i, value in enumerate(call) if value == "--env"] == ["HD_WORKER=1"]
 
 
 # --- test_env.sh -----------------------------------------------------------
@@ -826,10 +854,24 @@ def test_worktree_usage_and_workflow_docs(hd_env: HdEnv) -> None:
     assert "- Worktree hooks:" in install.split("## Workflow", 1)[1]
 
 
-def test_worktree_unmanaged_spawn_has_no_env(hd_env: HdEnv) -> None:
+def test_worktree_unmanaged_spawn_has_only_worker_env(hd_env: HdEnv) -> None:
     result = hd_env.hd("spawn", "w1", "worker", "--cwd", str(hd_env.repo))
     assert result.returncode == 0, result.output
-    assert "--env" not in hd_env.calls_matching("tab", "create")[-1]
+    call = hd_env.calls_matching("tab", "create")[-1]
+    assert [call[i + 1] for i, value in enumerate(call) if value == "--env"] == ["HD_WORKER=1"]
+    assert json.loads((hd_env.fake / "panes" / "p1" / "env.json").read_text()) == {"HD_WORKER": "1"}
+
+
+def test_spawn_installed_agent_state_extension_still_loaded(hd_env: HdEnv) -> None:
+    agent_dir = Path(hd_env.env["PI_CODING_AGENT_DIR"])
+    extension = agent_dir / "extensions" / "herdr-agent-state.ts"
+    extension.parent.mkdir(parents=True)
+    extension.write_text("// installed state hook\n", encoding="utf-8")
+    result = hd_env.hd("spawn", "w1", "worker", "--cwd", str(hd_env.repo))
+    assert result.returncode == 0, result.output
+    assert f"-e {extension}" in hd_env.start_args("w1")
+    call = hd_env.calls_matching("tab", "create")[-1]
+    assert [call[i + 1] for i, value in enumerate(call) if value == "--env"] == ["HD_WORKER=1"]
 
 
 def test_worktree_fake_records_env_options(hd_env: HdEnv) -> None:
@@ -915,7 +957,7 @@ def test_place_two_by_two_grid(hd_env: HdEnv) -> None:
     for number in range(1, 6):
         spawned = hd_env.hd("spawn", f"a{number}", "worker")
         assert spawned.returncode == 0, spawned.output
-    splits = normalized_calls(hd_env, "pane", "split", drop=("--cwd",))
+    splits = normalized_calls(hd_env, "pane", "split", drop=("--cwd", "--env"))
     assert splits == [
         ["--pane", "p1", "--direction", "right"],
         ["--pane", "p1", "--direction", "down"],
@@ -935,7 +977,7 @@ def test_place_reuses_freed_slot(hd_env: HdEnv) -> None:
     refilled = hd_env.hd("spawn", "a5", "worker")
     assert refilled.returncode == 0, refilled.output
     assert len(hd_env.calls_matching("tab", "create")) == 1
-    last = normalized_calls(hd_env, "pane", "split", drop=("--cwd",))[-1]
+    last = normalized_calls(hd_env, "pane", "split", drop=("--cwd", "--env"))[-1]
     assert last == ["--pane", "p1", "--direction", "down"]
 
 

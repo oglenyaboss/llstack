@@ -1,0 +1,736 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+import time
+import types
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from conftest import HdEnv
+from hdlib import notify
+from hdlib.errors import HdError
+from hdlib.herdr import HerdrClient
+
+
+class FakeDelivery:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def publish(self, snapshot: dict[str, Any]) -> None:
+        with self._lock:
+            self.calls.append(snapshot)
+
+
+class FakeClient:
+    def __init__(self, alive_panes: set[str] | None = None) -> None:
+        self.alive_panes = alive_panes or set()
+
+    def pane_get(
+        self, pane: str, *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        if pane in self.alive_panes:
+            return subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        return subprocess.CompletedProcess(
+            [],
+            1,
+            stdout="",
+            stderr=json.dumps({"error": {"code": "pane_not_found"}}),
+        )
+
+    def agent_get(
+        self, target: str, *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return self.pane_get(target, timeout=timeout)
+
+
+def standalone_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    env = {"XDG_CACHE_HOME": str(tmp_path / "cache"), "HOME": str(tmp_path / "home")}
+    env.update(extra)
+    return env
+
+
+def event(
+    session: str,
+    generation: int,
+    event_id: str,
+    source: str,
+    kind: str,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "session": session,
+        "generation": generation,
+        "id": event_id,
+        "source": source,
+        "kind": kind,
+        **extra,
+    }
+
+
+def run_hd(
+    hd_env: HdEnv,
+    *args: str,
+    input_text: str | None = None,
+    env: Mapping[str, str | None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(hd_env.hd_path), *args],
+        cwd=str(hd_env.repo),
+        env=hd_env.child_env(env),
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_r2_close_twice_late_progress_and_stale_old_return(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    started = notify.start("lead-r2", env=env)
+    assert started["generation"] == 1
+    notify.emit(
+        event("lead-r2", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+    )
+    notify.emit(
+        event("lead-r2", 1, "p-b", "delegate", "progress", ask_id="b", phase="working"), env=env
+    )
+    first_close = notify.emit(
+        event("lead-r2", 1, "c-b-1", "delegate", "close", ask_id="b"), env=env
+    )
+    second_close = notify.emit(
+        event("lead-r2", 1, "c-b-2", "delegate", "close", ask_id="b"), env=env
+    )
+    late = notify.emit(
+        event("lead-r2", 1, "p-b-late", "delegate", "progress", ask_id="b", phase="working"),
+        env=env,
+    )
+    help_result = notify.emit(
+        event("lead-r2", 1, "help-a", "delegate", "needs_decision", ask_id="a"),
+        env=env,
+        delivery=delivery,
+    )
+    assert first_close["accepted"] is True
+    assert second_close["accepted"] is True
+    assert late["accepted"] is False
+    assert late["reason"] == "closed_ask"
+    assert help_result["snapshot"]["active_asks"] == ["a"]
+    assert help_result["snapshot"]["attention_id"] is None
+    assert help_result["snapshot"]["unread"] is False
+    assert help_result["snapshot"]["phase"] == "idle"
+    assert delivery.calls == []
+
+    revision_before = notify.status("lead-r2", env=env)["revision"]
+    notify.start("lead-r2", env=env)
+    delayed = notify.emit(
+        event("lead-r2", 1, "old-return", "lead", "done"), env=env, delivery=delivery
+    )
+    after = notify.status("lead-r2", env=env)
+    assert delayed["accepted"] is False
+    assert delayed["reason"] == "stale_generation"
+    assert after["generation"] == 2
+    assert after["active_asks"] == ["a"]
+    assert after["revision"] == revision_before + 1
+    assert delivery.calls == []
+
+
+def test_r3_pending_done_suppressed_then_one_attention_signal(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r3", env=env)
+    notify.emit(
+        event("lead-r3", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+    )
+    pending_done = notify.emit(
+        event("lead-r3", 1, "done-pending", "lead", "done"), env=env, delivery=delivery
+    )
+    assert delivery.calls == []
+    assert pending_done["snapshot"]["delivery_eligible"] is False
+    assert pending_done["snapshot"]["unread"] is False
+
+    first = notify.emit(
+        event("lead-r3", 1, "need-1", "lead", "needs_decision", pr=42, reviewers=2),
+        env=env,
+        delivery=delivery,
+    )
+    attention = first["snapshot"]["attention_id"]
+    assert attention == "att-0001"
+    assert len(delivery.calls) == 1
+
+    notify.emit(
+        event("lead-r3", 1, "p-a2", "delegate", "progress", ask_id="a", phase="verifying"),
+        env=env,
+        delivery=delivery,
+    )
+    notify.emit(event("lead-r3", 1, "visit-1", "lead", "visit"), env=env, delivery=delivery)
+    midway = notify.status("lead-r3", env=env)
+    assert midway["phase"] == "needs_decision"
+    assert midway["unread"] is False
+    notify.emit(event("lead-r3", 1, "wake-1", "lead", "wake"), env=env, delivery=delivery)
+    current = notify.status("lead-r3", env=env)
+    assert current["attention_id"] == attention
+    assert current["visited"] is False
+    assert len(delivery.calls) == 1
+
+    notify.start("lead-r3", env=env)
+    restated = notify.emit(
+        event("lead-r3", 2, "need-2", "lead", "needs_decision", pr=43),
+        env=env,
+        delivery=delivery,
+    )
+    assert restated["snapshot"]["attention_id"] == attention
+    assert len(delivery.calls) == 1
+
+    reply = notify.emit(
+        event("lead-r3", 2, "reply-1", "lead", "reply", attention_id=attention), env=env
+    )
+    assert reply["snapshot"]["attention_id"] is None
+    again = notify.emit(
+        event("lead-r3", 2, "need-3", "lead", "needs_decision"),
+        env=env,
+        delivery=delivery,
+    )
+    assert again["snapshot"]["attention_id"] == "att-0002"
+    assert len(delivery.calls) == 2
+
+
+def test_r3_done_after_close_then_visit_clears_unread(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r3b", env=env)
+    notify.emit(
+        event("lead-r3b", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+    )
+    notify.emit(event("lead-r3b", 1, "c-a", "delegate", "close", ask_id="a"), env=env)
+    done = notify.emit(event("lead-r3b", 1, "done-1", "lead", "done"), env=env, delivery=delivery)
+    assert done["snapshot"]["unread"] is True
+    assert len(delivery.calls) == 1
+    visited = notify.emit(event("lead-r3b", 1, "visit-1", "lead", "visit"), env=env)
+    assert visited["snapshot"]["unread"] is False
+
+
+def test_r5_concurrent_identical_and_replayed_returns_deliver_once(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r5", env=env)
+    payload = event("lead-r5", 1, "return-1", "lead", "done")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(lambda _index: notify.emit(payload, env=env, delivery=delivery), range(2))
+        )
+    replay = notify.emit(payload, env=env, delivery=delivery)
+    assert sum(1 for result in results if result["accepted"]) == 1
+    assert replay["accepted"] is False
+    assert replay["reason"] == "duplicate"
+    assert len(delivery.calls) == 1
+
+
+def test_r5_newer_work_before_dispatch_supersedes_claim(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r5b", env=env)
+
+    def probe(_snapshot: dict[str, Any]) -> bool:
+        notify.emit(event("lead-r5b", 1, "new-work", "lead", "progress", phase="working"), env=env)
+        return False
+
+    result = notify.emit(
+        event("lead-r5b", 1, "need-1", "lead", "needs_decision"),
+        env=env,
+        delivery=delivery,
+        focus_probe=probe,
+    )
+    assert result["superseded"] is True
+    assert delivery.calls == []
+    snapshot = notify.status("lead-r5b", env=env)
+    assert snapshot["phase"] == "working"
+    assert snapshot["attention_unresolved"] is True
+    assert snapshot["delivery_eligible"] is False
+
+
+def test_r5_restart_adopts_live_ask_and_only_its_old_close(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    client = FakeClient({"p-live"})
+    notify.start("lead-r5c", env=env)
+    notify.emit(
+        event(
+            "lead-r5c",
+            1,
+            "p-a",
+            "delegate",
+            "progress",
+            ask_id="a",
+            phase="working",
+            pane="p-live",
+        ),
+        env=env,
+    )
+    notify.start("lead-r5c", env=env, client=cast(HerdrClient, client))
+    suppressed = notify.emit(
+        event("lead-r5c", 2, "done-1", "lead", "done"), env=env, delivery=delivery
+    )
+    assert suppressed["snapshot"]["active_asks"] == ["a"]
+    assert suppressed["snapshot"]["delivery_eligible"] is False
+    assert delivery.calls == []
+
+    with pytest.raises(HdError, match="requires ask_id"):
+        notify.emit(
+            {
+                "v": 1,
+                "session": "lead-r5c",
+                "generation": 1,
+                "id": "close-by-name",
+                "source": "delegate",
+                "kind": "close",
+                "name": "a",
+            },
+            env=env,
+        )
+    assert notify.status("lead-r5c", env=env)["active_asks"] == ["a"]
+
+    old_close = notify.emit(
+        event("lead-r5c", 1, "close-old", "delegate", "close", ask_id="a"), env=env
+    )
+    assert old_close["accepted"] is True
+    assert old_close["snapshot"]["active_asks"] == []
+    done = notify.emit(event("lead-r5c", 2, "done-2", "lead", "done"), env=env, delivery=delivery)
+    assert done["delivered"] is True
+    assert len(delivery.calls) == 1
+
+
+def test_r5_dead_ask_reconciled_but_old_live_ask_retained(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    client = FakeClient({"p-live"})
+    notify.start("lead-r5d", env=env)
+    notify.emit(
+        event(
+            "lead-r5d",
+            1,
+            "p-dead",
+            "delegate",
+            "progress",
+            ask_id="dead",
+            phase="working",
+            pane="p-dead",
+            age_s=3900,
+        ),
+        env=env,
+    )
+    notify.emit(
+        event(
+            "lead-r5d",
+            1,
+            "p-live",
+            "delegate",
+            "progress",
+            ask_id="live",
+            phase="working",
+            pane="p-live",
+            age_s=3900,
+        ),
+        env=env,
+    )
+    restarted = notify.start("lead-r5d", env=env, client=cast(HerdrClient, client))
+    assert restarted["snapshot"]["active_asks"] == ["live"]
+
+
+def test_r4_muted_python_emit_records_without_external_delivery(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path, HD_NOTIFY="off")
+    delivery = FakeDelivery()
+    notify.start("lead-muted", env=env)
+    result = notify.emit(
+        event("lead-muted", 1, "need-1", "lead", "needs_decision"),
+        env=env,
+        delivery=delivery,
+    )
+    assert delivery.calls == []
+    assert result["snapshot"]["delivery_eligible"] is True
+    assert notify.status("lead-muted", env=env)["attention_unresolved"] is True
+
+
+def test_lazy_delivery_module_is_used_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    module = types.SimpleNamespace(publish=delivery.publish)
+    monkeypatch.setitem(sys.modules, "hdlib.delivery", module)
+    notify.start("lead-lazy", env=env)
+    notify.emit(event("lead-lazy", 1, "need-1", "lead", "needs_decision"), env=env)
+    assert len(delivery.calls) == 1
+
+
+def test_regression_sentinel_free_text_absent_from_disk_status_and_publish(
+    tmp_path: Path,
+) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-safe", env=env)
+    notify.emit(
+        event(
+            "lead-safe",
+            1,
+            "need-1",
+            "lead",
+            "needs_decision",
+            pr=42,
+            reviewers=2,
+            detail="SENTINEL-DETAIL",
+            error="SENTINEL-ERROR",
+            token="SENTINEL-TOKEN",
+        ),
+        env=env,
+        delivery=delivery,
+    )
+    assert len(delivery.calls) == 1
+    assert delivery.calls[0]["pr"] == 42
+    assert delivery.calls[0]["reviewers"] == 2
+    disk = notify._snapshot_path("lead-safe", env).read_text(encoding="utf-8")  # noqa: SLF001
+    for sentinel in ("SENTINEL-DETAIL", "SENTINEL-ERROR", "SENTINEL-TOKEN"):
+        assert sentinel not in disk
+        assert sentinel not in json.dumps(delivery.calls[0])
+        assert sentinel not in json.dumps(notify.status("lead-safe", env=env))
+    with pytest.raises(HdError, match="invalid pr"):
+        notify.emit(event("lead-safe", 1, "bad-pr", "lead", "progress", pr=0), env=env)
+
+
+def test_sequence_reset_reuses_event_id_in_new_generation(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    notify.start("lead-seq", env=env)
+    first = notify.emit(
+        event("lead-seq", 1, "evt-1", "delegate", "progress", ask_id="a", phase="working"),
+        env=env,
+    )
+    notify.start("lead-seq", env=env)
+    second = notify.emit(
+        event("lead-seq", 2, "evt-1", "delegate", "progress", ask_id="b", phase="working"),
+        env=env,
+    )
+    assert first["accepted"] is True
+    assert second["accepted"] is True
+
+
+def test_traversal_session_rejected_without_writing(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    with pytest.raises(HdError, match="invalid session"):
+        notify.emit(event("../evil", 1, "evt-1", "lead", "progress"), env=env)
+    assert not (tmp_path / "evil.json").exists()
+    assert notify.snapshots(env) == []
+
+
+def test_r4_two_standalone_sessions_cli_status_all(hd_env: HdEnv) -> None:
+    overrides: dict[str, str | None] = {
+        "HERDR_ENV": None,
+        "HERDR_PANE_ID": None,
+        "HD_NOTIFY": "off",
+    }
+    for session in ("standalone-a", "standalone-b"):
+        payload = json.dumps(
+            {
+                "v": 1,
+                "session": session,
+                "id": f"start-{session}",
+                "source": "lead",
+                "kind": "start",
+            }
+        )
+        notified = run_hd(hd_env, "notify", input_text=payload, env=overrides)
+        assert notified.returncode == 0, notified.stderr
+    calls_before = len(hd_env.calls())
+    listed = run_hd(hd_env, "status", "--all", "--json", env=overrides)
+    assert listed.returncode == 0, listed.stderr
+    records = json.loads(listed.stdout)
+    assert {record["session"] for record in records} == {"standalone-a", "standalone-b"}
+    assert len(records) == 2
+    assert len(hd_env.calls()) == calls_before
+
+
+def test_r4_cli_traversal_rejected_without_writing(hd_env: HdEnv) -> None:
+    payload = json.dumps(
+        {
+            "v": 1,
+            "session": "../evil",
+            "generation": 1,
+            "id": "evt-1",
+            "source": "lead",
+            "kind": "progress",
+        }
+    )
+    result = run_hd(hd_env, "notify", input_text=payload)
+    assert result.returncode == 1
+    assert "invalid session" in result.stdout + result.stderr
+    assert not (hd_env.cache / "evil.json").exists()
+    notify_root = hd_env.cache / "herdr-delegate" / "notify"
+    assert not notify_root.exists() or list(notify_root.glob("*.json")) == []
+
+
+def test_cli_inside_herdr_binds_lead_session_to_pane(hd_env: HdEnv) -> None:
+    wrong = json.dumps(
+        {
+            "v": 1,
+            "session": "someone-else",
+            "generation": 1,
+            "id": "evt-1",
+            "source": "lead",
+            "kind": "progress",
+        }
+    )
+    refused = run_hd(hd_env, "notify", input_text=wrong)
+    assert refused.returncode == 1
+    assert "does not bind" in refused.stdout + refused.stderr
+
+    started = run_hd(
+        hd_env,
+        "notify",
+        input_text=json.dumps(
+            {"v": 1, "session": "test:p0", "id": "start-1", "source": "lead", "kind": "start"}
+        ),
+    )
+    assert started.returncode == 0, started.stderr
+    listed = run_hd(hd_env, "status", "--json")
+    assert listed.returncode == 0, listed.stderr
+    record = json.loads(listed.stdout)
+    assert record["session"] == "test:p0"
+    assert record["generation"] == 1
+
+
+def test_cli_outside_herdr_ls_still_refused(hd_env: HdEnv) -> None:
+    result = hd_env.hd("ls", env={"HERDR_ENV": None})
+    assert result.returncode == 1
+    assert "not inside Herdr" in result.output
+
+
+def test_regression_delegate_question_pending_done_then_close_is_silent(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r6", env=env)
+    notify.emit(
+        event("lead-r6", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+    )
+    notify.emit(
+        event("lead-r6", 1, "q-a", "delegate", "needs_decision", ask_id="a"),
+        env=env,
+        delivery=delivery,
+    )
+    notify.emit(event("lead-r6", 1, "done-pending", "lead", "done"), env=env, delivery=delivery)
+    notify.emit(event("lead-r6", 1, "c-a", "delegate", "close", ask_id="a"), env=env)
+    snapshot = notify.status("lead-r6", env=env)
+    assert snapshot["active_asks"] == []
+    assert snapshot["unread"] is False
+    assert snapshot["attention_id"] is None
+    assert snapshot["delivery_eligible"] is False
+    assert delivery.calls == []
+
+
+def test_regression_lead_blocked_then_done_then_request_one_signal_until_reply(
+    tmp_path: Path,
+) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r6b", env=env)
+    blocked = notify.emit(
+        event("lead-r6b", 1, "blocked-1", "lead", "blocked"), env=env, delivery=delivery
+    )
+    attention = blocked["snapshot"]["attention_id"]
+    assert attention == "att-0001"
+    assert len(delivery.calls) == 1
+    done = notify.emit(event("lead-r6b", 1, "done-1", "lead", "done"), env=env, delivery=delivery)
+    assert done["snapshot"]["attention_id"] == attention
+    assert done["snapshot"]["phase"] == "blocked"
+    assert len(delivery.calls) == 1
+    notify.emit(
+        event("lead-r6b", 1, "need-2", "lead", "needs_decision"), env=env, delivery=delivery
+    )
+    assert len(delivery.calls) == 1
+    notify.emit(event("lead-r6b", 1, "reply-1", "lead", "reply", attention_id=attention), env=env)
+    assert notify.status("lead-r6b", env=env)["attention_id"] is None
+
+
+def test_regression_old_unknown_ask_id_with_reused_name_does_not_close(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    notify.start("lead-r6c", env=env)
+    notify.emit(
+        event("lead-r6c", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=env
+    )
+    unknown = notify.emit(
+        event("lead-r6c", 1, "c-x", "delegate", "close", ask_id="unknown", name="a"), env=env
+    )
+    assert unknown["accepted"] is True
+    assert notify.status("lead-r6c", env=env)["active_asks"] == ["a"]
+    with pytest.raises(HdError, match="requires ask_id"):
+        notify.emit(
+            {
+                "v": 1,
+                "session": "lead-r6c",
+                "generation": 1,
+                "id": "c-name",
+                "source": "delegate",
+                "kind": "close",
+                "name": "a",
+            },
+            env=env,
+        )
+    still = notify.emit(
+        event("lead-r6c", 1, "p-a2", "delegate", "progress", ask_id="a", phase="verifying"), env=env
+    )
+    assert still["accepted"] is True
+
+
+def test_regression_worker_spoof_cross_pane_start_and_origin_mismatch(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    with pytest.raises(HdError, match="delegate kind not allowed"):
+        notify.emit(
+            {"v": 1, "session": "lead-x", "id": "s1", "source": "delegate", "kind": "start"},
+            env=env,
+        )
+    with pytest.raises(HdError, match="HD_WORKER"):
+        notify.emit(
+            event("lead-x", 1, "e1", "lead", "progress"),
+            env=standalone_env(tmp_path, HD_WORKER="1"),
+        )
+    lead_env = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="lead-pane")
+    notify.start("lead-pane", env=lead_env)
+    dep1 = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-1")
+    dep2 = standalone_env(tmp_path, HERDR_ENV="1", HERDR_PANE_ID="dep-2")
+    first = notify.emit(
+        event("lead-pane", 1, "p-a", "delegate", "progress", ask_id="a", phase="working"), env=dep1
+    )
+    assert first["accepted"] is True
+    second = notify.emit(
+        event("lead-pane", 1, "p-a2", "delegate", "progress", ask_id="a", phase="working"), env=dep2
+    )
+    assert second["accepted"] is False
+    assert second["reason"] == "origin_mismatch"
+    assert notify.status("lead-pane", env=lead_env)["active_asks"] == ["a"]
+
+
+def test_regression_replay_prior_start_and_generationless_update_rejected(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    with pytest.raises(HdError, match="not started"):
+        notify.emit(event("lead-r6d", 1, "p-a", "delegate", "progress", ask_id="a"), env=env)
+    notify.start("lead-r6d", env=env, event_id="s1")
+    notify.start("lead-r6d", env=env, event_id="s2")
+    replay = notify.emit(
+        {"v": 1, "session": "lead-r6d", "id": "s1", "source": "lead", "kind": "start"}, env=env
+    )
+    assert replay["accepted"] is False
+    assert replay["reason"] == "duplicate"
+    assert replay["generation"] == 2
+    with pytest.raises(HdError, match="generation is required"):
+        notify.emit(
+            {"v": 1, "session": "lead-r6d", "id": "p-x", "source": "lead", "kind": "progress"},
+            env=env,
+        )
+
+
+def test_regression_focused_done_is_read_not_delivered(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r7focus", env=env)
+    result = notify.emit(
+        event("lead-r7focus", 1, "done-1", "lead", "done"),
+        env=env,
+        delivery=delivery,
+        focus_probe=lambda _s: True,
+    )
+    assert result["reason"] == "focused"
+    assert delivery.calls == []
+    assert result["snapshot"]["unread"] is False
+    assert result["snapshot"]["delivery_attempts"] == 0
+
+
+def test_regression_superseded_during_wait_records_attempt_without_receipt(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+
+    class WaitDelivery:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def publish(self, snapshot: dict[str, Any]) -> Any:
+            self.calls.append(snapshot)
+            outer = self
+
+            class Handle:
+                def wait(self) -> None:
+                    notify.emit(
+                        event("lead-r7wait", 1, "new-work", "lead", "progress", phase="working"),
+                        env=env,
+                    )
+                    _ = outer
+
+            return Handle()
+
+    delivery = WaitDelivery()
+    notify.start("lead-r7wait", env=env)
+    result = notify.emit(
+        event("lead-r7wait", 1, "need-1", "lead", "needs_decision"), env=env, delivery=delivery
+    )
+    assert result["superseded"] is True
+    assert result["delivered"] is False
+    assert result["delivery_attempted"] is True
+    assert len(delivery.calls) == 1
+    assert notify.status("lead-r7wait", env=env)["delivery_attempts"] == 1
+    notify.emit(
+        event("lead-r7wait", 1, "need-2", "lead", "needs_decision"), env=env, delivery=delivery
+    )
+    assert len(delivery.calls) == 1
+
+
+def test_regression_probe_error_preserves_newer_claim(tmp_path: Path) -> None:
+    env = standalone_env(tmp_path)
+    delivery = FakeDelivery()
+    notify.start("lead-r7probe", env=env)
+    release_inner = threading.Event()
+    results: dict[str, Any] = {}
+
+    def inner_probe(_snapshot: dict[str, Any]) -> bool:
+        release_inner.wait(10)
+        return False
+
+    def inner() -> None:
+        results["inner"] = notify.emit(
+            event("lead-r7probe", 1, "inner-need", "lead", "needs_decision"),
+            env=env,
+            delivery=delivery,
+            focus_probe=inner_probe,
+        )
+
+    thread = threading.Thread(target=inner, daemon=True)
+
+    def outer_probe(_snapshot: dict[str, Any]) -> bool:
+        thread.start()
+        path = notify._snapshot_path("lead-r7probe", env)  # noqa: SLF001
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            claim = data.get("delivery", {}).get("claim")
+            if isinstance(claim, dict) and claim.get("event_id") == "inner-need":
+                break
+            time.sleep(0.01)
+        raise RuntimeError("probe boom")
+
+    try:
+        outer = notify.emit(
+            event("lead-r7probe", 1, "outer-need", "lead", "needs_decision"),
+            env=env,
+            delivery=delivery,
+            focus_probe=outer_probe,
+        )
+    finally:
+        release_inner.set()
+        thread.join(15)
+    assert outer["reason"] == "focus_probe_failed"
+    assert results["inner"]["delivered"] is True
+    assert len(delivery.calls) == 1

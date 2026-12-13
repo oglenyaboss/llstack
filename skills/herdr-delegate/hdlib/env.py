@@ -53,6 +53,23 @@ def run_dir(env: Mapping[str, str] | None = None, *, create: bool = True) -> Pat
     return path
 
 
+def notify_dir(env: Mapping[str, str] | None = None, *, create: bool = True) -> Path:
+    path = run_root(env) / "notify"
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def notify_muted(env: Mapping[str, str] | None = None) -> bool:
+    return environment(env).get("HD_NOTIFY", "").strip().lower() in ("off", "0", "false")
+
+
+def worker_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    merged = dict(extra or {})
+    merged["HD_WORKER"] = "1"
+    return merged
+
+
 def require_herdr_env(env: Mapping[str, str] | None = None) -> None:
     if environment(env).get("HERDR_ENV") != "1":
         raise HdError("not inside Herdr (HERDR_ENV!=1)")
