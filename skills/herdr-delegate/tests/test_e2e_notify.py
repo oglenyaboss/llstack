@@ -7,6 +7,8 @@ import queue
 import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -108,6 +110,20 @@ try:
     event = json.loads(data or b"{}")
 except Exception:
     event = {}
+result_path = os.environ.get("HD_NOTIFY_RESULT", "")
+def _record(returncode, stdout, stderr, timed_out=False):
+    if not result_path:
+        return
+    with open(result_path, "a", encoding="utf-8") as handle:
+        record = {
+            "kind": event.get("kind"),
+            "id": event.get("id"),
+            "returncode": returncode,
+            "stdout": stdout.decode("utf-8", "replace"),
+            "stderr": stderr.decode("utf-8", "replace"),
+            "timed_out": timed_out,
+        }
+        handle.write(json.dumps(record) + "\n")
 sock_path = os.environ.get("HD_CLAIM_SOCK", "")
 if sock_path and event.get("kind") not in (None, "start"):
     try:
@@ -125,23 +141,65 @@ if sock_path and event.get("kind") not in (None, "start"):
         if data_in.strip() != b"release":
             raise TimeoutError("barrier release missing")
     except (OSError, TimeoutError) as error:
-        sys.stderr.write(f"hd-wrapper barrier: {error}\n")
+        message = f"hd-wrapper barrier: {error}\n"
+        _record(124, b"", message.encode())
+        sys.stderr.write(message)
         raise SystemExit(124) from None
-result = subprocess.run([real, "notify"], input=data, capture_output=True)
+try:
+    result = subprocess.run([real, "notify"], input=data, capture_output=True, timeout=30)
+except subprocess.TimeoutExpired as error:
+    stdout = error.stdout or b""
+    stderr = error.stderr or b""
+    _record(124, stdout, stderr, True)
+    sys.stdout.buffer.write(stdout)
+    sys.stderr.buffer.write(stderr)
+    raise SystemExit(124) from None
+_record(result.returncode, result.stdout, result.stderr)
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
 raise SystemExit(result.returncode)
 """
 
+TRAP_CODE = r"""
+import json, os, sys
+from pathlib import Path
+argv = sys.argv[1:]
+name = Path(sys.argv[0]).name
+delivery_pairs = (
+    ["pane", "list"],
+    ["pane", "report-metadata"],
+    ["workspace", "list"],
+    ["notification", "show"],
+)
+delivery = name in ("notify-send", "sheprd") or argv[:2] in delivery_pairs
+if delivery:
+    path = os.environ.get("HD_TRAP_LOG", "")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"argv": sys.argv}) + "\n")
+    raise SystemExit(99)
+target = os.environ.get("HD_TRAP_TARGET", "")
+if target:
+    os.execv(target, [target] + argv)
+raise SystemExit(99)
+"""
+
 
 class Barrier:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.listener.bind(str(path))
-        self.listener.listen(1)
-        self.listener.settimeout(30)
+    def __init__(self) -> None:
+        self._closed = False
+        self._directory = tempfile.TemporaryDirectory(dir="/tmp")
+        self.path = Path(self._directory.name) / "s.sock"
         self.conn: socket.socket | None = None
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.listener.bind(str(self.path))
+            self.listener.listen(1)
+            self.listener.settimeout(30)
+        except BaseException:
+            self.listener.close()
+            self._directory.cleanup()
+            raise
 
     def wait_held(self) -> socket.socket:
         try:
@@ -170,11 +228,15 @@ class Barrier:
         self.conn = None
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self.conn is not None:
             self.conn.close()
             self.conn = None
         self.listener.close()
         self.path.unlink(missing_ok=True)
+        self._directory.cleanup()
 
 
 def _write_executable(path: Path, body: str) -> Path:
@@ -200,6 +262,7 @@ class BridgeDriver:
         )
         self.lines: queue.Queue[str] = queue.Queue()
         self._seen: list[str] = []
+        self._closed = False
 
         def pump() -> None:
             assert self.process.stdout is not None
@@ -262,6 +325,9 @@ class BridgeDriver:
         return list(json.loads(lines[0])["tools"])
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             if self.process.stdin is not None:
                 self.process.stdin.close()
@@ -271,8 +337,13 @@ class BridgeDriver:
                 self.process.kill()
                 self.process.wait(timeout=10)
         finally:
-            self._stderr_handle.close()
-            self.thread.join(timeout=10)
+            try:
+                self.thread.join(timeout=10)
+            finally:
+                if self.process.stdout is not None:
+                    self.process.stdout.close()
+                self._stderr_handle.close()
+                self.thread.join(timeout=10)
         assert self.process.poll() is not None
 
 
@@ -289,26 +360,27 @@ class Seam:
         (self.site / "sitecustomize.py").write_text(SITE_CODE, encoding="utf-8")
         self.config_path = self.root / "config.json"
         self.log_path = self.root / "platform.jsonl"
-        self.claim_sock = self.root / "claim.sock"
-        self.focus_sock = self.root / "focus.sock"
+        self.result_path = self.root / "notify-results.jsonl"
         self.wrapper_path = _write_executable(self.root / "hd-wrapper", WRAPPER_CODE)
         self.set_config({})
 
     def set_config(self, config: dict[str, Any]) -> None:
         self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
+    def _env_overrides(self) -> dict[str, str | None]:
+        return {
+            "HD_NOTIFY": None,
+            "XDG_CACHE_HOME": str(self.cache),
+            "PYTHONPATH": os.pathsep.join([str(self.site), str(SKILL)]),
+            "HD_FAKE_DELIVERY": "1",
+            "HD_FAKE_CONFIG": str(self.config_path),
+            "HD_FAKE_LOG": str(self.log_path),
+            "HD_REAL_PATH": str(HD_PATH),
+        }
+
     def base_env(self, **overrides: str | None) -> dict[str, str]:
-        env = self.env.child_env(
-            {
-                "HD_NOTIFY": None,
-                "XDG_CACHE_HOME": str(self.cache),
-                "PYTHONPATH": os.pathsep.join([str(self.site), str(SKILL)]),
-                "HD_FAKE_DELIVERY": "1",
-                "HD_FAKE_CONFIG": str(self.config_path),
-                "HD_FAKE_LOG": str(self.log_path),
-                "HD_REAL_PATH": str(HD_PATH),
-            }
-        )
+        env = self.env.child_env(self._env_overrides())
+        env["HD_NOTIFY_RESULT"] = str(self.result_path)
         for key, value in overrides.items():
             if value is None:
                 env.pop(key, None)
@@ -414,6 +486,25 @@ class Seam:
             if call[:1] == ["notify-send"] or call[:3] == ["herdr", "notification", "show"]
         ]
 
+    def notify_results(self) -> list[dict[str, Any]]:
+        if not self.result_path.is_file():
+            return []
+        return [
+            json.loads(line)
+            for line in self.result_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def barrier_result(self) -> dict[str, Any]:
+        records = [
+            record for record in self.notify_results() if record.get("kind") == "needs_decision"
+        ]
+        assert len(records) == 1, records
+        assert records[0]["timed_out"] is False, records[0]
+        assert records[0]["returncode"] == 0, records[0]
+        parsed: dict[str, Any] = json.loads(records[0]["stdout"])
+        return parsed
+
     def progress_launches(self) -> list[list[str]]:
         return [
             call
@@ -421,24 +512,13 @@ class Seam:
             if call[:3] == ["herdr", "pane", "report-metadata"]
         ]
 
-    def _hd_overrides(self) -> dict[str, str | None]:
-        return {
-            "HD_NOTIFY": None,
-            "XDG_CACHE_HOME": str(self.cache),
-            "PYTHONPATH": os.pathsep.join([str(self.site), str(SKILL)]),
-            "HD_FAKE_DELIVERY": "1",
-            "HD_FAKE_CONFIG": str(self.config_path),
-            "HD_FAKE_LOG": str(self.log_path),
-            "HD_REAL_PATH": str(HD_PATH),
-        }
-
     def spawn(self, name: str, role: str, *extra: str) -> Any:
-        result = self.env.hd("spawn", name, role, *extra, env=self._hd_overrides())
+        result = self.env.hd("spawn", name, role, *extra, env=self._env_overrides())
         assert result.returncode == 0, result.output
         return result
 
     def hd(self, *args: str, cwd: Path | None = None) -> Any:
-        result = self.env.hd(*args, cwd=cwd, env=self._hd_overrides())
+        result = self.env.hd(*args, cwd=cwd, env=self._env_overrides())
         assert result.returncode == 0, result.output
         return result
 
@@ -616,56 +696,71 @@ def test_delegate_events_accepted_only_for_registered_ask(hd_env: HdEnv) -> None
 
 def test_r2_before_claim_socket_barrier(hd_env: HdEnv) -> None:
     seam = Seam(hd_env, "r2-before")
-    barrier = Barrier(seam.claim_sock)
-    driver = seam.driver(BRIDGE_HD_PATH=str(seam.wrapper_path), HD_CLAIM_SOCK=str(seam.claim_sock))
+    barrier = Barrier()
     try:
-        driver.command({"cmd": "session_start"})
-        assert seam.status("test:p0")["generation"] == 1
-        driver.send({"cmd": "run", "text": "Which option?"})
-        barrier.wait_held()
-        assert seam.snapshot("test:p0")["delivery"]["claim"] is None
-        restarted = seam.start_session("test:p0", "restart-1")
-        assert restarted["generation"] == 2
-        assert restarted["accepted"] is True
-        barrier.release()
-        driver.wait_ok("run", timeout=30)
-        assert seam.notifications() == []
-        assert seam.platform_calls() == []
-        snapshot = seam.snapshot("test:p0")
-        assert snapshot["delivery"]["receipts"] == []
-        assert snapshot["delivery"]["attempts"] == []
-        assert snapshot["delivery"]["claim"] is None
-        assert seam.status("test:p0")["generation"] == 2
+        driver = seam.driver(BRIDGE_HD_PATH=str(seam.wrapper_path), HD_CLAIM_SOCK=str(barrier.path))
+        try:
+            driver.command({"cmd": "session_start"})
+            assert seam.status("test:p0")["generation"] == 1
+            driver.send({"cmd": "run", "text": "Which option?"})
+            barrier.wait_held()
+            assert seam.snapshot("test:p0")["delivery"]["claim"] is None
+            restarted = seam.start_session("test:p0", "restart-1")
+            assert restarted["generation"] == 2
+            assert restarted["accepted"] is True
+            barrier.release()
+            driver.wait_ok("run", timeout=30)
+            result = seam.barrier_result()
+            assert result["accepted"] is False
+            assert result["reason"] == "stale_generation"
+            assert result["superseded"] is False
+            assert result["generation"] == 2
+            assert seam.notifications() == []
+            assert seam.platform_calls() == []
+            snapshot = seam.snapshot("test:p0")
+            assert snapshot["delivery"]["receipts"] == []
+            assert snapshot["delivery"]["attempts"] == []
+            assert snapshot["delivery"]["claim"] is None
+            assert seam.status("test:p0")["generation"] == 2
+        finally:
+            driver.close()
     finally:
-        driver.close()
         barrier.close()
 
 
 def test_r2_after_claim_focus_socket_barrier(hd_env: HdEnv) -> None:
     seam = Seam(hd_env, "r2-after")
-    barrier = Barrier(seam.focus_sock)
-    driver = seam.driver(HD_FOCUS_SOCK=str(seam.focus_sock))
+    barrier = Barrier()
     try:
-        driver.command({"cmd": "session_start"})
-        assert seam.status("test:p0")["generation"] == 1
-        driver.send({"cmd": "run", "text": "Which option?"})
-        barrier.wait_held()
-        assert seam.snapshot("test:p0")["delivery"]["claim"] is not None
-        progress = seam.notify_ok(
-            seam.lead_event("test:p0", 1, "new-work", "progress", phase="working")
-        )
-        assert progress["accepted"] is True
-        barrier.release()
-        driver.wait_ok("run", timeout=30)
-        assert seam.notifications() == []
-        assert seam.platform_calls() == []
-        snapshot = seam.snapshot("test:p0")
-        assert snapshot["delivery"]["receipts"] == []
-        assert snapshot["delivery"]["attempts"] == []
-        assert snapshot["delivery"]["claim"] is None
-        assert seam.status("test:p0")["delivery_attempts"] == 0
+        driver = seam.driver(BRIDGE_HD_PATH=str(seam.wrapper_path), HD_FOCUS_SOCK=str(barrier.path))
+        try:
+            driver.command({"cmd": "session_start"})
+            assert seam.status("test:p0")["generation"] == 1
+            driver.send({"cmd": "run", "text": "Which option?"})
+            barrier.wait_held()
+            assert seam.snapshot("test:p0")["delivery"]["claim"] is not None
+            progress = seam.notify_ok(
+                seam.lead_event("test:p0", 1, "new-work", "progress", phase="working")
+            )
+            assert progress["accepted"] is True
+            barrier.release()
+            driver.wait_ok("run", timeout=30)
+            result = seam.barrier_result()
+            assert result["accepted"] is True
+            assert result["reason"] == "superseded"
+            assert result["superseded"] is True
+            assert result["delivery_attempted"] is False
+            assert result["delivered"] is False
+            assert seam.notifications() == []
+            assert seam.platform_calls() == []
+            snapshot = seam.snapshot("test:p0")
+            assert snapshot["delivery"]["receipts"] == []
+            assert snapshot["delivery"]["attempts"] == []
+            assert snapshot["delivery"]["claim"] is None
+            assert seam.status("test:p0")["delivery_attempts"] == 0
+        finally:
+            driver.close()
     finally:
-        driver.close()
         barrier.close()
 
 
@@ -749,13 +844,25 @@ def test_r2_two_leads_same_workspace_independent_snapshots(hd_env: HdEnv) -> Non
     assert len(alerts) == 1
     assert alerts[0][:3] == ["herdr", "notification", "show"]
     assert alerts[0][-1] == "request"
-    seam.notify_ok(seam.lead_event("wB:pB", 1, "wake-b", "wake"), env=env_b)
+    visited_b = seam.notify_ok(seam.lead_event("wB:pB", 1, "visit-b", "visit"), env=env_b)
+    assert visited_b["accepted"] is True
+    assert visited_b["reason"] is None
+    assert seam.snapshot("wB:pB")["visited"] is True
+    assert seam.status("wA:pA")["attention_id"] == "att-a"
+    woke_b = seam.notify_ok(seam.lead_event("wB:pB", 1, "wake-b", "wake"), env=env_b)
+    assert woke_b["accepted"] is True
+    assert woke_b["reason"] is None
+    snapshot_b = seam.snapshot("wB:pB")
+    assert snapshot_b["visited"] is False
+    assert {"generation": 1, "id": "wake-b"} in snapshot_b["seen_events"]
+    assert seam.status("wA:pA")["attention_id"] == "att-a"
     seam.notify_ok(seam.lead_event("wA:pA", 1, "visit-a", "visit"), env=env_a)
     records = {record["session"]: record for record in seam.status_all()}
     assert set(records) == {"wA:pA", "wB:pB"}
     assert records["wA:pA"]["attention_id"] == "att-a"
     assert records["wA:pA"]["visited"] is True
     assert records["wB:pB"]["attention_id"] is None
+    assert records["wB:pB"]["visited"] is False
     assert len(seam.notifications()) == 1
     seam.notify_ok(
         seam.lead_event("wA:pA", 1, "restate-a", "needs_decision", attention_id="att-a"),
@@ -764,57 +871,81 @@ def test_r2_two_leads_same_workspace_independent_snapshots(hd_env: HdEnv) -> Non
     assert len(seam.notifications()) == 1, "visit/wake must not clear or re-alert the question"
 
 
+def _signal_kinds(calls: list[list[str]]) -> list[str]:
+    kinds = []
+    for call in calls:
+        assert call[:3] == ["herdr", "notification", "show"], call
+        assert "--sound" in call, call
+        kinds.append(call[call.index("--sound") + 1])
+    return kinds
+
+
 def _parity_sequence(
     driver: BridgeDriver,
     reopen: Any,
     count: Any,
+    signals: Any,
     set_focus: Any,
     attention_retained: Any,
     attention_cleared: Any,
     visited_check: Any,
-) -> None:
-    driver.command({"cmd": "session_start"})
-    driver.command({"cmd": "run", "text": f"Which option, {SENTINEL}?"})
-    assert count() == 1
-    driver.command({"cmd": "wake", "text": "Background finished."})
-    assert count() == 1
-    driver.command({"cmd": "continuation", "text": "Which option should I take?"})
-    assert count() == 1
-    set_focus("focused")
-    driver.command({"cmd": "session_start"})
-    assert count() == 1
-    visited_check()
-    attention_retained()
-    set_focus("away")
-    driver.command({"cmd": "continuation", "text": "Which option now?"})
-    assert count() == 1
-    baseline = count()
-    driver.close()
-    driver = reopen(baseline)
-    driver.command({"cmd": "session_start"})
-    driver.command({"cmd": "continuation", "text": "Still which option?"})
-    assert count() == 1, "reload before answer must not re-alert"
-    attention_retained()
-    driver.command({"cmd": "run", "text": "Option A, decided and done."})
-    assert count() == 2
-    attention_cleared()
-    driver.close()
+) -> list[str]:
+    try:
+        driver.command({"cmd": "session_start"})
+        driver.command({"cmd": "run", "text": f"Which option, {SENTINEL}?"})
+        assert count() == 1
+        driver.command({"cmd": "wake", "text": "Background finished."})
+        assert count() == 1
+        driver.command({"cmd": "continuation", "text": "Which option should I take?"})
+        assert count() == 1
+        set_focus("focused")
+        driver.command({"cmd": "session_start"})
+        assert count() == 1
+        visited_check()
+        attention_retained()
+        set_focus("away")
+        driver.command({"cmd": "continuation", "text": "Which option now?"})
+        assert count() == 1
+        baseline = count()
+        baseline_signals = signals()
+        driver.close()
+        driver = reopen(baseline, baseline_signals)
+        driver.command({"cmd": "session_start"})
+        driver.command({"cmd": "continuation", "text": "Still which option?"})
+        assert count() == 1, "reload before answer must not re-alert"
+        attention_retained()
+        driver.command({"cmd": "run", "text": "Option A, decided and done."})
+        assert count() == 2
+        attention_cleared()
+        result: list[str] = signals()
+        return result
+    finally:
+        driver.close()
 
 
 def test_r3_with_and_without_hd_matching_signals(hd_env: HdEnv) -> None:
     with_hd = Seam(hd_env, "r3-with")
+    with_hd.set_config(
+        {
+            "worktree": {
+                "returncode": 0,
+                "stdout": json.dumps({"muted": False, "host_muted": False}),
+            }
+        }
+    )
     with_focus = with_hd.root / "focus.txt"
     with_focus.write_text("away", encoding="utf-8")
     with_entries = with_hd.root / "entries.jsonl"
     driver = with_hd.driver(
         BRIDGE_FOCUS_FILE=str(with_focus), BRIDGE_ENTRIES_FILE=str(with_entries)
     )
-    _parity_sequence(
+    with_signals = _parity_sequence(
         driver,
-        lambda _baseline: with_hd.driver(
+        lambda _baseline, _signals: with_hd.driver(
             BRIDGE_FOCUS_FILE=str(with_focus), BRIDGE_ENTRIES_FILE=str(with_entries)
         ),
         lambda: len(with_hd.notifications()),
+        lambda: _signal_kinds(with_hd.notifications()),
         lambda value: with_focus.write_text(value, encoding="utf-8"),
         lambda: _assert_hd_attention(with_hd),
         lambda: _assert_hd_cleared(with_hd),
@@ -839,9 +970,11 @@ def test_r3_with_and_without_hd_matching_signals(hd_env: HdEnv) -> None:
     }
     state_holder: dict[str, BridgeDriver] = {}
     base = {"count": 0}
+    signal_base: dict[str, list[str]] = {"signals": []}
 
-    def solo_driver(baseline: int = 0) -> BridgeDriver:
+    def solo_driver(baseline: int = 0, baseline_signals: list[str] | None = None) -> BridgeDriver:
         base["count"] = baseline
+        signal_base["signals"] = list(baseline_signals or [])
         created = standalone.driver(**solo_env)
         state_holder["driver"] = created
         return created
@@ -849,19 +982,22 @@ def test_r3_with_and_without_hd_matching_signals(hd_env: HdEnv) -> None:
     def solo_count() -> int:
         return base["count"] + len(state_holder["driver"].launches())
 
+    def solo_signals() -> list[str]:
+        return signal_base["signals"] + _signal_kinds(state_holder["driver"].launches())
+
     first = solo_driver()
-    try:
-        _parity_sequence(
-            first,
-            solo_driver,
-            solo_count,
-            lambda value: solo_focus.write_text(value, encoding="utf-8"),
-            lambda: _assert_standalone_attention(state_holder["driver"]),
-            lambda: _assert_standalone_cleared(state_holder["driver"]),
-            lambda: _assert_standalone_visited(state_holder["driver"]),
-        )
-    finally:
-        pass
+    solo_result = _parity_sequence(
+        first,
+        solo_driver,
+        solo_count,
+        solo_signals,
+        lambda value: solo_focus.write_text(value, encoding="utf-8"),
+        lambda: _assert_standalone_attention(state_holder["driver"]),
+        lambda: _assert_standalone_cleared(state_holder["driver"]),
+        lambda: _assert_standalone_visited(state_holder["driver"]),
+    )
+    assert with_signals == ["request", "done"]
+    assert solo_result == with_signals
 
 
 def _assert_hd_attention(seam: Seam) -> None:
@@ -1071,8 +1207,32 @@ def test_r4_standalone_copied_extension_without_hd(hd_env: HdEnv) -> None:
 
 def test_default_delivery_stays_disabled_without_shim(hd_env: HdEnv) -> None:
     seam = Seam(hd_env, "r-default")
+    trap_dir = seam.root / "trap"
+    trap_dir.mkdir()
+    trap_log = seam.root / "trap.jsonl"
+    for name in ("herdr", "sheprd", "notify-send"):
+        _write_executable(trap_dir / name, TRAP_CODE)
     env = seam.base_env(PYTHONPATH=None, HD_FAKE_DELIVERY=None)
     env["PYTHONPATH"] = str(SKILL)
+    env["PATH"] = os.pathsep.join([str(trap_dir), env["PATH"]])
+    env["HD_TRAP_LOG"] = str(trap_log)
+    env["HD_TRAP_TARGET"] = str(Path(__file__).resolve().parent / "pyfake" / "herdr")
+    factory_code = (
+        "import json, os\n"
+        "from hdlib.delivery import create_delivery_adapter\n"
+        "adapter = create_delivery_adapter(env=dict(os.environ))\n"
+        "print(json.dumps({'enabled': adapter.enabled, 'reason': adapter.publish({}).reason}))\n"
+    )
+    factory = subprocess.run(
+        [sys.executable, "-c", factory_code],
+        cwd=str(hd_env.repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert factory.returncode == 0, factory.stdout + factory.stderr
+    assert json.loads(factory.stdout) == {"enabled": False, "reason": "disabled"}
     start = seam.notify_ok(
         {"v": 1, "session": "test:p0", "id": "start-1", "source": "lead", "kind": "start"},
         env=env,
@@ -1080,6 +1240,13 @@ def test_default_delivery_stays_disabled_without_shim(hd_env: HdEnv) -> None:
     assert start["accepted"] is True
     done = seam.notify_ok(seam.lead_event("test:p0", 1, "done-1", "done"), env=env)
     assert done["accepted"] is True
+    assert done["reason"] is None
     assert done["delivered"] is False
     assert done["delivery_attempted"] is False
+    trap_calls = (
+        []
+        if not trap_log.is_file()
+        else [json.loads(line) for line in trap_log.read_text(encoding="utf-8").splitlines()]
+    )
+    assert trap_calls == []
     assert not seam.log_path.exists()
