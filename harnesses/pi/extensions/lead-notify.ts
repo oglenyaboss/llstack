@@ -28,6 +28,14 @@ export interface LeadNotifySnapshot {
 	generation?: number;
 }
 
+export interface WorktreeStatusResult {
+	status?: number;
+	returncode?: number;
+	stdout?: string;
+	stderr?: string;
+	timedOut?: boolean;
+}
+
 export interface LeadNotifyDeps {
 	env?: Record<string, string | undefined>;
 	mode?: string;
@@ -42,6 +50,7 @@ export interface LeadNotifyDeps {
 	launch?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	launchNotify?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	focusProbe?: (snapshot: LeadNotifySnapshot) => boolean;
+	worktreeStatus?: (argv: string[]) => WorktreeStatusResult;
 	route?: "auto" | "sheprd" | "os";
 	platform?: string;
 	pendingWork?: () => unknown;
@@ -438,9 +447,35 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			return "ok";
 		}
 
-		function focusedNow(kind: string): boolean {
-			if (!deps.focusProbe) return false;
-			try { return deps.focusProbe(snapshotFor(kind)) === true; } catch { return false; }
+		type FocusState = "focused" | "away" | "unknown";
+		function focusedNow(kind: string): FocusState {
+			if (!deps.focusProbe) return "away";
+			try {
+				const value: unknown = deps.focusProbe(snapshotFor(kind));
+				if (value === true) return "focused";
+				if (value === false) return "away";
+				return "unknown";
+			} catch { return "unknown"; }
+		}
+		function resolveStandaloneRoute(): "os" | "sheprd" | null {
+			if (env.HERDR_ENV !== "1") return routePref === "sheprd" ? "sheprd" : "os";
+			const probe = deps.worktreeStatus;
+			if (!probe) return null;
+			let result: unknown;
+			try { result = probe(["sheprd", "worktree", "status", "--json"]); } catch { return null; }
+			const rec = asRecord(result);
+			if (!rec || rec.timedOut === true) return null;
+			const rawStatus = typeof rec.status === "number" ? rec.status : typeof rec.returncode === "number" ? rec.returncode : undefined;
+			if (rawStatus === undefined || !Number.isInteger(rawStatus)) return null;
+			if (rawStatus === 3 || rawStatus === 5) return routePref === "sheprd" ? null : "os";
+			if (rawStatus !== 0) return null;
+			if (typeof rec.stdout !== "string") return null;
+			let payload: Record<string, unknown> | null;
+			try { payload = asRecord(JSON.parse(rec.stdout)); } catch { return null; }
+			if (!payload || Array.isArray(payload)) return null;
+			if (typeof payload.muted !== "boolean" || typeof payload.host_muted !== "boolean") return null;
+			if (payload.muted || payload.host_muted) return null;
+			return routePref === "os" ? "os" : "sheprd";
 		}
 
 		async function forwardVisit(): Promise<void> {
@@ -455,17 +490,19 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const launchFn = deps.launchNotify ?? deps.launch;
 			if (!launchFn) return;
 			if (platform().startsWith("darwin")) return;
+			const route = resolveStandaloneRoute();
+			if (!route) return;
 			const label = LABELS[kind];
 			const body = `${project} · ${label}`;
-			const argv = routePref === "sheprd"
+			const argv = route === "sheprd"
 				? ["herdr", "notification", "show", label, "--body", body, "--sound", kind === "done" ? "done" : "request"]
 				: ["notify-send", "-a", "hd", "-u", kind === "done" ? "normal" : "critical", label, body];
 			try { await launchFn(argv, snapshotFor(kind)); } catch {}
 		}
 
-		async function publishStandalone(kind: HandbackKind, focused: boolean): Promise<void> {
+		async function publishStandalone(kind: HandbackKind, focusState: FocusState): Promise<void> {
 			const st = ensureState();
-			if (focused || isMuted(env)) {
+			if (focusState !== "away" || isMuted(env)) {
 				if (st.attention) st.attention.soundDone = true;
 				persist();
 				return;
@@ -544,7 +581,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			return pendingFromHolds(rawSessionId);
 		}
 
-		async function publish(kind: HandbackKind, focused: boolean): Promise<void> {
+		async function publish(kind: HandbackKind, focusState: FocusState): Promise<void> {
 			const st = ensureState();
 			const prior = { attention: st.attention ? { ...st.attention } : null, unread: st.unread, visited: st.visited };
 			if (kind === "done") {
@@ -560,7 +597,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			if (resolveHdPath()) {
 				const outcome = await sendHd(kind, kind !== "done" && attId ? { attention_id: attId } : {});
 				if (outcome === "ok") {
-					if (focused) await forwardVisit();
+					if (focusState === "focused") await forwardVisit();
 					else persist();
 					return;
 				}
@@ -572,14 +609,14 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 					return;
 				}
 			}
-			if (focused) {
-				await publishStandalone(kind, true);
+			if (focusState === "focused") {
+				await publishStandalone(kind, "focused");
 				st.visited = true;
 				st.unread = false;
 				persist();
 				return;
 			}
-			await publishStandalone(kind, false);
+			await publishStandalone(kind, focusState);
 		}
 
 		pi.on("session_start", async (_event, ctx) => {
@@ -597,7 +634,7 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 				await sendHd("start");
 				persist();
 			}
-			if (focusedNow("visit") && (st.attention || st.unread)) {
+			if (focusedNow("visit") === "focused" && (st.attention || st.unread)) {
 				await forwardVisit();
 			}
 		});
@@ -707,8 +744,8 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			if (wakeRun && !ownerInput) { finish(); return; }
 			if (!explicit && pendingBackground()) { finish(); return; }
 			if (kind === "done" && st.attention) { finish(); return; }
-			const focused = focusedNow(kind);
-			await publish(kind, focused);
+			const focusState = focusedNow(kind);
+			await publish(kind, focusState);
 			finish();
 		});
 

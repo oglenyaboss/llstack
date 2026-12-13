@@ -565,6 +565,162 @@ describe("lead-notify", () => {
 		expect(launches.length).toBe(0);
 	});
 
+	test("parity auto inside Herdr with available unmuted sheprd uses herdr route once", async () => {
+		const probeArgv: string[][] = [];
+		const { api, launches } = install({
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			worktreeStatus: (argv: string[]) => { probeArgv.push([...argv]); return { status: 0, stdout: JSON.stringify({ muted: false, host_muted: false }) }; },
+		});
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(probeArgv).toEqual([["sheprd", "worktree", "status", "--json"]]);
+		expect(launches.length).toBe(1);
+		expect(launches[0]?.slice(0, 3)).toEqual(["herdr", "notification", "show"]);
+	});
+
+	test("parity auto definite unavailable 3 and 5 fall back to OS once", async () => {
+		for (const code of [3, 5]) {
+			const { api, launches } = install({
+				env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+				worktreeStatus: () => ({ status: code, stdout: "" }),
+			});
+			const ctx = makeCtx();
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Finished.");
+			expect(launches.length).toBe(1);
+			expect(launches[0]?.[0]).toBe("notify-send");
+		}
+	});
+
+	test("parity forced sheprd definite unavailable is silent", async () => {
+		const { api, launches } = install({
+			route: "sheprd",
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			worktreeStatus: () => ({ status: 5, stdout: "" }),
+		});
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(0);
+	});
+
+	test("parity ambiguous malformed and missing probes inside Herdr are silent even forced OS", async () => {
+		const cases: Array<Record<string, unknown>> = [
+			{ route: "os" },
+			{ route: "os", worktreeStatus: () => { throw new Error("boom"); } },
+			{ route: "os", worktreeStatus: () => ({ status: 0, stdout: "{}", timedOut: true }) },
+			{ route: "os", worktreeStatus: () => ({ status: 1, stdout: "" }) },
+			{ route: "os", worktreeStatus: () => ({ status: "0", stdout: JSON.stringify({ muted: false, host_muted: false }) }) },
+			{ route: "os", worktreeStatus: () => ({ status: 0, stdout: "not json" }) },
+			{ route: "os", worktreeStatus: () => ({ status: 0, stdout: JSON.stringify({ muted: false }) }) },
+			{ route: "os", worktreeStatus: () => ({ status: 0, stdout: JSON.stringify({ muted: "no", host_muted: false }) }) },
+			{ route: "auto", worktreeStatus: () => ({ status: 2, stdout: "" }) },
+		];
+		for (const deps of cases) {
+			const { api, launches } = install({ env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" }, ...deps });
+			const ctx = makeCtx();
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Finished.");
+			expect(launches.length).toBe(0);
+		}
+	});
+
+	test("parity either worktree mute inside Herdr is silent even forced OS", async () => {
+		for (const payload of [{ muted: true, host_muted: false }, { muted: false, host_muted: true }]) {
+			const { api, launches } = install({
+				route: "os",
+				env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+				worktreeStatus: () => ({ status: 0, stdout: JSON.stringify(payload) }),
+			});
+			const ctx = makeCtx();
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Which option?");
+			expect(launches.length).toBe(0);
+		}
+	});
+
+	test("parity outside Herdr auto uses OS without probing", async () => {
+		let probes = 0;
+		const { api, launches } = install({ worktreeStatus: () => { probes++; return { status: 0, stdout: JSON.stringify({ muted: false, host_muted: false }) }; } });
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(probes).toBe(0);
+		expect(launches.length).toBe(1);
+		expect(launches[0]?.[0]).toBe("notify-send");
+	});
+
+	test("parity forced OS inside Herdr available uses OS once", async () => {
+		const { api, launches } = install({
+			route: "os",
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			worktreeStatus: () => ({ status: 0, stdout: JSON.stringify({ muted: false, host_muted: false }) }),
+		});
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(launches.length).toBe(1);
+		expect(launches[0]?.[0]).toBe("notify-send");
+	});
+
+	test("parity throwing or nonboolean focus probe suppresses", async () => {
+		const probes: Array<() => unknown> = [() => { throw new Error("boom"); }, () => "away" as unknown];
+		for (const focusProbe of probes) {
+			const { api, launches } = install({ focusProbe });
+			const ctx = makeCtx();
+			await api.emit("session_start", {}, ctx);
+			await replyRun(api, ctx, "Finished.");
+			expect(launches.length).toBe(0);
+		}
+	});
+
+	test("parity launch error attempts one route only", async () => {
+		const attempts: string[][] = [];
+		const { api } = install({
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			worktreeStatus: () => ({ status: 0, stdout: JSON.stringify({ muted: false, host_muted: false }) }),
+			launch: (argv: string[]) => { attempts.push([...argv]); throw new Error("launch failed"); },
+		});
+		const ctx = makeCtx();
+		await api.emit("session_start", {}, ctx);
+		await replyRun(api, ctx, "Finished.");
+		expect(attempts.length).toBe(1);
+		expect(attempts[0]?.slice(0, 3)).toEqual(["herdr", "notification", "show"]);
+	});
+
+	test("parity focused question never sounds again in same attention after reload", async () => {
+		const entries: Array<Record<string, unknown>> = [];
+		let focused = true;
+		const first = install({ focusProbe: () => focused }, entries);
+		const ctx1 = makeCtx(entries);
+		await first.api.emit("session_start", {}, ctx1);
+		await replyRun(first.api, ctx1, "Which option?");
+		expect(first.launches.length).toBe(0);
+		focused = false;
+		const second = install({ focusProbe: () => focused }, entries);
+		const ctx2 = makeCtx(entries);
+		await second.api.emit("session_start", {}, ctx2);
+		await continuationRun(second.api, ctx2, "Which option should I take?");
+		expect(second.launches.length).toBe(0);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+	});
+
+	test("parity muted question never sounds again in same attention after reload", async () => {
+		const entries: Array<Record<string, unknown>> = [];
+		const first = install({ env: { HD_NOTIFY: "off" } }, entries);
+		const ctx1 = makeCtx(entries);
+		await first.api.emit("session_start", {}, ctx1);
+		await replyRun(first.api, ctx1, "Which option?");
+		expect(first.launches.length).toBe(0);
+		const second = install({}, entries);
+		const ctx2 = makeCtx(entries);
+		await second.api.emit("session_start", {}, ctx2);
+		await continuationRun(second.api, ctx2, "Which option should I take?");
+		expect(second.launches.length).toBe(0);
+		expect(lastState(entries)?.attention?.kind).toBe("needs_decision");
+	});
+
 	test("default export registers the handback tool in interactive mode", () => {
 		const api = createApi();
 		leadNotify(api as never);
