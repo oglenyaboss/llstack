@@ -1110,8 +1110,8 @@ def _install_real_runner_patches(
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
         return subprocess.CompletedProcess(argv, 5, stdout="", stderr="")
 
-    monkeypatch.setattr(delivery.subprocess, "run", fake_run)
-    monkeypatch.setattr(delivery.subprocess, "Popen", _fail_on_launch)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", _fail_on_launch)
     return run_calls
 
 
