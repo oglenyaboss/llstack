@@ -65,7 +65,7 @@ if os.environ.get("HD_FAKE_DELIVERY") == "1":
                     path = Path(p); path.parent.mkdir(parents=True, exist_ok=True)
                     with path.open("a", encoding="utf-8") as h:
                         h.write(json.dumps({"kind": kind, "argv": list(argv)}) + "\n")
-            def run(self, argv, *, timeout):
+            def run(self, argv, *, timeout, workspace_id=None):
                 argv = list(argv); self._log("run", argv); cfg = self._cfg()
                 if argv[:3] == ["herdr", "pane", "list"]:
                     sock_path = os.environ.get("HD_FOCUS_SOCK", "")

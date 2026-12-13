@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
 import sys
 import threading
@@ -44,7 +45,9 @@ class RunResult:
 
 
 class Runner(Protocol):
-    def run(self, argv: Sequence[str], *, timeout: float) -> Any: ...
+    def run(
+        self, argv: Sequence[str], *, timeout: float, workspace_id: str | None = None
+    ) -> Any: ...
 
     def launch(self, argv: Sequence[str]) -> Any: ...
 
@@ -93,14 +96,21 @@ class SubprocessRunner:
         self._env = dict(env) if env is not None else None
         self._wait_timeout_s = wait_timeout_s
 
-    def run(self, argv: Sequence[str], *, timeout: float) -> RunResult:
+    def run(
+        self, argv: Sequence[str], *, timeout: float, workspace_id: str | None = None
+    ) -> RunResult:
+        env = self._env
+        if workspace_id is not None:
+            env = dict(self._env) if self._env is not None else dict(os.environ)
+            env["HERDR_WORKSPACE_ID"] = workspace_id
+            env.pop("HC_TERMINAL_ID", None)
         try:
             completed = subprocess.run(
                 list(argv),
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env=self._env,
+                env=env,
             )
         except subprocess.TimeoutExpired:
             return RunResult(returncode=None, timed_out=True)
@@ -327,8 +337,8 @@ class DeliveryAdapter:
         with self._lock:
             self._prepared.pop(key, None)
 
-    def _run(self, argv: Sequence[str]) -> RunResult:
-        raw = self._runner.run(list(argv), timeout=self._timeout_s)
+    def _run(self, argv: Sequence[str], *, workspace_id: str | None = None) -> RunResult:
+        raw = self._runner.run(list(argv), timeout=self._timeout_s, workspace_id=workspace_id)
         if isinstance(raw, RunResult):
             return raw
         returncode = getattr(raw, "returncode", None)
@@ -370,9 +380,11 @@ class DeliveryAdapter:
             self._body(state, snapshot),
         ]
 
-    def _route_outcome(self) -> str:
+    def _route_outcome(self, workspace_id: str) -> str:
         try:
-            result = self._run(["sheprd", "worktree", "status", "--json"])
+            result = self._run(
+                ["sheprd", "worktree", "status", "--json"], workspace_id=workspace_id
+            )
         except Exception:
             raise HdError("focus probe ambiguous") from None
         if result.timed_out:
@@ -403,7 +415,7 @@ class DeliveryAdapter:
             raise HdError("focus probe ambiguous")
         return result
 
-    def _focused(self, session: str) -> bool:
+    def _focused(self, session: str) -> tuple[bool, str]:
         pane_result = self._probe_run(["herdr", "pane", "list"])
         pane_payload = _json_value(pane_result.stdout)
         panes: Any = None
@@ -420,11 +432,11 @@ class DeliveryAdapter:
         pane_focused = pane.get("focused")
         if not isinstance(pane_focused, bool):
             raise HdError("focus probe ambiguous")
-        if not pane_focused:
-            return False
         workspace_id = pane.get("workspace_id")
-        if not isinstance(workspace_id, str) or not workspace_id:
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
             raise HdError("focus probe ambiguous")
+        if not pane_focused:
+            return (False, workspace_id)
         focused_count = sum(
             1 for item in panes if isinstance(item, dict) and item.get("focused") is True
         )
@@ -453,7 +465,7 @@ class DeliveryAdapter:
         if window_result.timed_out:
             raise HdError("focus probe ambiguous")
         if window_result.returncode in SHEPRD_DEFINITE_UNAVAILABLE:
-            return False
+            return (False, workspace_id)
         if window_result.returncode != 0:
             raise HdError("focus probe ambiguous")
         windows = _windows_from(window_result.stdout)
@@ -469,13 +481,13 @@ class DeliveryAdapter:
             if flag:
                 active.append(window)
         if not active:
-            return False
+            return (False, workspace_id)
         if len(active) != 1:
             raise HdError("focus probe ambiguous")
         active_workspace = active[0].get("workspace")
         if not isinstance(active_workspace, str) or not active_workspace:
             raise HdError("focus probe ambiguous")
-        return active_workspace == workspace_id
+        return (active_workspace == workspace_id, workspace_id)
 
     def focus_probe(self, snapshot: Mapping[str, Any]) -> bool:
         key = _prep_key(snapshot) if isinstance(snapshot, Mapping) else None
@@ -495,8 +507,8 @@ class DeliveryAdapter:
             self._discard_prepared(key)
             raise HdError("focus probe ambiguous")
         try:
-            focused = self._focused(session)
-            outcome = self._route_outcome()
+            focused, workspace_id = self._focused(session)
+            outcome = self._route_outcome(workspace_id)
         except HdError:
             self._discard_prepared(key)
             raise

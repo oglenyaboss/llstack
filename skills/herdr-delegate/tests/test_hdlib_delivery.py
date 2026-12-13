@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 from hdlib import delivery, notify
@@ -39,7 +41,9 @@ class FakeRunner:
         self.launch_returncode = 0
         self.launch_error: Exception | None = None
 
-    def run(self, argv: Sequence[str], *, timeout: float) -> RunResult:
+    def run(
+        self, argv: Sequence[str], *, timeout: float, workspace_id: str | None = None
+    ) -> RunResult:
         call = list(argv)
         self.run_calls.append(call)
         self.run_timeouts.append(timeout)
@@ -1076,3 +1080,137 @@ def test_capacity_newer_same_session_revision_replaces_only_older_stale() -> Non
     assert adapter.publish(snap(revision=7)).reason == "not_prepared"
     assert adapter.publish(snap(revision=7 + MAX_PREPARED + 5)).wait() == 0
     assert len(runner.launch_calls) == 1
+
+
+RecordedCalls = list[tuple[list[str], Optional[dict[str, str]]]]
+
+
+def _fail_on_launch(argv: Any, **kwargs: Any) -> Any:
+    pytest.fail(f"unexpected launch: {list(argv)}")
+
+
+def _install_real_runner_patches(
+    monkeypatch: pytest.MonkeyPatch,
+    panes: list[dict[str, Any]],
+) -> RecordedCalls:
+    run_calls: RecordedCalls = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        call = list(argv)
+        env = kwargs.get("env")
+        run_calls.append((call, dict(env) if env is not None else None))
+        if call[:3] == ["herdr", "pane", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"result": {"panes": panes}}), stderr=""
+            )
+        if call[:3] == ["sheprd", "worktree", "status"]:
+            source = env if env is not None else os.environ
+            workspace = source.get("HERDR_WORKSPACE_ID", "")
+            payload = {"workspace": workspace, "muted": workspace == "w2", "host_muted": False}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(argv, 5, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", _fail_on_launch)
+    return run_calls
+
+
+def _status_calls(calls: RecordedCalls) -> RecordedCalls:
+    return [call for call in calls if call[0][:3] == ["sheprd", "worktree", "status"]]
+
+
+@pytest.mark.parametrize("route", ["auto", "os"])
+@pytest.mark.parametrize(
+    "caller_env",
+    [
+        {"HC_TERMINAL_ID": "term-1"},
+        {"HERDR_WORKSPACE_ID": "w1", "HC_TERMINAL_ID": "term-1"},
+    ],
+    ids=["missing-workspace", "stale-w1"],
+)
+def test_r1_muted_w2_status_bound_to_pane_workspace_real_runner(
+    monkeypatch: pytest.MonkeyPatch, route: str, caller_env: dict[str, str]
+) -> None:
+    panes = [away_pane("w1:p1", "w1"), away_pane("w2:p1", "w2")]
+    run_calls = _install_real_runner_patches(monkeypatch, panes)
+    configured = dict(caller_env)
+    original = dict(configured)
+    environ_before = (os.environ.get("HERDR_WORKSPACE_ID"), os.environ.get("HC_TERMINAL_ID"))
+    adapter = DeliveryAdapter(
+        enabled=True, route=route, project="llstack", env=configured, platform="linux"
+    )
+    muted_snapshot = snap(session="w2:p1")
+    assert adapter.focus_probe(muted_snapshot) is False
+    statuses = _status_calls(run_calls)
+    assert len(statuses) == 1
+    status_env = statuses[0][1]
+    assert status_env is not None
+    assert status_env["HERDR_WORKSPACE_ID"] == "w2"
+    assert "HC_TERMINAL_ID" not in status_env
+    pane_list_envs = [env for argv, env in run_calls if argv[:3] == ["herdr", "pane", "list"]]
+    assert pane_list_envs == [original]
+    handle = adapter.publish(muted_snapshot)
+    assert handle.reason == "muted"
+    assert handle.wait() != 0
+    assert adapter.focus_probe(snap(session="w1:p1", revision=8)) is False
+    statuses = _status_calls(run_calls)
+    assert len(statuses) == 2
+    second_status_env = statuses[1][1]
+    assert second_status_env is not None
+    assert second_status_env["HERDR_WORKSPACE_ID"] == "w1"
+    assert "HC_TERMINAL_ID" not in second_status_env
+    pane_list_envs = [env for argv, env in run_calls if argv[:3] == ["herdr", "pane", "list"]]
+    assert pane_list_envs == [original, original]
+    assert configured == original
+    assert (os.environ.get("HERDR_WORKSPACE_ID"), os.environ.get("HC_TERMINAL_ID")) == (
+        environ_before
+    )
+
+
+def test_r1_status_env_copies_os_environ_only_when_unconfigured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1")
+    monkeypatch.setenv("HC_TERMINAL_ID", "term-os")
+    monkeypatch.delenv("HD_NOTIFY", raising=False)
+    panes = [away_pane("w1:p1", "w1"), away_pane("w2:p1", "w2")]
+    run_calls = _install_real_runner_patches(monkeypatch, panes)
+    adapter = DeliveryAdapter(enabled=True, route="auto", project="llstack", platform="linux")
+    muted_snapshot = snap(session="w2:p1")
+    assert adapter.focus_probe(muted_snapshot) is False
+    statuses = _status_calls(run_calls)
+    assert len(statuses) == 1
+    status_env = statuses[0][1]
+    assert status_env is not None
+    assert status_env["HERDR_WORKSPACE_ID"] == "w2"
+    assert "HC_TERMINAL_ID" not in status_env
+    assert status_env.get("PATH") == os.environ.get("PATH")
+    pane_list_envs = [env for argv, env in run_calls if argv[:3] == ["herdr", "pane", "list"]]
+    assert pane_list_envs == [None]
+    assert adapter.publish(muted_snapshot).reason == "muted"
+    assert os.environ.get("HERDR_WORKSPACE_ID") == "w1"
+    assert os.environ.get("HC_TERMINAL_ID") == "term-os"
+
+
+@pytest.mark.parametrize(
+    "workspace_value",
+    ["__missing__", "", "   ", None, 42, ["w2"]],
+)
+def test_r2_away_pane_without_valid_workspace_fails_closed_before_status(
+    monkeypatch: pytest.MonkeyPatch, workspace_value: Any
+) -> None:
+    pane: dict[str, Any] = {"pane_id": "w2:p1", "focused": False}
+    if workspace_value != "__missing__":
+        pane["workspace_id"] = workspace_value
+    run_calls = _install_real_runner_patches(monkeypatch, [pane])
+    configured = {"HERDR_WORKSPACE_ID": "w1", "HC_TERMINAL_ID": "term-1"}
+    adapter = DeliveryAdapter(
+        enabled=True, route="auto", project="llstack", env=configured, platform="linux"
+    )
+    with pytest.raises(HdError):
+        adapter.focus_probe(snap(session="w2:p1"))
+    assert _status_calls(run_calls) == []
+    assert len(run_calls) == 1
+    assert run_calls[0][0][:3] == ["herdr", "pane", "list"]
+    assert adapter.publish(snap(session="w2:p1")).reason == "not_prepared"
+    assert configured == {"HERDR_WORKSPACE_ID": "w1", "HC_TERMINAL_ID": "term-1"}
