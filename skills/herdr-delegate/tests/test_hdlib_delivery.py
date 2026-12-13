@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
@@ -1267,6 +1268,111 @@ def test_r2_plain_away_forced_sheprd_unavailable_no_launch() -> None:
     assert handle.reason == "sheprd_unavailable"
     assert runner.launch_calls == []
     assert runner.launches_matching("notify-send") == []
+
+
+def _helper_invocations(runner: FakeRunner) -> list[list[str]]:
+    return [
+        call
+        for call in runner.launch_calls
+        if any(str(item).endswith("omarchy.py") for item in call)
+    ]
+
+
+def test_r1_plain_omarchy_opt_in_away_question_uses_sibling_helper_once() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner, plain_omarchy=True, env={"HD_PI_FOOT_FOCUS": "away"})
+    snapshot = snap(
+        session="lead-plain",
+        phase="needs_decision",
+        attention_id="att-1",
+        attention_unresolved=True,
+        pr=128,
+    )
+    assert adapter.focus_probe(snapshot) is False
+    assert runner.run_calls == []
+    handle = adapter.publish(snapshot)
+    assert handle.wait() == 0
+    helper = str(Path(delivery.__file__).with_name("omarchy.py").resolve())
+    assert runner.launch_calls == [
+        [
+            sys.executable,
+            "-I",
+            helper,
+            "notify-send",
+            "-a",
+            "hd",
+            "-u",
+            "critical",
+            "Needs decision",
+            "llstack · Needs decision · PR #128",
+        ]
+    ]
+    second = adapter.publish(snapshot)
+    assert second.wait() != 0
+    assert second.reason == "not_prepared"
+    assert len(runner.launch_calls) == 1
+    assert len(_helper_invocations(runner)) == 1
+
+
+def test_r1_plain_omarchy_never_used_for_forced_sheprd_muted_or_herdr() -> None:
+    forced_runner = FakeRunner(platform_handler())
+    forced = make_adapter(
+        forced_runner,
+        route="sheprd",
+        plain_omarchy=True,
+        env={"HD_PI_FOOT_FOCUS": "away"},
+    )
+    snapshot = snap(session="lead-plain")
+    assert forced.focus_probe(snapshot) is False
+    handle = forced.publish(snapshot)
+    assert handle.wait() != 0
+    assert handle.reason == "sheprd_unavailable"
+    assert forced_runner.launch_calls == []
+    assert _helper_invocations(forced_runner) == []
+
+    muted_runner = FakeRunner(platform_handler())
+    muted = make_adapter(
+        muted_runner,
+        plain_omarchy=True,
+        env={"HD_PI_FOOT_FOCUS": "away", "HD_NOTIFY": "off"},
+    )
+    assert muted.focus_probe(snapshot) is False
+    assert muted.publish(snapshot).reason == "muted"
+    assert muted_runner.launch_calls == []
+    assert muted_runner.run_calls == []
+    assert _helper_invocations(muted_runner) == []
+
+    disabled_runner = FakeRunner(platform_handler())
+    disabled = DeliveryAdapter(
+        runner=disabled_runner,
+        env={"HD_PI_FOOT_FOCUS": "away"},
+        platform="linux",
+        project="llstack",
+        plain_omarchy=True,
+    )
+    assert disabled.focus_probe(snapshot) is False
+    assert disabled.publish(snapshot).reason == "disabled"
+    assert disabled_runner.launch_calls == []
+    assert _helper_invocations(disabled_runner) == []
+
+    herdr_runner = FakeRunner(platform_handler())
+    herdr = make_adapter(
+        herdr_runner,
+        route="os",
+        plain_omarchy=True,
+        env={
+            "HD_PI_FOOT_FOCUS": "away",
+            "HERDR_ENV": "1",
+            "HERDR_PANE_ID": "wA:pA",
+        },
+    )
+    herdr_snapshot = snap(session="wA:pA", pr=128)
+    assert herdr.focus_probe(herdr_snapshot) is False
+    assert herdr.publish(herdr_snapshot).wait() == 0
+    assert herdr_runner.launch_calls == [
+        ["notify-send", "-a", "hd", "-u", "normal", "Done", "llstack · Done · PR #128"]
+    ]
+    assert _helper_invocations(herdr_runner) == []
 
 
 @pytest.mark.parametrize(

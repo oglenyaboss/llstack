@@ -1,9 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const TOOL_NAME = "lead_handback";
@@ -54,6 +54,7 @@ export interface LeadNotifyDeps {
 	runHd?: (hdPath: string, event: Record<string, unknown>) => HdRunResult | Promise<HdRunResult | void> | void;
 	launch?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
 	launchNotify?: (argv: string[], snapshot: LeadNotifySnapshot) => unknown;
+	omarchyHelper?: string;
 	focusProbe?: (snapshot: LeadNotifySnapshot) => boolean;
 	footFocus?: FootFocusStreams;
 	worktreeStatus?: (argv: string[]) => WorktreeStatusResult;
@@ -579,7 +580,6 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 
 		async function standaloneLaunch(kind: HandbackKind): Promise<void> {
 			const launchFn = deps.launchNotify ?? deps.launch;
-			if (!launchFn) return;
 			if (platform().startsWith("darwin")) return;
 			const route = resolveStandaloneRoute();
 			if (!route) return;
@@ -588,7 +588,17 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const argv = route === "sheprd"
 				? ["herdr", "notification", "show", label, "--body", body, "--sound", kind === "done" ? "done" : "request"]
 				: ["notify-send", "-a", "hd", "-u", kind === "done" ? "normal" : "critical", label, body];
-			try { await launchFn(argv, snapshotFor(kind)); } catch {}
+			if (launchFn) {
+				try { await launchFn(argv, snapshotFor(kind)); } catch {}
+				return;
+			}
+			const helper = deps.omarchyHelper;
+			if (!footEligible || platform() !== "linux" || route !== "os" || typeof helper !== "string" || !isAbsolute(helper)) return;
+			await new Promise<void>((resolvePromise) => {
+				try {
+					execFile("python3", ["-I", helper, ...argv], { timeout: 8000 }, () => resolvePromise());
+				} catch { resolvePromise(); }
+			});
 		}
 
 		async function publishStandalone(kind: HandbackKind, focusState: FocusState): Promise<void> {
