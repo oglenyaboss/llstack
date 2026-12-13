@@ -5,7 +5,6 @@ import math
 import subprocess
 import sys
 import threading
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -293,7 +292,7 @@ class DeliveryAdapter:
             else SubprocessRunner(env=self._env, wait_timeout_s=float(launch_wait_timeout_s))
         )
         self._lock = threading.Lock()
-        self._prepared: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+        self._prepared: dict[tuple[str, int, int], str] = {}
 
     @property
     def enabled(self) -> bool:
@@ -501,12 +500,19 @@ class DeliveryAdapter:
         except HdError:
             self._discard_prepared(key)
             raise
+        if focused:
+            self._discard_prepared(key)
+            return True
         if key is not None:
             with self._lock:
+                stale = [
+                    known for known in self._prepared if known[0] == key[0] and known[2] < key[2]
+                ]
+                for known in stale:
+                    del self._prepared[known]
+                if key not in self._prepared and len(self._prepared) >= MAX_PREPARED:
+                    raise HdError("delivery preparation capacity exceeded")
                 self._prepared[key] = outcome
-                self._prepared.move_to_end(key)
-                while len(self._prepared) > MAX_PREPARED:
-                    self._prepared.popitem(last=False)
         return focused
 
     def publish(self, snapshot: Mapping[str, Any]) -> Any:

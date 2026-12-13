@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from hdlib import delivery, notify
 from hdlib.delivery import MAX_COUNT as MAX_COUNT_VALUE
-from hdlib.delivery import DeliveryAdapter, RunResult, progress_label
+from hdlib.delivery import MAX_PREPARED, DeliveryAdapter, RunResult, progress_label
 from hdlib.errors import HdError
 
 SENTINEL = "SENTINEL-SECRET-DO-NOT-LEAK"
@@ -986,4 +986,93 @@ def test_review_f4_missing_launch_result_no_receipt_via_real_emit(tmp_path: Path
     assert result["snapshot"]["delivery_attempts"] == 1
     assert result["snapshot"]["delivery_eligible"] is True
     assert result["snapshot"]["unread"] is True
+    assert len(runner.launch_calls) == 1
+
+
+def test_capacity_focused_generations_do_not_evict_away_prep_via_real_emit(
+    tmp_path: Path,
+) -> None:
+    panes = [
+        away_pane("lead-acap", "wA"),
+        {"pane_id": "lead-bcap", "focused": True, "workspace_id": "wB"},
+    ]
+    workspaces = [
+        {"workspace_id": "wA", "focused": False},
+        {"workspace_id": "wB", "focused": True},
+    ]
+    windows = [{"id": 1, "active": True, "workspace": "wB"}]
+    runner = FakeRunner(platform_handler(panes, workspaces, windows))
+    adapter = make_adapter(runner)
+    env = standalone_env(tmp_path)
+    notify.start("lead-acap", env=env)
+    focused_results: list[dict[str, Any]] = []
+
+    def probe(snapshot: Mapping[str, Any]) -> bool:
+        focused = adapter.focus_probe(snapshot)
+        if snapshot.get("session") == "lead-acap" and not focused_results:
+            for _index in range(MAX_PREPARED):
+                started = notify.start("lead-bcap", env=env)
+                generation = int(started["generation"])
+                focused_results.append(
+                    notify.emit(
+                        event("lead-bcap", generation, f"done-b-{generation}", "done"),
+                        env=env,
+                        delivery=adapter,
+                        focus_probe=adapter.focus_probe,
+                    )
+                )
+        return focused
+
+    result_a = notify.emit(
+        event("lead-acap", 1, "done-a", "done"),
+        env=env,
+        delivery=adapter,
+        focus_probe=probe,
+    )
+    assert len(focused_results) == MAX_PREPARED
+    assert all(item["reason"] == "focused" for item in focused_results)
+    assert all(item["delivered"] is False for item in focused_results)
+    assert result_a["delivered"] is True
+    assert result_a["snapshot"]["delivery_attempts"] == 1
+    assert len(runner.launch_calls) == 1
+    assert runner.launch_calls[0][:3] == ["herdr", "notification", "show"]
+
+
+def test_capacity_full_of_away_reservations_raises_at_probe_without_eviction() -> None:
+    panes = [away_pane(f"s{index}", "wA") for index in range(MAX_PREPARED + 1)]
+    runner = FakeRunner(platform_handler(panes=panes))
+    adapter = make_adapter(runner)
+    for index in range(MAX_PREPARED):
+        assert adapter.focus_probe(snap(session=f"s{index}")) is False
+    assert adapter.focus_probe(snap(session="s0")) is False
+    with pytest.raises(HdError):
+        adapter.focus_probe(snap(session=f"s{MAX_PREPARED}"))
+    assert adapter.publish(snap(session=f"s{MAX_PREPARED}")).reason == "not_prepared"
+    assert adapter.publish(snap(session="s0")).wait() == 0
+    assert adapter.publish(snap(session=f"s{MAX_PREPARED - 1}")).wait() == 0
+    assert len(runner.launch_calls) == 2
+
+
+def test_capacity_focused_result_discards_matching_key_without_caching() -> None:
+    pane = {"pane_id": "wA:pA", "focused": False, "workspace_id": "wA"}
+    workspaces = [{"workspace_id": "wA", "focused": True}]
+    windows = [{"id": 1, "active": True, "workspace": "wA"}]
+    runner = FakeRunner(platform_handler([pane], workspaces, windows))
+    adapter = make_adapter(runner)
+    assert adapter.focus_probe(snap()) is False
+    pane["focused"] = True
+    assert adapter.focus_probe(snap()) is True
+    rejected = adapter.publish(snap())
+    assert rejected.wait() != 0
+    assert rejected.reason == "not_prepared"
+    assert runner.launch_calls == []
+
+
+def test_capacity_newer_same_session_revision_replaces_only_older_stale() -> None:
+    runner = FakeRunner(platform_handler())
+    adapter = make_adapter(runner)
+    for revision in range(7, 7 + MAX_PREPARED + 6):
+        assert adapter.focus_probe(snap(revision=revision)) is False
+    assert adapter.publish(snap(revision=7)).reason == "not_prepared"
+    assert adapter.publish(snap(revision=7 + MAX_PREPARED + 5)).wait() == 0
     assert len(runner.launch_calls) == 1
