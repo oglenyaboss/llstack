@@ -188,13 +188,17 @@ export function findHdPath(deps: LeadNotifyDeps = {}): string | null {
 	return null;
 }
 
-function defaultRunHd(hdPath: string, event: Record<string, unknown>): HdRunResult {
+function defaultRunHd(hdPath: string, event: Record<string, unknown>, footFocusHint?: string): HdRunResult {
 	try {
+		const childEnv = { ...process.env };
+		delete childEnv.HD_PI_FOOT_FOCUS;
+		if (footFocusHint !== undefined) childEnv.HD_PI_FOOT_FOCUS = footFocusHint;
 		const stdout = execFileSync(hdPath, ["notify"], {
 			input: JSON.stringify(event),
 			timeout: 10000,
 			encoding: "utf8",
 			stdio: ["pipe", "pipe", "pipe"],
+			env: childEnv,
 		});
 		return { status: 0, stdout: typeof stdout === "string" ? stdout : String(stdout ?? "") };
 	} catch (error) {
@@ -437,9 +441,10 @@ export function createLeadNotifyExtension(deps: LeadNotifyDeps = {}) {
 			const id = `ln-${st.counter}-${randomUUID().slice(0, 8)}`;
 			const event: Record<string, unknown> = { v: 1, session, id, source: "lead", kind, ...extra };
 			if (kind !== "start") event.generation = st.generation;
+			const footFocusHint = footEligible && (kind === "done" || kind === "needs_decision" || kind === "blocked") ? footFocusState : undefined;
 			let raw: HdRunResult | void;
 			try {
-				raw = deps.runHd ? await deps.runHd(path, event) : defaultRunHd(path, event);
+				raw = deps.runHd ? await deps.runHd(path, event) : defaultRunHd(path, event, footFocusHint);
 			} catch (error) {
 				if (epoch !== lifecycleEpoch) return "stale";
 				const rec = asRecord(error) ?? {};

@@ -507,8 +507,24 @@ class DeliveryAdapter:
             self._discard_prepared(key)
             raise HdError("focus probe ambiguous")
         try:
-            focused, workspace_id = self._focused(session)
-            outcome = self._route_outcome(workspace_id)
+            resolved_env = environment.environment(self._env)
+            if (
+                "HD_PI_FOOT_FOCUS" in resolved_env
+                and resolved_env.get("HERDR_ENV") != "1"
+                and not environment.pane_id(self._env)
+            ):
+                hint = resolved_env.get("HD_PI_FOOT_FOCUS")
+                if hint == "focused":
+                    focused = True
+                    outcome = "os"
+                elif hint == "away":
+                    focused = False
+                    outcome = "unavailable" if self._route == "sheprd" else "os"
+                else:
+                    raise HdError("focus probe ambiguous")
+            else:
+                focused, workspace_id = self._focused(session)
+                outcome = self._route_outcome(workspace_id)
         except HdError:
             self._discard_prepared(key)
             raise
