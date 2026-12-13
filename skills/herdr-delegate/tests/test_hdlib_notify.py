@@ -1419,6 +1419,7 @@ def test_r1_new_unread_resets_visited_after_visit(tmp_path: Path) -> None:
 
     def assert_visited_unread(visited: bool, unread: bool) -> dict[str, Any]:
         snapshot = notify.status("lead-visited", env=env)
+        assert isinstance(snapshot, dict)
         assert snapshot["visited"] is visited
         assert snapshot["unread"] is unread
         return snapshot
