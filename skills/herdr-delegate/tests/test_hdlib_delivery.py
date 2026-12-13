@@ -164,11 +164,11 @@ def test_r1_verified_pr_progress_label_and_silent_launch() -> None:
             "herdr",
             "pane",
             "report-metadata",
+            "wA:pA",
             "--source",
             "hd-notify",
             "--title",
             "Reviewing PR #128 · 2 agents",
-            "wA:pA",
         ]
     ]
     assert "--sound" not in runner.launch_calls[0]
@@ -184,7 +184,7 @@ def test_r1_missing_context_progress_never_fabricates() -> None:
     assert progress_label(missing) == "Reviewing · 2 agents"
     handle = adapter.publish_progress(missing)
     assert handle.wait() == 0
-    assert runner.launch_calls[0][6] == "Reviewing · 2 agents"
+    assert runner.launch_calls[0][7] == "Reviewing · 2 agents"
     assert progress_label(snap(phase="reviewing", pr=True, active_asks=["a"])) == (
         "Reviewing · 1 agent"
     )
@@ -210,15 +210,15 @@ def test_revision_r6_two_adapters_same_workspace_distinct_panes() -> None:
             "herdr",
             "pane",
             "report-metadata",
+            "wA:pA",
             "--source",
             "hd-notify",
             "--title",
             "Working",
-            "wA:pA",
         ]
     ]
-    assert runner_b.launch_calls[0][-1] == "wA:pB"
-    assert runner_b.launch_calls[0][6] == "Reviewing PR #128 · 2 agents"
+    assert runner_b.launch_calls[0][3] == "wA:pB"
+    assert runner_b.launch_calls[0][7] == "Reviewing PR #128 · 2 agents"
     for argv in runner_a.launch_calls + runner_b.launch_calls:
         assert "sheprd" not in argv
         assert "--window" not in argv
@@ -228,10 +228,10 @@ def test_revision_r6_two_adapters_same_workspace_distinct_panes() -> None:
         "herdr",
         "pane",
         "report-metadata",
+        "wA:pA",
         "--source",
         "hd-notify",
         "--clear-title",
-        "wA:pA",
     ]
 
 
@@ -840,11 +840,11 @@ def test_round_progress_title_via_publish_progress() -> None:
             "herdr",
             "pane",
             "report-metadata",
+            "wA:pA",
             "--source",
             "hd-notify",
             "--title",
             "Reworking · 2/3 · 1 agent",
-            "wA:pA",
         ]
     ]
 

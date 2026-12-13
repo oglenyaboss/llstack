@@ -564,27 +564,18 @@ class DeliveryAdapter:
         pane = environment.pane_id(self._env)
         if not pane:
             return _StaticHandle(1, "missing_pane")
+        prefix = [
+            "herdr",
+            "pane",
+            "report-metadata",
+            pane,
+            "--source",
+            PROGRESS_SOURCE,
+        ]
         if _phase_of(snapshot) == "idle":
-            argv = [
-                "herdr",
-                "pane",
-                "report-metadata",
-                "--source",
-                PROGRESS_SOURCE,
-                "--clear-title",
-                pane,
-            ]
+            argv = [*prefix, "--clear-title"]
         else:
-            argv = [
-                "herdr",
-                "pane",
-                "report-metadata",
-                "--source",
-                PROGRESS_SOURCE,
-                "--title",
-                progress_label(snapshot),
-                pane,
-            ]
+            argv = [*prefix, "--title", progress_label(snapshot)]
         try:
             return self._launch(argv)
         except Exception:
