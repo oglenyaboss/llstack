@@ -234,6 +234,9 @@ def record_spawn(
     state.write_role(name, role)
     if not keep_ask_state:
         state.close_ask(name)
+        from . import ask as ask_module
+
+        ask_module.publish_notify_close(name)
         state.remove(name, "brief-validated")
         state.clear_critic_disposition(name)
         state.clear_critic_state(name)
@@ -607,6 +610,9 @@ def cmd_stop(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
         raise HdError(f"could not close pane {pane} for {name}: {completed.stderr.strip()}")
     state.remove(name, "mark")
     state.close_ask(name)
+    from . import ask as ask_module
+
+    ask_module.publish_notify_close(name)
     return f"stopped {name} ({pane}); bring back with: hd resume {name}"
 
 

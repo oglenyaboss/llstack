@@ -6,7 +6,8 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any, NoReturn
 from . import brief as briefs
 from . import config, gates, herdr, inspect, journal, locks, reply, spawn, state, verify, wt
 from . import env as environment
+from . import notify as notify_module
 from .errors import HdError
 from .herdr import HerdrClient, json_field
 from .locks import settle_lock
@@ -93,6 +95,195 @@ def _log_rejected(
             f"hd: warning: failed to record rejection in journal: {error}",
             file=sys.stderr,
         )
+
+
+NOTIFY_ASK_ID = "notify-ask-id"
+NOTIFY_GENERATION = "notify-generation"
+
+
+def _safe_notify_id(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._:-]", "-", value)[:128].strip("-._:")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"ask-{cleaned}"
+    return cleaned[:128]
+
+
+def _notify_session() -> str:
+    return environment.pane_id()
+
+
+def _notify_generation(session: str, *, bootstrap: bool) -> int | None:
+    try:
+        snapshot = notify_module.status(session)
+        generation = snapshot.get("generation") if isinstance(snapshot, dict) else None
+        if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 1:
+            return generation
+        if not bootstrap:
+            return None
+        started = notify_module.start(session)
+        started_generation = started.get("generation") if isinstance(started, dict) else None
+        if (
+            isinstance(started_generation, int)
+            and not isinstance(started_generation, bool)
+            and started_generation >= 1
+        ):
+            return started_generation
+    except Exception:
+        return None
+    return None
+
+
+def _notify_emit(event: Mapping[str, Any]) -> None:
+    try:
+        notify_module.emit(event, delivery=False)
+    except Exception:
+        return
+
+
+def _notify_stored_generation(name: str) -> int | None:
+    value = state.read(name, NOTIFY_GENERATION)
+    return int(value) if value.strip().isdigit() and int(value) >= 1 else None
+
+
+def _notify_origin_generation(session: str, ask_id: str) -> int | None:
+    try:
+        snapshot = notify_module.status(session)
+    except Exception:
+        return None
+    asks = snapshot.get("asks") if isinstance(snapshot, dict) else None
+    if not isinstance(asks, list):
+        return None
+    for ask in asks:
+        if isinstance(ask, dict) and str(ask.get("ask_id") or "") == ask_id:
+            origin = ask.get("origin_generation")
+            if isinstance(origin, int) and not isinstance(origin, bool) and origin >= 1:
+                return origin
+    return None
+
+
+def notify_role_phase(name: str) -> str:
+    return "reviewing" if state.read_role(name) == "reviewer" else "working"
+
+
+def notify_wait_phase(name: str) -> str:
+    return "reviewing" if state.read_role(name) == "reviewer" else "waiting"
+
+
+def _notify_pane(name: str, client: HerdrClient | None, zcode: ZCodeAdapter | None) -> str:
+    pane = state.read(name, "pane")
+    if pane:
+        return _safe_notify_id(pane)
+    if client is None or zcode is None:
+        return ""
+    try:
+        return _safe_notify_id(_agent_pane(name, client, zcode))
+    except Exception:
+        return ""
+
+
+def _notify_target(name: str) -> str:
+    target = environment.target(name)
+    return _safe_notify_id(target) if target else ""
+
+
+def _notify_event(session: str, generation: int, kind: str, **extra: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "v": 1,
+        "session": session,
+        "generation": generation,
+        "id": uuid.uuid4().hex,
+        "source": "lead",
+        "kind": kind,
+    }
+    event.update(extra)
+    return event
+
+
+def publish_notify_progress(
+    name: str,
+    phase: str | None = None,
+    *,
+    client: HerdrClient | None = None,
+    zcode: ZCodeAdapter | None = None,
+) -> None:
+    session = _notify_session()
+    ask_id = state.read(name, NOTIFY_ASK_ID)
+    if not session or not ask_id:
+        return
+    generation = _notify_generation(session, bootstrap=False)
+    if generation is None:
+        return
+    extra: dict[str, Any] = {"ask_id": ask_id, "phase": phase or notify_role_phase(name)}
+    pane = _notify_pane(name, client, zcode)
+    if pane:
+        extra["pane"] = pane
+    target = _notify_target(name)
+    if target:
+        extra["target"] = target
+    _notify_emit(_notify_event(session, generation, "progress", **extra))
+
+
+def _notify_remaining_phase() -> str:
+    directory = environment.run_dir()
+    for marker in sorted(directory.glob("*.ask-start")):
+        other = marker.name[: -len(".ask-start")]
+        if (directory / f"{other}.ask-end").exists():
+            continue
+        if state.read_role(other) == "reviewer":
+            return "reviewing"
+    return "working"
+
+
+def publish_notify_close(
+    name: str,
+    *,
+    client: HerdrClient | None = None,
+    zcode: ZCodeAdapter | None = None,
+) -> None:
+    _ = client, zcode
+    session = _notify_session()
+    ask_id = state.read(name, NOTIFY_ASK_ID)
+    if not session or not ask_id:
+        return
+    generation = (
+        _notify_origin_generation(session, ask_id)
+        or _notify_stored_generation(name)
+        or _notify_generation(session, bootstrap=False)
+    )
+    if generation is None:
+        return
+    _notify_emit(_notify_event(session, generation, "close", ask_id=ask_id))
+    current = _notify_generation(session, bootstrap=False)
+    if current is not None:
+        _notify_emit(_notify_event(session, current, "progress", phase=_notify_remaining_phase()))
+
+
+def begin_notify_ask(
+    name: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> None:
+    session = _notify_session()
+    if not session:
+        return
+    ask_id = _safe_notify_id(f"ask-{uuid.uuid4().hex}-{name}")
+    state.write(name, NOTIFY_ASK_ID, ask_id)
+    generation = _notify_generation(session, bootstrap=True)
+    state.write(name, NOTIFY_GENERATION, str(generation or 0))
+    if generation is None:
+        return
+    extra: dict[str, Any] = {
+        "ask_id": ask_id,
+        "phase": notify_role_phase(name),
+    }
+    pane = _notify_pane(name, client, zcode)
+    if pane:
+        extra["pane"] = pane
+    target = _notify_target(name)
+    if target:
+        extra["target"] = target
+    _notify_emit(_notify_event(session, generation, "progress", **extra))
 
 
 def _kind(name: str) -> str:
@@ -208,6 +399,7 @@ def still_working(
     client: HerdrClient,
     zcode: ZCodeAdapter,
 ) -> str:
+    publish_notify_progress(name, notify_wait_phase(name), client=client, zcode=zcode)
     lines = [
         "STATUS: still_working",
         f"ctx={_ctx(name, client, zcode)} elapsed={_elapsed(name)}",
@@ -249,6 +441,7 @@ def _dispatch_prompt(
             )
         except HdError:
             state.close_ask(name)
+            publish_notify_close(name)
             raise
     if no_wait:
         response = client.agent_prompt(
@@ -270,6 +463,7 @@ def _dispatch_prompt(
 
 def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
     state.close_ask(name)
+    publish_notify_close(name)
     raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
 
 
@@ -571,6 +765,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     submitted = int(time.time())
     state.write_submit_ts(name, submitted)
     state.write_turn_start(name, submitted)
+    begin_notify_ask(name, client=client, zcode=zcode)
     message = _ask_message(brief, str(out))
     code, result = _dispatch_prompt(
         name,
@@ -584,6 +779,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     if code != 0:
         if no_wait:
             if "timeout" in result or "agent_prompt_stalled" in result:
+                publish_notify_progress(name, notify_wait_phase(name), client=client, zcode=zcode)
                 raise HdError(result.strip() or f"could not confirm start for {name} (exit {code})")
             _dispatch_error(name, result, code)
         if "timeout" in result:
@@ -901,6 +1097,7 @@ def settle_ask(
     if kind == "zcode":
         state_value = zcode.settled_state(name)
         if state_value == "cancelled":
+            publish_notify_progress(name, "working", client=client, zcode=zcode)
             return Settlement(
                 "STATUS: cancelled\n--- screen tail:\n" + _screen_tail(name, client, zcode),
                 True,
@@ -910,6 +1107,7 @@ def settle_ask(
             return Settlement(zcode.print_exit(name), True)
     status = "" if kind == "zcode" and state_value == "completed" else _agent_status(name, client)
     if status == "blocked":
+        publish_notify_progress(name, "blocked", client=client, zcode=zcode)
         return Settlement(
             "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, client, zcode),
             True,
@@ -946,6 +1144,7 @@ def settle_ask(
                     state.append_archived_provider_errors(name, archived_errors)
                     _close_turn_model_time(name, failed_at)
                     state.write_turn_start(name, int(time.time()))
+                    publish_notify_progress(name, client=client, zcode=zcode)
                     result = _answer_turn(
                         name,
                         message,
@@ -1062,12 +1261,14 @@ def settle_ask(
                         else "STATUS: provider_error"
                     ),
                 )
+            publish_notify_progress(name, "working", client=client, zcode=zcode)
             return Settlement("\n".join(lines), True)
         state.touch_retried(name)
         _close_turn_model_time(name, _error_ts(name, client, zcode))
         if kind == "zcode":
             state.append_archived_provider_errors(name, [reply.sanitize_provider_error(error)])
         state.write_turn_start(name, int(time.time()))
+        publish_notify_progress(name, "reworking", client=client, zcode=zcode)
         return _answer_turn(
             name,
             "Previous turn died on a provider error"
@@ -1103,6 +1304,7 @@ def settle_ask(
         if key != "HD_MAIN_ROOT" and not key.startswith("HD_WORKTREE_")
     }
     check_env.update(wt.worktree_env(cwd))
+    publish_notify_progress(name, "verifying", client=client, zcode=zcode)
     gate_start = int(time.time())
     if check and role != "ui-critic":
         check_rc_value, check_out = verify.run_check(
@@ -1401,6 +1603,7 @@ def settle_ask(
         verify.raise_if_cancelled()
         rounds += 1
         state.write_autofix(name, rounds)
+        publish_notify_progress(name, "reworking", client=client, zcode=zcode)
         claim_reasons: list[str] = []
         if bad and claims_autofix:
             claim_reasons.append(f"{bad} not found")
@@ -1550,6 +1753,12 @@ def settle_ask(
         if block:
             parts.append(block)
     verify.raise_if_cancelled()
+    publish_notify_progress(
+        name,
+        "needs_decision" if reply.reply_needs_decision(text) else "working",
+        client=client,
+        zcode=zcode,
+    )
     journal.journal_ask(
         name,
         claims,
@@ -1593,7 +1802,11 @@ def finish(
     directory = environment.run_dir()
     verify.raise_if_cancelled()
     if in_finish:
-        return settle_ask(name, timeout, client=client, zcode=zcode).output
+        settled = settle_ask(name, timeout, client=client, zcode=zcode)
+        verify.raise_if_cancelled()
+        if settled.settled and _agent_status(name, client) != "blocked":
+            publish_notify_close(name, client=client, zcode=zcode)
+        return settled.output
     with settle_lock(directory, name):
         verify.raise_if_cancelled()
         if state.exists(name, "ask-end"):
@@ -1605,4 +1818,7 @@ def finish(
         _write_review_done(name, client=client, zcode=zcode)
         if _agent_status(name, client) != "blocked":
             state.write_ask_end(name, int(time.time()))
+            publish_notify_close(name, client=client, zcode=zcode)
+        else:
+            publish_notify_progress(name, "blocked", client=client, zcode=zcode)
         return result.output
