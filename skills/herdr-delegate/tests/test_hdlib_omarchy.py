@@ -571,3 +571,51 @@ def test_r2_focus_dispatch_failure_and_timeout_nonzero(
     install(monkeypatch, runner2)
     assert omarchy.main(list(FOCUS_ARGS)) == 1
     assert len(runner2.matching("hyprctl", "dispatch")) == 1
+
+
+def nested_unreadable_proc() -> Proc:
+    proc = Proc()
+    proc.add(OWN_PID, "python", LEAD_PID, 900, "python3")
+    proc.add(LEAD_PID, "node", SHELL_PID, LEAD_START, "node")
+    proc.add(SHELL_PID, "foot", FOOT_PID, 1002, "foot")
+    proc.exes.pop(SHELL_PID)
+    proc.add(FOOT_PID, "foot", 1, FOOT_START, "foot")
+    proc.add(1, "init", 0, 1, "systemd")
+    return proc
+
+
+def test_r2_send_unreadable_inner_foot_no_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = FakeRunner()
+    runner.mute_stdout = "Mute: yes\n"
+    install(monkeypatch, runner, nested_unreadable_proc())
+    assert omarchy.main(list(DONE_ARGS)) == 0
+    cards = runner.matching("omarchy-notification-send")
+    assert len(cards) == 1
+    assert "--exec" not in cards[0]
+    assert runner.matching("hyprctl", "clients") == []
+
+
+def test_r2_focus_unreadable_inner_foot_no_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = FakeRunner()
+    install(monkeypatch, runner, nested_unreadable_proc())
+    assert omarchy.main(list(FOCUS_ARGS)) == 1
+    assert runner.matching("hyprctl", "dispatch") == []
+    assert runner.calls == []
+
+
+def test_r2_focus_lead_dies_during_client_query_no_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = FakeRunner()
+    proc = install(monkeypatch, runner)
+
+    def dying_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = runner.run(argv, **kwargs)
+        if argv == ["hyprctl", "clients", "-j"]:
+            proc.remove(LEAD_PID)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", dying_run)
+    assert omarchy.main(list(FOCUS_ARGS)) == 1
+    assert runner.argvs() == [["hyprctl", "clients", "-j"]]
+    assert runner.matching("hyprctl", "dispatch") == []

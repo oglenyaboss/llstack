@@ -146,6 +146,8 @@ def _identity_from(start_pid: int) -> tuple[int, int, int, int] | None:
             return None
         ppid, start = stat
         exe = _proc_exe(current)
+        if exe is None:
+            return None
         if exe == "foot":
             if lead is None or start <= 0:
                 return None
@@ -240,6 +242,8 @@ def _focus(args: list[str]) -> int:
     if _identity_from(lead_pid) != claimed:
         return 1
     if _client_address(foot_pid, expected=address) is None:
+        return 1
+    if _identity_from(lead_pid) != claimed:
         return 1
     dispatch = 'hl.dsp.focus({ window = "address:' + address + '" })'
     result = _run(["hyprctl", "dispatch", dispatch])
