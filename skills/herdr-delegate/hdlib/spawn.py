@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, herdr, state, verify, wt
+from . import config, herdr, isolation, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
@@ -81,6 +81,8 @@ def _viewport_rows(pane: object) -> int:
 
 def place_pane(cwd: str, *, client: HerdrClient) -> str:
     worktree_env = environment.worker_env(wt.worktree_env(cwd))
+    if isolation.isolate_enabled():
+        return isolation.place_isolated(cwd, client=client, worker_env=worktree_env)
     workspace = state.agent_workspace(cwd, client)
     tab_file = environment.run_dir() / f"tab-{workspace}"
     try:
