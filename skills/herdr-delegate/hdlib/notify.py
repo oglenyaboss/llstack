@@ -127,6 +127,10 @@ def _parse(raw: Mapping[str, Any], env: Mapping[str, str] | None) -> dict[str, A
     ask_id = _opt_id(raw, "ask_id")
     if source == "delegate" and not ask_id:
         raise HdError("delegate notify event requires ask_id")
+    rework_round = _positive_int(raw, "rework_round")
+    rework_limit = _positive_int(raw, "rework_limit")
+    if rework_round is not None and rework_limit is not None and rework_round > rework_limit:
+        raise HdError("invalid rework_round in notify event")
     inside = source_env.get("HERDR_ENV") == "1"
     origin = environment.pane_id(source_env) if inside else ""
     if inside and not origin:
@@ -149,6 +153,8 @@ def _parse(raw: Mapping[str, Any], env: Mapping[str, str] | None) -> dict[str, A
         "reviewers": _positive_int(raw, "reviewers")
         if raw.get("reviewers") is not None
         else _positive_int(raw, "reviewer_count"),
+        "rework_round": rework_round,
+        "rework_limit": rework_limit,
         "pane": _opt_id(raw, "pane"),
         "target": _opt_id(raw, "target"),
         "origin_pane": origin,
@@ -323,6 +329,8 @@ def _public(snapshot: dict[str, Any]) -> dict[str, Any]:
             "phase": str(ask.get("phase") or ""),
             "generation": ask.get("generation"),
             "origin_generation": ask.get("origin_generation"),
+            "rework_round": ask.get("rework_round"),
+            "rework_limit": ask.get("rework_limit"),
         }
         for ask in _asks(snapshot)
     ]
@@ -425,20 +433,27 @@ def _apply_lead(
         ask_id = str(parsed.get("ask_id") or "")
         ask = _find_ask(snapshot, ask_id)
         if ask_id and ask_id not in _closed(snapshot):
+            phase_value = str(parsed.get("phase") or kind)
+            rework_round = parsed.get("rework_round") if phase_value == "reworking" else None
+            rework_limit = parsed.get("rework_limit") if phase_value == "reworking" else None
             if ask is None:
                 ask = {
                     "ask_id": ask_id,
-                    "phase": str(parsed.get("phase") or kind),
+                    "phase": phase_value,
                     "generation": parsed["generation"],
                     "origin_generation": parsed["generation"],
                     "pane": str(parsed.get("pane") or ""),
                     "target": str(parsed.get("target") or ""),
+                    "rework_round": rework_round,
+                    "rework_limit": rework_limit,
                 }
                 asks = _asks(snapshot)
                 asks.append(ask)
                 snapshot["active_asks"] = asks
             else:
-                ask["phase"] = str(parsed.get("phase") or kind)
+                ask["phase"] = phase_value
+                ask["rework_round"] = rework_round
+                ask["rework_limit"] = rework_limit
                 if parsed.get("pane"):
                     ask["pane"] = parsed["pane"]
                 if parsed.get("target"):
@@ -463,7 +478,28 @@ def _apply_lead(
     if kind == "close":
         if not parsed.get("ask_id"):
             return "missing_ask_id"
+        was_active = _find_ask(snapshot, str(parsed["ask_id"])) is not None
         _close_ask(snapshot, str(parsed["ask_id"]))
+        if (
+            was_active
+            and not snapshot.get("attention_id")
+            and snapshot.get("lead_return") is None
+            and str(snapshot.get("phase") or "") != "idle"
+        ):
+            remaining = _asks(snapshot)
+            phases = [str(ask.get("phase") or "") for ask in remaining]
+            if "blocked" in phases:
+                snapshot["phase"] = "blocked"
+            elif "reviewing" in phases:
+                snapshot["phase"] = "reviewing"
+            elif "verifying" in phases:
+                snapshot["phase"] = "verifying"
+            elif "reworking" in phases:
+                snapshot["phase"] = "reworking"
+            elif "needs_decision" in phases:
+                snapshot["phase"] = "needs_decision"
+            else:
+                snapshot["phase"] = "working"
         return None
     if kind == "done":
         _reconcile_dead(snapshot, client)
@@ -858,18 +894,18 @@ def start(
     env: Mapping[str, str] | None = None,
     client: HerdrClient | None = None,
     event_id: str | None = None,
+    expected_generation: int | None = None,
 ) -> dict[str, Any]:
-    return emit(
-        {
-            "v": 1,
-            "session": session,
-            "id": event_id or uuid.uuid4().hex,
-            "source": "lead",
-            "kind": "start",
-        },
-        env=env,
-        client=client,
-    )
+    raw: dict[str, Any] = {
+        "v": 1,
+        "session": session,
+        "id": event_id or uuid.uuid4().hex,
+        "source": "lead",
+        "kind": "start",
+    }
+    if expected_generation is not None:
+        raw["generation"] = expected_generation
+    return emit(raw, env=env, client=client)
 
 
 def snapshots(env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:

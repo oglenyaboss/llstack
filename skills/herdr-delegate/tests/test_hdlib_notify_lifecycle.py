@@ -4,6 +4,7 @@ import json
 import shutil
 import signal
 import subprocess
+import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -731,3 +732,237 @@ def test_r4_delayed_old_close_after_name_reuse_keeps_replacement(
         }
     )
     assert snapshot()["active_asks"] == [new_id]
+
+
+def test_review_delayed_settlement_close_keeps_replacement(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake, "w1")
+    assert ask_nowait(fake, "w1") == "asked w1"
+    old_id = ask_id_of("w1")
+    append_turn(session, "did it\nSTATUS: done")
+    original_close = ask.publish_notify_close
+    paused = threading.Event()
+    release = threading.Event()
+    pinned: list[ask.NotifyIdentity | None] = []
+
+    def pausing_close(
+        name: str,
+        *,
+        client: HerdrClient | None = None,
+        zcode: Any = None,
+        notify_identity: ask.NotifyIdentity | None = None,
+    ) -> None:
+        pinned.append(notify_identity)
+        if notify_identity is not None and notify_identity.ask_id == old_id:
+            paused.set()
+            release.wait(timeout=5)
+        original_close(name, client=client, zcode=zcode, notify_identity=notify_identity)
+
+    monkeypatch.setattr(ask, "publish_notify_close", pausing_close)
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def settle() -> None:
+        try:
+            results.append(wait.cmd_wait(["w1"], client_of(fake), NullZCodeAdapter()))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            errors.append(error)
+
+    thread = threading.Thread(target=settle, name="delayed-settle")
+    thread.start()
+    try:
+        assert paused.wait(timeout=5)
+        ask.begin_notify_ask("w1", client=client_of(fake), zcode=NullZCodeAdapter())
+        new_id = ask_id_of("w1")
+        assert new_id != old_id
+        assert set(snapshot()["active_asks"]) == {old_id, new_id}
+    finally:
+        release.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+    assert "STATUS: done" in results[0]
+    assert pinned[0] is not None and pinned[0].ask_id == old_id
+    assert snapshot()["active_asks"] == [new_id]
+
+
+def test_review_simultaneous_first_registration_counts_both(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "ca", role="scout")
+    setup_agent(paths, fake, "cb", role="scout")
+    barrier = threading.Barrier(2)
+    seen: set[str] = set()
+    seen_lock = threading.Lock()
+    original_status = notify.status
+
+    def status_wrapper(
+        session: str | None = None,
+        *,
+        all: bool = False,
+        env: Mapping[str, str] | None = None,
+    ) -> Any:
+        result = original_status(session, all=all, env=env)
+        thread_name = threading.current_thread().name
+        with seen_lock:
+            first = thread_name not in seen
+            seen.add(thread_name)
+        if first and thread_name in {"begin-ca", "begin-cb"}:
+            barrier.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(notify, "status", status_wrapper)
+    errors: list[BaseException] = []
+
+    def begin(name: str) -> None:
+        try:
+            ask.begin_notify_ask(name, client=client_of(fake), zcode=NullZCodeAdapter())
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            errors.append(error)
+
+    threads = [
+        threading.Thread(target=begin, args=(name,), name=f"begin-{name}") for name in ("ca", "cb")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert errors == []
+    snap = snapshot()
+    assert snap["generation"] == 1
+    assert set(snap["active_asks"]) == {ask_id_of("ca"), ask_id_of("cb")}
+    assert len(snap["asks"]) == 2
+
+
+def test_review_empty_identity_stop_keeps_replacement(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake, "w1")
+    assert ask_id_of("w1") == ""
+    original_close = ask.publish_notify_close
+    seen_identity: list[ask.NotifyIdentity | None] = []
+
+    def replacing_close(
+        name: str,
+        *,
+        client: HerdrClient | None = None,
+        zcode: Any = None,
+        notify_identity: ask.NotifyIdentity | None = None,
+    ) -> None:
+        seen_identity.append(notify_identity)
+        ask.begin_notify_ask(name, client=client_of(fake), zcode=NullZCodeAdapter())
+        original_close(name, client=client, zcode=zcode, notify_identity=notify_identity)
+
+    monkeypatch.setattr(ask, "publish_notify_close", replacing_close)
+    stopped = spawn.cmd_stop("w1", client=client_of(fake), zcode=NullZCodeAdapter())
+    assert stopped.startswith("stopped w1")
+    assert seen_identity == [None]
+    replacement_id = ask_id_of("w1")
+    assert replacement_id
+    assert snapshot()["active_asks"] == [replacement_id]
+
+
+def test_review_redundant_stop_after_done_keeps_done_eligible(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake, "w1")
+
+    def handler(name: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        append_turn(session, "did it\nSTATUS: done")
+        return completed()
+
+    fake.prompt_handler = handler
+    output = ask.cmd_ask(["w1", "Do it."], client_of(fake), NullZCodeAdapter())
+    assert "STATUS: done" in output
+    generation = int(snapshot()["generation"])
+    done = notify.emit(
+        {
+            "v": 1,
+            "session": SESSION,
+            "generation": generation,
+            "id": f"done-{uuid.uuid4().hex}",
+            "source": "lead",
+            "kind": "done",
+        }
+    )
+    assert done["snapshot"]["phase"] == "done"
+    assert done["snapshot"]["delivery_eligible"] is True
+    stopped = spawn.cmd_stop("w1", client=client_of(fake), zcode=NullZCodeAdapter())
+    assert stopped.startswith("stopped w1")
+    snap = snapshot()
+    assert snap["active_asks"] == []
+    assert snap["phase"] == "done"
+    assert snap["delivery_eligible"] is True
+    assert snap["delivery_attempts"] == 0
+
+
+def test_review_rework_rounds_in_public_asks(
+    paths: Paths, fake: FakeHerdr, recorder: EmitRecorder
+) -> None:
+    session = setup_agent(paths, fake, "w1")
+    captured: list[tuple[Any, Any, str]] = []
+
+    def handler(name: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 1:
+            append_turn(session, "first\nSTATUS: done")
+        elif index == 2:
+            entry = snapshot()["asks"][0]
+            captured.append((entry["rework_round"], entry["rework_limit"], entry["phase"]))
+            append_turn(session, "second\nSTATUS: done")
+        else:
+            entry = snapshot()["asks"][0]
+            captured.append((entry["rework_round"], entry["rework_limit"], entry["phase"]))
+            (paths.repo / "fixed").touch()
+            append_turn(session, "fixed\nSTATUS: done")
+        return completed()
+
+    fake.prompt_handler = handler
+    output = ask.cmd_ask(
+        ["w1", "Do it.\nCheck: `test -f fixed`"], client_of(fake), NullZCodeAdapter()
+    )
+    assert "--- autofix 1/2" in output
+    assert "--- autofix 2/2" in output
+    assert "STATUS: done" in output
+    assert captured == [(1, 2, "reworking"), (2, 2, "reworking")]
+    rounds = [
+        (event.get("rework_round"), event.get("rework_limit"))
+        for event in recorder.events
+        if event.get("kind") == "progress"
+        and event.get("phase") == "reworking"
+        and event.get("ask_id") == ask_id_of("w1")
+    ]
+    assert rounds == [(1, 2), (2, 2)]
+    assert snapshot()["active_asks"] == []
+
+    generation = int(snapshot()["generation"])
+
+    def raw(event_id: str, kind: str, **extra: Any) -> dict[str, Any]:
+        return notify.emit(
+            {
+                "v": 1,
+                "session": SESSION,
+                "generation": generation,
+                "id": event_id,
+                "source": "lead",
+                "kind": kind,
+                **extra,
+            }
+        )
+
+    raw(
+        "raw-rework-1",
+        "progress",
+        phase="reworking",
+        ask_id="raw-rework",
+        rework_round=1,
+        rework_limit=2,
+    )
+    entry = snapshot()["asks"][0]
+    assert (entry["rework_round"], entry["rework_limit"]) == (1, 2)
+    raw("raw-rework-2", "progress", phase="working", ask_id="raw-rework")
+    entry = snapshot()["asks"][0]
+    assert (entry["rework_round"], entry["rework_limit"], entry["phase"]) == (None, None, "working")
+    raw("raw-rework-3", "close", ask_id="raw-rework")
+    assert snapshot()["active_asks"] == []
