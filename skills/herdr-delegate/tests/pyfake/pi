@@ -1,30 +1,831 @@
 #!/usr/bin/env python3
-"""Fake pi CLI for the hd test suite; answers --list-models from $FAKE_DIR.
+"""Fake pi CLI for the hd test suite.
 
-The model catalog is one "provider model" pair per line in
-$FAKE_DIR/pi-models, defaulting to "prov m1".
+``--list-models`` is answered from $FAKE_DIR/pi-models, defaulting to
+"prov m1".  ``--mode rpc`` speaks LF-delimited JSONL over stdin/stdout:
+binary stdin is split strictly on b"\\n" (an optional trailing b"\\r" is
+stripped) so U+2028/U+2029 inside JSON strings survive intact, command
+``id`` values are echoed on responses, and --session files are appended
+to.  Per-agent artifacts land in $FAKE_DIR/agents/<name>/ (argv.json,
+env.json, last-prompt, turns.jsonl, ui-responses.jsonl).
+
+RPC prompts are answered three ways, in order:
+
+* a per-turn fixture $FAKE_DIR/rpc-fixture-<turn>.jsonl, or
+* a dynamic executable $FAKE_DIR/on-rpc-prompt hook (argv: name, session,
+  turn, cwd; a JSON object on stdin; prompt also in $FAKE_RPC_PROMPT and
+  last-prompt; cwd is the worker cwd; JSONL stdout lines are streamed
+  verbatim as events), or
+* a scripted fixture ($FAKE_RPC_FIXTURE env, else rpc-fixture.jsonl /
+  rpc-events.jsonl under $FAKE_DIR) whose JSONL objects are emitted
+  verbatim, honouring "turn" / "when_prompt_contains" filters, "{prompt}"
+  style substitutions, and control keys such as {"crash": true} or
+  {"ignore_eof": true}; a whole-file JSON array or {"turns": [[...]]}
+  object is accepted too.
+
+If the first emitted fixture/hook item is a prompt response
+({"type": "response", "command": "prompt", ...}), its ``id`` is
+filled from the prompt command when missing and it replaces the default
+success response.  Crash items may carry "stderr" text written before
+exiting; {"wait_for_ui_response": true} pauses fixture replay until an
+extension_ui_response (or EOF/abort) arrives on stdin.  Hook stdout is
+streamed line-by-line as it is produced.  $FAKE_RPC_STALL_GET_STATE
+(float seconds, or "1" to stall until killed) delays get_state replies.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+import re
+import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import List
+from typing import Any
 
 FAKE_DIR = Path(os.environ["FAKE_DIR"]) if os.environ.get("FAKE_DIR") else None
 HEADER = "provider  model  context  max-out  thinking  images"
+VALUE_FLAGS = {
+    "--session": "session",
+    "--name": "name",
+    "--agent-name": "name",
+    "--agent": "name",
+    "--worker-name": "name",
+    "--session-name": "name",
+    "--model": "model",
+    "--thinking": "thinking",
+}
+NAME_ENV_VARS = (
+    "FAKE_AGENT_NAME",
+    "PI_FAKE_AGENT_NAME",
+    "AGENT_NAME",
+    "WORKER_NAME",
+    "HD_WORKER_NAME",
+)
+FIXTURE_ENV_VARS = ("FAKE_RPC_FIXTURE", "PI_FAKE_RPC_FIXTURE", "FAKE_RPC_EVENTS", "RPC_FIXTURE")
+IGNORE_EOF_ENV_VARS = ("FAKE_RPC_IGNORE_EOF", "PI_FAKE_IGNORE_EOF", "FAKE_RPC_REFRACTORY")
+CONTAINS_KEYS = ("when_prompt_contains", "if_prompt_contains", "prompt_contains", "contains")
+KNOWN_COMMANDS = {
+    "set_model",
+    "set_thinking_level",
+    "steer",
+    "follow_up",
+    "new_session",
+    "compact",
+    "set_session_name",
+    "get_available_models",
+}
 
 
-def main(argv: List[str]) -> int:
-    assert FAKE_DIR is not None
-    with (FAKE_DIR / "pi.calls").open("a", encoding="utf-8") as handle:
-        handle.write(" ".join(argv) + "\n")
-    if "--list-models" not in argv:
-        sys.stderr.write(f"fake pi: unsupported call: {' '.join(argv)}\n")
-        return 2
+def env_truthy(*names: str) -> bool:
+    return any(os.environ.get(name) not in (None, "", "0", "false", "no") for name in names)
+
+
+def count_jsonl(path: Path) -> int:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return 0
+    return sum(1 for line in raw.split(b"\n") if line.strip())
+
+
+def sanitize_name(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip(".- ")
+    return cleaned or "w1"
+
+
+def parse_rpc_argv(argv: list[str]) -> tuple[str | None, str | None, str | None, str | None]:
+    found: dict[str, str] = {}
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        key, separator, inline = token.partition("=")
+        target = VALUE_FLAGS.get(key if separator else token)
+        if target is not None:
+            if separator:
+                found[target] = inline
+            elif index + 1 < len(argv):
+                found[target] = argv[index + 1]
+                index += 1
+        index += 1
+    return (
+        found.get("session") or None,
+        found.get("name") or None,
+        found.get("model") or None,
+        found.get("thinking") or None,
+    )
+
+
+def resolve_name(explicit: str | None, session: str | None) -> str:
+    if explicit:
+        return sanitize_name(explicit)
+    for variable in NAME_ENV_VARS:
+        if os.environ.get(variable):
+            return sanitize_name(os.environ[variable])
+    if session:
+        stem = sanitize_name(Path(session).stem)
+        if stem:
+            return stem
+    return "w1"
+
+
+def substitute(value: Any, mapping: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        result = value
+        for key, replacement in mapping.items():
+            result = result.replace("{" + key + "}", replacement)
+            result = result.replace("${" + key + "}", replacement)
+        return result
+    if isinstance(value, list):
+        return [substitute(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {key: substitute(item, mapping) for key, item in value.items()}
+    return value
+
+
+def assistant_message(text: str, stop_reason: str = "stop") -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "stopReason": stop_reason,
+    }
+
+
+class RpcFake:
+    def __init__(
+        self,
+        fake_dir: Path,
+        argv: list[str],
+        session: str | None,
+        name: str,
+        model: str | None,
+        thinking: str | None,
+    ) -> None:
+        self._fake_dir = fake_dir
+        self._argv = argv
+        self._session = Path(session).expanduser() if session else None
+        self._name = name
+        self._agent_dir = fake_dir / "agents" / name
+        self._model = model
+        self._thinking = thinking
+        self._turn_count = count_jsonl(self._agent_dir / "turns.jsonl")
+        self._streaming = False
+        self._refractory = env_truthy(*IGNORE_EOF_ENV_VARS)
+        self._emitted: list[Any] = []
+        self._prompt_response_pending = False
+        self._prompt_command_id: Any = None
+        self._prompt_response_data: dict[str, Any] = {}
+
+    def setup(self) -> None:
+        self._agent_dir.mkdir(parents=True, exist_ok=True)
+        (self._agent_dir / "argv.json").write_text(
+            json.dumps(self._argv, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        (self._agent_dir / "env.json").write_text(
+            json.dumps(dict(sorted(os.environ.items())), ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        for filename in ("turns.jsonl", "ui-responses.jsonl", "commands.jsonl"):
+            (self._agent_dir / filename).touch(exist_ok=True)
+
+    def emit(self, payload: Any) -> None:
+        line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
+        self._emitted.append(payload)
+
+    def append_jsonl(self, path: Path, payload: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def append_mirrored(self, filename: str, payload: Any) -> None:
+        self.append_jsonl(self._agent_dir / filename, payload)
+        self.append_jsonl(self._fake_dir / filename, payload)
+
+    def respond(
+        self,
+        command: str,
+        command_id: Any,
+        success: bool = True,
+        data: Any = None,
+        error: Any = None,
+    ) -> None:
+        payload: dict[str, Any] = {}
+        if command_id is not None:
+            payload["id"] = command_id
+        payload["type"] = "response"
+        payload["command"] = command
+        payload["success"] = success
+        if data is not None:
+            payload["data"] = data
+        if error is not None:
+            payload["error"] = error
+        self.emit(payload)
+
+    def emit_default_prompt_response(self) -> None:
+        if not self._prompt_response_pending:
+            return
+        self._prompt_response_pending = False
+        self.respond("prompt", self._prompt_command_id, data=dict(self._prompt_response_data))
+
+    def emit_turn_event(self, payload: Any) -> None:
+        if self._prompt_response_pending:
+            if (
+                isinstance(payload, dict)
+                and payload.get("type") == "response"
+                and payload.get("command") == "prompt"
+            ):
+                self._prompt_response_pending = False
+                item = dict(payload)
+                if "id" not in item and self._prompt_command_id is not None:
+                    item = {"id": self._prompt_command_id, **item}
+                self.emit(item)
+                return
+            self.emit_default_prompt_response()
+        self.emit(payload)
+
+    def parse_frame(self, raw: bytes) -> dict[str, Any] | None:
+        if raw.endswith(b"\n"):
+            raw = raw[:-1]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        if not raw.strip():
+            return None
+        try:
+            command = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return command if isinstance(command, dict) else None
+
+    def stall_get_state(self) -> None:
+        raw_value = os.environ.get("FAKE_RPC_STALL_GET_STATE")
+        if raw_value is None:
+            raw_value = os.environ.get("PI_FAKE_RPC_STALL_GET_STATE")
+        if raw_value is None or not raw_value.strip():
+            return
+        lowered = raw_value.strip().lower()
+        if lowered in ("1", "true", "yes", "on", "forever", "indefinite"):
+            while True:
+                try:
+                    time.sleep(3600)
+                except KeyboardInterrupt:
+                    return
+        try:
+            seconds = float(lowered)
+        except ValueError:
+            while True:
+                try:
+                    time.sleep(3600)
+                except KeyboardInterrupt:
+                    return
+        if seconds > 0:
+            time.sleep(seconds)
+
+    def wait_for_ui_response(self) -> None:
+        stream = sys.stdin.buffer
+        while True:
+            raw = stream.readline()
+            if not raw:
+                return
+            command = self.parse_frame(raw)
+            if command is None:
+                continue
+            command_type = str(command.get("type") or command.get("command") or "")
+            if command_type == "extension_ui_response":
+                self.append_jsonl(self._agent_dir / "commands.jsonl", command)
+                self.append_mirrored("ui-responses.jsonl", command)
+                return
+            if command_type == "abort":
+                self.append_jsonl(self._agent_dir / "commands.jsonl", command)
+                self.emit_default_prompt_response()
+                self._streaming = False
+                self.respond("abort", command.get("id") if "id" in command else None)
+                self.emit({"type": "aborted"})
+                return
+            self.handle_command(command)
+
+    def session_path_text(self) -> str | None:
+        return str(self._session) if self._session is not None else None
+
+    def session_messages(self) -> list[Any]:
+        if self._session is None:
+            return []
+        try:
+            raw = self._session.read_bytes()
+        except OSError:
+            return []
+        messages: list[Any] = []
+        for line in raw.split(b"\n"):
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line.strip():
+                continue
+            try:
+                messages.append(json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        return messages
+
+    def session_records(self) -> list[dict[str, Any]]:
+        return [record for record in self.session_messages() if isinstance(record, dict)]
+
+    def state_data(self) -> dict[str, Any]:
+        records = self.session_records()
+        model = self._model or "prov/m1"
+        return {
+            "isStreaming": self._streaming,
+            "isIdle": not self._streaming,
+            "state": "working" if self._streaming else "idle",
+            "model": {"provider": "prov", "id": model.split("/")[-1], "name": model},
+            "modelId": model,
+            "thinkingLevel": self._thinking,
+            "sessionFile": self.session_path_text(),
+            "session_file": self.session_path_text(),
+            "cwd": str(Path.cwd()),
+            "name": self._name,
+            "agent": self._name,
+            "turnCount": self._turn_count,
+            "promptCount": self._turn_count,
+            "messageCount": len(records),
+        }
+
+    def stats_data(self) -> dict[str, Any]:
+        records = self.session_records()
+        messages = [
+            record["message"] for record in records if isinstance(record.get("message"), dict)
+        ]
+        totals = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        for message in messages:
+            usage = message.get("usage")
+            if isinstance(usage, dict):
+                for key in totals:
+                    value = usage.get(key)
+                    if isinstance(value, int):
+                        totals[key] += value
+        users = sum(1 for message in messages if message.get("role") == "user")
+        assistants = sum(1 for message in messages if message.get("role") == "assistant")
+        return {
+            "sessionFile": self.session_path_text(),
+            "session_file": self.session_path_text(),
+            "messageCount": len(records),
+            "messages": len(records),
+            "turnCount": self._turn_count,
+            "prompts": users,
+            "promptCount": self._turn_count,
+            "userMessages": users,
+            "assistantMessages": assistants,
+            "tokens": dict(totals),
+            "cost": 0,
+        }
+
+    def append_session(self, payload: dict[str, Any]) -> None:
+        if self._session is None:
+            return
+        self._session.parent.mkdir(parents=True, exist_ok=True)
+        self.append_jsonl(self._session, payload)
+
+    def emit_default_events(self, turn: int) -> None:
+        message = assistant_message("ok")
+        for event in (
+            {"type": "agent_start"},
+            {"type": "turn_start", "turnIndex": turn - 1},
+            {"type": "message_start", "message": {"role": "assistant", "content": []}},
+            {
+                "type": "message_update",
+                "message": {"role": "assistant", "content": []},
+                "delta": "ok",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "ok"},
+            },
+            {"type": "message_end", "message": message},
+            {"type": "turn_end", "message": message, "toolResults": []},
+            {"type": "agent_end", "messages": [message]},
+            {"type": "agent_settled"},
+        ):
+            self.emit_turn_event(event)
+
+    def fixture_candidates(self, turn: int | None = None) -> list[Path]:
+        candidates: list[Path] = []
+        if turn is not None:
+            candidates += [
+                self._fake_dir / f"rpc-fixture-{turn}.jsonl",
+                self._fake_dir / f"rpc-turn-{turn}.jsonl",
+                self._fake_dir / f"fixture-{turn}.jsonl",
+                self._agent_dir / f"rpc-fixture-{turn}.jsonl",
+                self._agent_dir / f"rpc-{turn}.jsonl",
+            ]
+        for variable in FIXTURE_ENV_VARS:
+            if os.environ.get(variable):
+                candidates.append(Path(os.environ[variable]))
+        candidates += [
+            self._fake_dir / "rpc-fixture.jsonl",
+            self._fake_dir / "rpc-events.jsonl",
+            self._fake_dir / "rpc-fixture.json",
+            self._fake_dir / "rpc-events.json",
+            self._fake_dir / "pi-rpc-fixture.jsonl",
+            self._fake_dir / "rpc.jsonl",
+            self._fake_dir / "fixture.jsonl",
+            self._fake_dir / "fixtures" / "rpc.jsonl",
+            self._fake_dir / "fixtures" / "rpc-events.jsonl",
+            self._agent_dir / "rpc-fixture.jsonl",
+            self._agent_dir / "rpc-events.jsonl",
+        ]
+        return candidates
+
+    def find_fixture(self, turn: int | None = None) -> Path | None:
+        for candidate in self.fixture_candidates(turn):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def load_fixture(self, path: Path) -> list[Any]:
+        raw = path.read_bytes()
+        whole: Any = None
+        try:
+            whole = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            whole = None
+        if isinstance(whole, list):
+            return list(whole)
+        if isinstance(whole, dict):
+            for key in ("turns", "sequences"):
+                grouped = whole.get(key)
+                if isinstance(grouped, list):
+                    events: list[Any] = []
+                    for index, group in enumerate(grouped, 1):
+                        if not isinstance(group, list):
+                            continue
+                        for event in group:
+                            if isinstance(event, dict):
+                                copied = dict(event)
+                                copied.setdefault("turn", index)
+                                events.append(copied)
+                            else:
+                                events.append(event)
+                    return events
+            grouped_events = whole.get("events")
+            if isinstance(grouped_events, list):
+                return list(grouped_events)
+            return [whole]
+        events = []
+        for line in raw.split(b"\n"):
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line.strip():
+                continue
+            try:
+                events.append(json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        return events
+
+    def emit_fixture(self, path: Path, text: str, turn: int, command_id: Any) -> int | None:
+        mapping = {
+            "prompt": text,
+            "message": text,
+            "turn": str(turn),
+            "id": "" if command_id is None else str(command_id),
+            "name": self._name,
+            "cwd": str(Path.cwd()),
+            "session": self.session_path_text() or "",
+        }
+        for raw_event in self.load_fixture(path):
+            if not isinstance(raw_event, dict):
+                self.emit_turn_event(raw_event)
+                continue
+            event: dict[str, Any] = dict(raw_event)
+            if "type" not in event:
+                for wrapper_key in ("event", "emit"):
+                    wrapped = event.get(wrapper_key)
+                    if isinstance(wrapped, dict) and "type" in wrapped:
+                        filters = {
+                            key: event[key] for key in ("turn", *CONTAINS_KEYS) if key in event
+                        }
+                        event = {**dict(wrapped), **filters}
+                        break
+            wanted_turn = event.pop("turn", None)
+            if isinstance(wanted_turn, list):
+                if turn not in wanted_turn:
+                    continue
+            elif wanted_turn is not None and wanted_turn != turn:
+                continue
+            skipped = False
+            for key in CONTAINS_KEYS:
+                marker = event.pop(key, None)
+                if marker is not None and str(marker) not in text:
+                    skipped = True
+            if skipped:
+                continue
+            crash = False
+            ignore_eof = False
+            wait_ui = False
+            stderr_text = ""
+            delay = 0.0
+            exit_code: int | None = None
+            for key in list(event.keys()):
+                if key in ("_fake_crash", "crash", "_crash"):
+                    crash = crash or bool(event.pop(key))
+                elif key in ("_fake_ignore_eof", "ignore_eof", "refractory", "_fake_refractory"):
+                    ignore_eof = ignore_eof or bool(event.pop(key))
+                elif key in ("_fake_delay_s", "delay_s", "sleep_s", "_delay_s"):
+                    raw_delay = event.pop(key)
+                    if isinstance(raw_delay, (int, float)):
+                        delay = float(raw_delay)
+                elif key in ("wait_for_ui_response", "_fake_wait_for_ui_response"):
+                    wait_ui = wait_ui or bool(event.pop(key))
+                elif key in ("stderr", "_fake_stderr", "_stderr"):
+                    raw_stderr = event.pop(key)
+                    if isinstance(raw_stderr, str):
+                        stderr_text = raw_stderr
+                elif key in ("exit_code", "_fake_exit_code", "_exit_code"):
+                    raw_code = event.pop(key)
+                    if isinstance(raw_code, int):
+                        exit_code = raw_code
+            event_type = event.get("type")
+            if event_type in ("crash", "_crash", "fake_crash"):
+                crash = True
+                event = {}
+            elif event_type in ("ignore_eof", "refractory", "fake_ignore_eof"):
+                ignore_eof = True
+                event = {}
+            if event:
+                self.emit_turn_event(substitute(event, mapping))
+            if delay > 0:
+                time.sleep(delay)
+            if ignore_eof:
+                self._refractory = True
+            if wait_ui:
+                self.wait_for_ui_response()
+            if crash:
+                if stderr_text:
+                    sys.stderr.write(stderr_text)
+                    sys.stderr.flush()
+                return 3 if exit_code is None else exit_code
+        return None
+
+    def run_hook(self, hook: Path, text: str, turn: int, command_id: Any) -> int | None:
+        payload = {
+            "name": self._name,
+            "turn": turn,
+            "prompt": text,
+            "message": text,
+            "cwd": str(Path.cwd()),
+            "session": self.session_path_text(),
+            "session_file": self.session_path_text(),
+            "agent_dir": str(self._agent_dir),
+            "id": command_id,
+        }
+        environment = dict(os.environ)
+        environment.update(
+            {
+                "FAKE_DIR": str(self._fake_dir),
+                "FAKE_RPC_PROMPT": text,
+                "FAKE_RPC_MESSAGE": text,
+                "PI_RPC_PROMPT": text,
+                "RPC_PROMPT": text,
+                "FAKE_RPC_NAME": self._name,
+                "RPC_NAME": self._name,
+                "FAKE_RPC_TURN": str(turn),
+                "RPC_TURN": str(turn),
+                "FAKE_RPC_CWD": str(Path.cwd()),
+                "RPC_CWD": str(Path.cwd()),
+                "FAKE_RPC_SESSION": self.session_path_text() or "",
+                "RPC_SESSION": self.session_path_text() or "",
+                "FAKE_RPC_AGENT_DIR": str(self._agent_dir),
+                "FAKE_RPC_LAST_PROMPT": str(self._agent_dir / "last-prompt"),
+            }
+        )
+        try:
+            process = subprocess.Popen(
+                [
+                    str(hook),
+                    self._name,
+                    self.session_path_text() or "",
+                    str(turn),
+                    str(Path.cwd()),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                cwd=str(Path.cwd()),
+                env=environment,
+            )
+        except OSError:
+            self.emit_default_events(turn)
+            return None
+        assert process.stdin is not None
+        assert process.stdout is not None
+        try:
+            process.stdin.write(json.dumps(payload).encode("utf-8") + b"\n")
+            process.stdin.close()
+        except OSError:
+            pass
+        emitted = 0
+        for raw_line in process.stdout:
+            line = raw_line
+            if line.endswith(b"\n"):
+                line = line[:-1]
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict):
+                item = dict(parsed)
+                crash = False
+                exit_code: int | None = None
+                stderr_text = ""
+                for key in list(item.keys()):
+                    if key in ("_fake_crash", "crash", "_crash"):
+                        crash = crash or bool(item.pop(key))
+                    elif key in ("stderr", "_fake_stderr", "_stderr"):
+                        raw_stderr = item.pop(key)
+                        if isinstance(raw_stderr, str):
+                            stderr_text = raw_stderr
+                    elif key in ("exit_code", "_fake_exit_code", "_exit_code"):
+                        raw_code = item.pop(key)
+                        if isinstance(raw_code, int):
+                            exit_code = raw_code
+                if item.get("type") in ("crash", "_crash", "fake_crash"):
+                    crash = True
+                    item = {}
+                if item:
+                    self.emit_turn_event(item)
+                    emitted += 1
+                if crash:
+                    if stderr_text:
+                        sys.stderr.write(stderr_text)
+                        sys.stderr.flush()
+                    with contextlib.suppress(OSError):
+                        process.terminate()
+                    process.wait()
+                    return 3 if exit_code is None else exit_code
+                continue
+            self.emit_turn_event(parsed)
+            emitted += 1
+        process.wait()
+        if emitted == 0:
+            self.emit_default_events(turn)
+        return None
+
+    def run_prompt_source(self, text: str, turn: int, command_id: Any) -> int | None:
+        candidates = self.fixture_candidates(turn)
+        per_turn = candidates[:5]
+        for candidate in per_turn:
+            if candidate.is_file():
+                return self.emit_fixture(candidate, text, turn, command_id)
+        hook = self._fake_dir / "on-rpc-prompt"
+        if hook.is_file() and os.access(hook, os.X_OK):
+            return self.run_hook(hook, text, turn, command_id)
+        fixture = self.find_fixture()
+        if fixture is not None:
+            return self.emit_fixture(fixture, text, turn, command_id)
+        self.emit_default_events(turn)
+        return None
+
+    def prompt_text(self, command: dict[str, Any]) -> str:
+        for key in ("message", "prompt", "text"):
+            value = command.get(key)
+            if isinstance(value, str):
+                return value
+        content = command.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(str(item["text"]))
+            return "".join(parts)
+        return ""
+
+    def write_last_prompt(self, text: str) -> None:
+        for path in (self._agent_dir / "last-prompt", self._fake_dir / "last-prompt"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+
+    def handle_prompt(self, command: dict[str, Any], command_id: Any) -> int | None:
+        text = self.prompt_text(command)
+        self._turn_count += 1
+        turn = self._turn_count
+        self.write_last_prompt(text)
+        record = {
+            "turn": turn,
+            "id": command_id,
+            "name": self._name,
+            "prompt": text,
+            "message": text,
+            "cwd": str(Path.cwd()),
+            "session": self.session_path_text(),
+        }
+        self.append_mirrored("turns.jsonl", record)
+        self.append_session({"type": "message", "message": {"role": "user", "content": text}})
+        self._streaming = True
+        self._emitted = []
+        self._prompt_response_pending = True
+        self._prompt_command_id = command_id
+        self._prompt_response_data = {"turn": turn, "prompt": text, "message": text}
+        crash_code = self.run_prompt_source(text, turn, command_id)
+        if crash_code is not None:
+            self._prompt_response_pending = False
+            self._streaming = False
+            return crash_code
+        self.emit_default_prompt_response()
+        events = list(self._emitted)
+        self._streaming = False
+        message: Any = None
+        for event in reversed(events):
+            if isinstance(event, dict) and event.get("type") == "message_end":
+                candidate = event.get("message")
+                if isinstance(candidate, dict):
+                    message = candidate
+                    break
+        if message is None:
+            message = assistant_message("ok")
+        self.append_session({"type": "message", "message": message})
+        return None
+
+    def handle_command(self, command: dict[str, Any]) -> int | None:
+        self.append_jsonl(self._agent_dir / "commands.jsonl", command)
+        command_type_value = command.get("type") or command.get("command") or ""
+        command_type = str(command_type_value)
+        command_id = command.get("id") if "id" in command else None
+        if command_type == "extension_ui_response":
+            self.append_mirrored("ui-responses.jsonl", command)
+            return None
+        if command_type in ("get_state", "state"):
+            self.stall_get_state()
+            self.respond(command_type, command_id, data=self.state_data())
+            return None
+        if command_type in ("get_session_stats", "get_stats", "session_stats"):
+            self.respond(command_type, command_id, data=self.stats_data())
+            return None
+        if command_type in ("prompt", "send_prompt"):
+            return self.handle_prompt(command, command_id)
+        if command_type == "abort":
+            self._streaming = False
+            self.respond(command_type, command_id)
+            self.emit({"type": "aborted"})
+            return None
+        if command_type == "get_messages":
+            self.respond(command_type, command_id, data={"messages": self.session_messages()})
+            return None
+        if command_type in KNOWN_COMMANDS:
+            self.respond(command_type, command_id, data={})
+            return None
+        if command_id is not None:
+            self.respond(
+                command_type,
+                command_id,
+                success=False,
+                error=f"unsupported command: {command_type}",
+            )
+        return None
+
+    def run(self) -> int:
+        self.setup()
+        stream = sys.stdin.buffer
+        while True:
+            raw = stream.readline()
+            if not raw:
+                if self._refractory:
+                    while True:
+                        try:
+                            time.sleep(0.05)
+                        except KeyboardInterrupt:
+                            return 0
+                break
+            command = self.parse_frame(raw)
+            if command is None:
+                continue
+            crash_code = self.handle_command(command)
+            if crash_code is not None:
+                return crash_code
+        return 0
+
+
+def is_rpc(argv: list[str]) -> bool:
+    index = 0
+    while index < len(argv):
+        if argv[index] == "--mode=rpc":
+            return True
+        if argv[index] == "--mode" and index + 1 < len(argv) and argv[index + 1] == "rpc":
+            return True
+        index += 1
+    return False
+
+
+def list_models(fake_dir: Path) -> int:
     sys.stdout.write(HEADER + "\n")
-    catalog = FAKE_DIR / "pi-models"
+    catalog = fake_dir / "pi-models"
     if catalog.is_file():
         for line in catalog.read_text(encoding="utf-8").splitlines():
             fields = line.split()
@@ -34,6 +835,27 @@ def main(argv: List[str]) -> int:
     else:
         sys.stdout.write("prov  m1  1M  64K  yes  yes\n")
     return 0
+
+
+def main(argv: list[str]) -> int:
+    assert FAKE_DIR is not None
+    with (FAKE_DIR / "pi.calls").open("a", encoding="utf-8") as handle:
+        handle.write(" ".join(argv) + "\n")
+    if is_rpc(argv):
+        session, explicit_name, model, thinking = parse_rpc_argv(argv)
+        fake = RpcFake(
+            FAKE_DIR,
+            argv,
+            session,
+            resolve_name(explicit_name, session),
+            model,
+            thinking,
+        )
+        return fake.run()
+    if "--list-models" not in argv:
+        sys.stderr.write(f"fake pi: unsupported call: {' '.join(argv)}\n")
+        return 2
+    return list_models(FAKE_DIR)
 
 
 if __name__ == "__main__":
