@@ -1082,12 +1082,13 @@ def test_ask_skill_worktree_docs(hd_env: HdEnv) -> None:
     """run_case ask_skill_worktree_docs (test_ask.sh)."""
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     assert "git worktree add" in skill
-    assert "herdr worktree create" in skill
+    assert "herdr worktree create" not in skill
     assert "hd spawn <name> worker --cwd <dir>" in skill
     assert "at most one worker per worktree" in skill
     assert "`hd ask` refuses a worker while another ask is active in the same git worktree" in skill
     assert "parallel read-only asks in the same tree appear under `--- concurrent`" in skill
-    assert "ballooning context" in skill.splitlines()[49]
+    assert "ballooning context" in skill
+    assert "checking `ctx`, `elapsed`" in skill
 
 
 # --- claims and red gates --------------------------------------------------
@@ -2711,10 +2712,14 @@ def test_errors_still_working_empty_diagnostics(hd_env: HdEnv) -> None:
 
 def test_errors_still_working_skill_rule(hd_env: HdEnv) -> None:
     """run_case errors_still_working_skill_rule (test_errors.sh)."""
-    line = (SKILL / "SKILL.md").read_text(encoding="utf-8").splitlines()[49]
-    assert "growing context" not in line
-    assert "ballooning context" in line
-    assert "checking `ctx`, `elapsed`" in line
+    lines = [
+        line
+        for line in (SKILL / "SKILL.md").read_text(encoding="utf-8").splitlines()
+        if "ballooning context" in line
+    ]
+    assert len(lines) == 1
+    assert "growing context" not in lines[0]
+    assert "checking `ctx`, `elapsed`" in lines[0]
 
 
 def test_errors_blocked_status(hd_env: HdEnv) -> None:

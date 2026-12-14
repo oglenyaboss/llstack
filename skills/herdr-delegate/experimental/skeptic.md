@@ -14,11 +14,11 @@ Fill [skeptic-brief.md](skeptic-brief.md) with the whole task's diff: `hd diff w
 
 ```
 hd diff w1 > /tmp/w1.patch
-hd spawn sk-x skeptic                 # slot with "role": "reviewer", e.g. "harness": "codex"
+hd spawn sk-x skeptic                 # slot with "role": "reviewer", e.g. "harness": "pi"
 hd ask sk-x @skeptic.md
 ```
 
-Codex starts only in a folder it trusts; on a trust dialog at spawn, ask the user to run `codex` there once. Strong reasoning models are slow: keep working while it runs. Verify each finding like a reviewer's (open its file:line), fix confirmed ones through the Loop, and `hd note sk-x` every false alarm.
+The skeptic runs headless as a `pi --mode rpc` worker; a `STATUS: blocked_ui` at spawn means it is waiting on a dialog — ask the user before answering it. Strong reasoning models are slow: keep working while it runs. Verify each finding like a reviewer's (open its file:line), fix confirmed ones through the Loop, and `hd note sk-x` every false alarm.
 
 ## Status
 

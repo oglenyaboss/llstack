@@ -37,7 +37,7 @@ Link the chosen extensions from `<llstack dir>/harnesses/pi/extensions/` into `$
 | --- | --- |
 | `astra-guidance.ts` | GPT-6.2 Astra (colleague-style writing, removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`) and GPT-6.3 Astra (concise anti-over-verification/task-completion working_style rules, removes pi's `Be concise` line, leaves `text.verbosity` unchanged without modifying it) |
 | `sol-guidance.ts` | GPT Sol prompt rules: removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`, suppresses unsolicited "what I didn't touch" disclaimers and invented blockers while keeping real obstacle disclosure |
-| `herdr-on-compact.ts` | In Herdr lead sessions, re-injects the delegation protocol (`SKILL.md`) and the live `hd ls` roster after native or draft compactions; no-op in worker panes and outside `HERDR_ENV=1` |
+| `herdr-on-compact.ts` | In Herdr 1 (`HERDR_ENV=1`), Herdr 2 (`HC_TERMINAL_ID`), or explicit `HD_SESSION` lead sessions, re-injects the delegation protocol (`SKILL.md`) and the live `hd ls` roster after native or draft compactions; no-op in worker sessions and outside all three |
 
 If a file with the same name already exists in `${PI_DIR}/extensions/`, show what it is and ask whether to move it to `${PI_DIR}/llstack-backup/` before linking.
 

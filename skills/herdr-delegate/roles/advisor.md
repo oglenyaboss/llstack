@@ -24,7 +24,7 @@ Cite each decision-changing code premise on its own line as `path:line` — `quo
 
 Mark a prediction, estimate, or preference as `Prediction:` or `Estimate:` rather than dressing design prose in decorative quotes. Short sketches are fine; no implementation code longer than three to five lines.
 
-Batch independent reads with `codemode` (`Promise.all`). Use read-only `bash` for `rg`, `git log`, and `gh issue/pr view`. When a library API decides the comparison and `tool_search` lists `context7` or another documentation MCP, use it. When MCP or external docs are unavailable — ZCode agents have no MCP — do not guess the API: return `STATUS: needs_decision` naming the exact fact for the lead's `researcher`. Do not install packages, change config, edit files, or commit.
+Batch independent reads with `codemode` (`Promise.all`). Use read-only `bash` for `rg`, `git log`, and `gh issue/pr view`. When a library API decides the comparison and `tool_search` lists `context7` or another documentation MCP, use it. When MCP or external docs are unavailable, do not guess the API: return `STATUS: needs_decision` naming the exact fact for the lead's `researcher`. Do not install packages, change config, edit files, or commit.
 
 ## Default payload
 

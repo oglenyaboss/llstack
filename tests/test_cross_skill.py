@@ -296,5 +296,6 @@ def test_install_md_pi_only_wording() -> None:
     assert "the experimental UI roles are pi-only" in install
     assert "executors/zcode.md" not in install
     assert "`hd resume <name>` to bring pi agents back" in install
-    assert "Retired Codex/ZCode sessions cannot be resumed" in install
+    assert "Retired Codex sessions cannot be resumed" in install
+    assert "ZCode" not in install
     assert "spawn fresh pi agents" in install

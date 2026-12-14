@@ -99,9 +99,9 @@ Wave 0 lands the shared types and touchy files first, so the leaves build on a f
 
 ## Run: "done" is a claim
 
-[brief](skills/brief/SKILL.md) turns a ready issue into a task a cheap model can finish without guessing. [herdr-delegate](skills/herdr-delegate/SKILL.md) runs it: one strong model leads, workers, scouts and reviewers run in [Herdr](https://herdr.dev) panes, and `hd` is the CLI between them.
+[brief](skills/brief/SKILL.md) turns a ready issue into a task a cheap model can finish without guessing. [herdr-delegate](skills/herdr-delegate/SKILL.md) runs it: one strong model leads, workers, scouts and reviewers run as headless `pi --mode rpc` workers under [Herdr](https://herdr.dev), and `hd` is the CLI between them.
 
-I talk to the lead; the lead runs `hd` to spawn workers in [Herdr](https://herdr.dev) panes and send them briefs. When a worker reports done, `hd` appends what it measured itself and hands that back to the lead:
+I talk to the lead; the lead runs `hd` to spawn headless pi workers under [Herdr](https://herdr.dev) and send them briefs. When a worker reports done, `hd` appends what it measured itself and hands that back to the lead:
 
 ```text
 STATUS: done
@@ -153,7 +153,7 @@ Only the last one closes an issue. Anything redone after merge gets a `rework` l
 |---|---|---|
 | [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, skeptic review on request, epic graphs and the execution loop | any agent, `gh` |
 | [brief](skills/brief/SKILL.md) | A standalone task for an executor, and how to verify the result against it | any agent |
-| [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: agents in panes, gates, journal, worktrees | [Herdr](https://herdr.dev) |
+| [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: headless pi agents, gates, journal, worktrees | [Herdr](https://herdr.dev) |
 | [pr-risk](skills/pr-risk/SKILL.md) | Risk tier from the diff, review depth and merge gates, review packs | any agent |
 | [retro](skills/retro/SKILL.md) | Session retrospectives with a persistent outcome log | any agent |
 | [unslop](skills/unslop/SKILL.md) | Removes AI writing tells from outward-facing prose | any agent |
