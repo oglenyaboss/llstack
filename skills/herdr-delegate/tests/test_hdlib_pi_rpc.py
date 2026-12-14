@@ -19,7 +19,7 @@ import pytest
 from hdlib import pi_rpc
 from hdlib.errors import HdError
 from hdlib.pi_rpc import RpcTransport
-from hdlib.transport import ProgressSinkSpec, WorkerLaunch
+from hdlib.transport import ProgressSinkSpec, TurnResult, WorkerLaunch
 
 SKILL = Path(__file__).resolve().parents[1]
 PYFAKE = Path(__file__).resolve().parent / "pyfake"
@@ -745,7 +745,7 @@ from pathlib import Path
 
 sys.path.insert(0, {skill!r})
 from hdlib.pi_rpc import RpcTransport
-from hdlib.transport import ProgressSinkSpec, WorkerLaunch
+from hdlib.transport import ProgressSinkSpec, TurnResult, WorkerLaunch
 
 
 def build(config):
@@ -1490,18 +1490,19 @@ def test_rpc_f12_symlinked_shortened_base_rejected_before_child_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     case = make_case(tmp_path, monkeypatch, "f12-symlink")
-    short_tmp = Path("/tmp") / f"hd-r12-{os.getpid()}"
+    short_root = Path("/tmp") / f"hd-r12-{os.getpid()}"
+    short_run = short_root / "run"
     target = case.base / "symlink-target"
-    short_tmp.mkdir(parents=True, exist_ok=True)
+    short_run.mkdir(parents=True, exist_ok=True)
     target.mkdir(parents=True, exist_ok=True)
-    link = short_tmp / f"hd-s-{os.getuid()}"
-    link.symlink_to(target, target_is_directory=True)
-    monkeypatch.setenv("TMPDIR", str(short_tmp))
-    monkeypatch.setattr(tempfile, "tempdir", None)
+    link = short_root / "_s"
+    with contextlib.suppress(FileExistsError):
+        link.symlink_to(target, target_is_directory=True)
     transport = RpcTransport(startup_timeout_s=3.0, stop_timeout_s=0.5)
+    launch = replace(make_launch(case, "w" * 80), run_dir=short_run)
     try:
         with pytest.raises(HdError):
-            transport.spawn(make_launch(case, "w" * 80))
+            transport.spawn(launch)
         assert list(target.iterdir()) == []
     finally:
         with contextlib.suppress(OSError):
@@ -1509,4 +1510,246 @@ def test_rpc_f12_symlinked_shortened_base_rejected_before_child_creation(
         with contextlib.suppress(OSError):
             target.rmdir()
         with contextlib.suppress(OSError):
-            short_tmp.rmdir()
+            short_run.rmdir()
+        with contextlib.suppress(OSError):
+            short_root.rmdir()
+
+
+def test_rpc_r1_reused_pgid_leader_is_not_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r1-pgid-reuse")
+    leader = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    transport = RpcTransport(startup_timeout_s=3.0, stop_timeout_s=0.4)
+    try:
+        wait_until(lambda: os.getpgid(leader.pid) == leader.pid, "sleep is session leader")
+        meta: dict[str, Any] = {
+            "state": "starting",
+            "generation": 1,
+            "holder_pid": leader.pid,
+            "holder_starttime": "1",
+            "holder_cmd": "python3 -m hdlib.pi_rpc /old w1 1 /old/launch.json",
+            "holder_pgid": leader.pid,
+            "pi_pid": None,
+            "pi_starttime": None,
+            "pi_cmd": None,
+            "pi_pgid": None,
+            "sock_path": str(pi_rpc._socket_path(case.run_dir, "w1")),
+            "session_file": str(case.base / "w1.jsonl"),
+            "cwd": str(case.cwd),
+            "progress_target": None,
+            "progress_sink": {"kind": "none", "run_root": str(case.base), "log_path": None},
+            "stop_timeout_s": 0.4,
+        }
+        (case.run_dir / "w1.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        with pytest.raises(HdError):
+            transport.spawn(make_launch(case))
+        assert leader.poll() is None
+        with pytest.raises(HdError):
+            transport.stop(case.run_dir, "w1")
+        assert leader.poll() is None
+    finally:
+        leader.terminate()
+        leader.wait(timeout=5)
+
+
+def test_rpc_r2_partial_identity_unknown_and_refuses_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r2-partial")
+    transport = RpcTransport(startup_timeout_s=3.0, stop_timeout_s=0.4)
+    sleep_process = subprocess.Popen(["sleep", "30"])
+    try:
+        starttime, _cmdline = identity_of(sleep_process.pid)
+        meta: dict[str, Any] = {
+            "state": "idle",
+            "generation": 1,
+            "pi_pid": sleep_process.pid,
+            "pi_starttime": starttime,
+            "sock_path": str(pi_rpc._socket_path(case.run_dir, "w1")),
+            "session_file": str(case.base / "w1.jsonl"),
+            "cwd": str(case.cwd),
+            "progress_target": None,
+            "progress_sink": {"kind": "none", "run_root": str(case.base), "log_path": None},
+        }
+        (case.run_dir / "w1.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        assert transport.probe(case.run_dir, "w1") == "unknown"
+        with pytest.raises(HdError):
+            transport.spawn(make_launch(case))
+        assert sleep_process.poll() is None
+        with pytest.raises(HdError):
+            transport.stop(case.run_dir, "w1")
+        assert sleep_process.poll() is None
+        both_absent: dict[str, Any] = {
+            "state": "idle",
+            "generation": 1,
+            "sock_path": str(pi_rpc._socket_path(case.run_dir, "w1")),
+            "session_file": str(case.base / "w1.jsonl"),
+            "cwd": str(case.cwd),
+            "progress_target": None,
+            "progress_sink": {"kind": "none", "run_root": str(case.base), "log_path": None},
+        }
+        (case.run_dir / "w1.meta.json").write_text(json.dumps(both_absent), encoding="utf-8")
+        assert transport.probe(case.run_dir, "w1") == "unknown"
+        with pytest.raises(HdError):
+            transport.stop(case.run_dir, "w1")
+    finally:
+        sleep_process.terminate()
+        sleep_process.wait(timeout=5)
+
+
+def test_rpc_r3_concurrent_ack_and_persist_preserves_new_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r3-ack-race")
+    write_fixture(
+        case,
+        [
+            {"turn": 1, **assistant("first")},
+            {"type": "agent_settled", "turn": 1},
+            {"turn": 2, **assistant("second")},
+            {"type": "agent_settled", "turn": 2},
+            {"turn": 3, **assistant("third")},
+            {"type": "agent_settled", "turn": 3},
+        ],
+    )
+    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    transport.spawn(make_launch(case))
+    ack_thread_ref: dict[str, threading.Thread] = {}
+    try:
+        first_turn = transport.prompt(case.run_dir, "w1", "one")
+        first = transport.wait_handle(case.run_dir, "w1", first_turn).wait(timeout_s=5.0)
+        assert first is not None and first.text == "first"
+        second_turn = transport.prompt(case.run_dir, "w1", "two")
+        second = transport.wait_handle(case.run_dir, "w1", second_turn).wait(timeout_s=5.0)
+        assert second is not None and second.text == "second"
+        original_read = pi_rpc._read_turn_records
+        paused = threading.Event()
+        release = threading.Event()
+        pause_state = {"done": False}
+
+        def pausing_read(run_dir: Path, name: str) -> dict[int, TurnResult]:
+            result = original_read(run_dir, name)
+            if (
+                threading.current_thread() is ack_thread_ref.get("thread")
+                and not pause_state["done"]
+            ):
+                pause_state["done"] = True
+                paused.set()
+                release.wait(timeout=15.0)
+            return result
+
+        monkeypatch.setattr(pi_rpc, "_read_turn_records", pausing_read)
+        ack_thread = threading.Thread(
+            target=lambda: transport.ack_turn(case.run_dir, "w1", first_turn)
+        )
+        ack_thread_ref["thread"] = ack_thread
+        ack_thread.start()
+        third_turn = 0
+        try:
+            assert paused.wait(timeout=5.0)
+            third_turn = transport.prompt(case.run_dir, "w1", "three")
+
+            def saw_third() -> bool:
+                log_path = case.run_dir / "w1.rpc.log"
+                return log_path.is_file() and "third" in log_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+
+            wait_until(saw_third, "holder received turn 3", timeout=5.0)
+            time.sleep(0.5)
+        finally:
+            release.set()
+            ack_thread.join(timeout=10.0)
+        assert not ack_thread.is_alive()
+        third = transport.wait_handle(case.run_dir, "w1", third_turn).wait(timeout_s=5.0)
+        assert third is not None and third.text == "third"
+        records = pi_rpc._read_turn_records(case.run_dir, "w1")
+        assert set(records) == {second_turn, third_turn}
+        transport.ack_turn(case.run_dir, "w1", second_turn)
+        transport.ack_turn(case.run_dir, "w1", third_turn)
+    finally:
+        with contextlib.suppress(Exception):
+            transport.stop(case.run_dir, "w1")
+
+
+def test_rpc_r4_holder_waits_for_parent_meta_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r4-meta-race")
+    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    original_verified = pi_rpc._verified_identity
+
+    def delayed_verified(pid: int) -> tuple[str, str, str, int]:
+        time.sleep(0.6)
+        return original_verified(pid)
+
+    monkeypatch.setattr(pi_rpc, "_verified_identity", delayed_verified)
+    try:
+        status = transport.spawn(make_launch(case))
+        assert status.liveness == "alive"
+        assert status.generation == 1
+        result = run_turn(transport, case, "go")
+        assert result.status == "done"
+        transport.ack_turn(case.run_dir, "w1", result.turn_id)
+    finally:
+        with contextlib.suppress(Exception):
+            transport.stop(case.run_dir, "w1")
+
+
+def test_rpc_r5_socket_validation_independent_of_tmpdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r5-tmpdir")
+    name = "w" * 80
+    monkeypatch.setenv("TMPDIR", "/var/tmp")
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    first_transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    status = first_transport.spawn(make_launch(case, name))
+    assert status.liveness == "alive"
+    recorded_sock = str(read_meta(case, name)["sock_path"])
+    assert len(recorded_sock.encode("utf-8")) <= 96
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    second_transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    try:
+        assert second_transport.probe(case.run_dir, name) == "alive"
+        turn_id = second_transport.prompt(case.run_dir, name, "hello")
+        result = second_transport.wait_handle(case.run_dir, name, turn_id).wait(timeout_s=5.0)
+        assert result is not None and result.status == "done"
+        second_transport.ack_turn(case.run_dir, name, turn_id)
+        second_transport.stop(case.run_dir, name)
+        assert second_transport.probe(case.run_dir, name) == "dead"
+    finally:
+        with contextlib.suppress(Exception):
+            second_transport.stop(case.run_dir, name)
+
+
+def test_rpc_r6_ack_with_transient_socket_failure_invalidates_cached_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r6-ack-cache")
+    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    transport.spawn(make_launch(case))
+    try:
+        turn_id = transport.prompt(case.run_dir, "w1", "go")
+        result = transport.wait_handle(case.run_dir, "w1", turn_id).wait(timeout_s=5.0)
+        assert result is not None and result.status == "done"
+        original_request = pi_rpc._request_socket
+        failure_state = {"failed": False}
+
+        def flaky_request(
+            sock_path: Path, payload: Mapping[str, Any], timeout_s: float
+        ) -> dict[str, Any]:
+            if payload.get("op") == "ack" and not failure_state["failed"]:
+                failure_state["failed"] = True
+                raise HdError("transient socket failure")
+            return original_request(sock_path, payload, timeout_s)
+
+        monkeypatch.setattr(pi_rpc, "_request_socket", flaky_request)
+        transport.ack_turn(case.run_dir, "w1", turn_id)
+        assert pi_rpc._read_turn_records(case.run_dir, "w1") == {}
+        assert transport.wait_handle(case.run_dir, "w1", turn_id).wait(timeout_s=0.6) is None
+    finally:
+        with contextlib.suppress(Exception):
+            transport.stop(case.run_dir, "w1")

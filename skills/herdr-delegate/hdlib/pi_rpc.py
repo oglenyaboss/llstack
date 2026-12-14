@@ -95,10 +95,24 @@ def _launch_path(run_dir: Path, name: str) -> Path:
     return _absolute(run_dir) / f"{name}.launch.json"
 
 
-def _shortened_bases() -> list[Path]:
+def _turn_lock_path(run_dir: Path, name: str) -> Path:
+    return _absolute(run_dir) / f"{name}.turn.flock"
+
+
+def _shortened_bases(run_dir: Path) -> list[Path]:
+    # Deterministic bases independent of the invoking client's TMPDIR:
+    # <run_dir.parent>/_s first, then /tmp, then /var/tmp. The tempfile
+    # root is included last (expected-path validation for legacy paths);
+    # it is only selected when /tmp does not exist.
     bases: list[Path] = []
-    for root in (Path(tempfile.gettempdir()), Path("/tmp")):
-        base = _absolute(root / f"hd-s-{_getuid()}")
+    candidates = [
+        _absolute(run_dir).parent / "_s",
+        Path("/tmp") / f"hd-s-{_getuid()}",
+        Path("/var/tmp") / f"hd-s-{_getuid()}",
+        _absolute(Path(tempfile.gettempdir())) / f"hd-s-{_getuid()}",
+    ]
+    for base in candidates:
+        base = _absolute(base)
         if base not in bases:
             bases.append(base)
     return bases
@@ -118,7 +132,7 @@ def _shortened_socket_candidates(run_dir: Path, name: str) -> list[Path]:
     digest = _socket_digest(run_dir, name)
     legacy_digest = _legacy_socket_digest(run_dir)
     candidates: list[Path] = []
-    for base in _shortened_bases():
+    for base in _shortened_bases(run_dir):
         for candidate in (
             base / digest / f"{digest}.sock",
             base / legacy_digest / f"{name}.rpc.sock",
@@ -145,10 +159,14 @@ def _socket_path(run_dir: Path, name: str) -> Path:
     direct = run / f"{name}.rpc.sock"
     if len(str(direct).encode("utf-8")) <= SOCK_PATH_LIMIT:
         return direct
-    for candidate in _shortened_socket_candidates(run, name):
+    selectable_bases = _shortened_bases(run)[:3]
+    if not Path("/tmp").exists():
+        selectable_bases = _shortened_bases(run)
+    digest = _socket_digest(run, name)
+    for base in selectable_bases:
+        candidate = base / digest / f"{digest}.sock"
         if len(str(candidate).encode("utf-8")) <= SOCK_PATH_LIMIT:
             return candidate
-    digest = _socket_digest(run, name)
     return Path("/tmp") / f"hd-s-{_getuid()}" / digest / f"{digest}.sock"
 
 
@@ -184,7 +202,7 @@ def _ensure_socket_dir(run_dir: Path, sock_path: Path) -> None:
     if parent == run:
         _ensure_private_dir(parent)
         return
-    for base in _shortened_bases():
+    for base in _shortened_bases(run):
         if parent == base or parent.parent == base:
             _ensure_private_dir(base)
             if parent != base:
@@ -440,22 +458,24 @@ def _write_turn_records(run_dir: Path, name: str, records: Mapping[int, TurnResu
 
 
 def _persist_turn_result(run_dir: Path, name: str, result: TurnResult) -> None:
-    records = _read_turn_records(run_dir, name)
-    records[result.turn_id] = result
-    _write_turn_records(run_dir, name, records)
+    with _turn_locked(run_dir, name):
+        records = _read_turn_records(run_dir, name)
+        records[result.turn_id] = result
+        _write_turn_records(run_dir, name, records)
 
 
 def _delete_turn_record(run_dir: Path, name: str, turn_id: int) -> bool:
-    records = _read_turn_records(run_dir, name)
-    if turn_id not in records:
-        return False
-    del records[turn_id]
-    if records:
-        _write_turn_records(run_dir, name, records)
-    else:
-        with suppress(FileNotFoundError):
-            _turn_path(run_dir, name).unlink()
-    return True
+    with _turn_locked(run_dir, name):
+        records = _read_turn_records(run_dir, name)
+        if turn_id not in records:
+            return False
+        del records[turn_id]
+        if records:
+            _write_turn_records(run_dir, name, records)
+        else:
+            with suppress(FileNotFoundError):
+                _turn_path(run_dir, name).unlink()
+        return True
 
 
 def _identity_of(pid: int) -> tuple[_PidState, str, str, int]:
@@ -545,6 +565,8 @@ def _pid_state(
         return "dead"
     if recorded_pgid is not None and (recorded_pgid <= 0 or pgid != recorded_pgid):
         return "unknown"
+    if not recorded_cmd:
+        return "unknown"
     if (
         recorded_cmd
         and cmdline != recorded_cmd
@@ -589,19 +611,30 @@ def _pid_states_from_meta(meta: Mapping[str, Any]) -> tuple[_PidState, _PidState
 
 
 def _meta_identity_incomplete(meta: Mapping[str, Any]) -> bool:
-    for pid_key, start_key in (
-        ("holder_pid", "holder_starttime"),
-        ("pi_pid", "pi_starttime"),
+    def required_pid(key: str) -> bool:
+        value = meta.get(key)
+        return type(value) is int and value > 0
+
+    def required_text(key: str) -> bool:
+        value = meta.get(key)
+        return isinstance(value, str) and bool(value)
+
+    # Holder identity is always required once metadata exists.
+    if not (
+        required_pid("holder_pid")
+        and required_text("holder_starttime")
+        and required_text("holder_cmd")
     ):
-        pid_value = meta.get(pid_key)
-        if pid_value is None:
-            continue
-        if type(pid_value) is not int or pid_value <= 0:
-            return True
-        start_value = meta.get(start_key)
-        if not isinstance(start_value, str) or not start_value:
-            return True
-    return False
+        return True
+    state_value = meta.get("state")
+    state = state_value if isinstance(state_value, str) else ""
+    pi_required = state != "starting" or meta.get("pi_pid") is not None
+    if pi_required:
+        return not (
+            required_pid("pi_pid") and required_text("pi_starttime") and required_text("pi_cmd")
+        )
+    # Starting with no pi yet: pi fields must all be absent/null.
+    return meta.get("pi_starttime") is not None or meta.get("pi_cmd") is not None
 
 
 def _ancestor_pids() -> set[int]:
@@ -700,27 +733,82 @@ def _process_group_pids(pgid: int) -> list[int] | None:
     return sorted(found)
 
 
-def _terminate_pgid(pgid: int | None, timeout_s: float) -> bool:
-    if pgid is None:
+def _pgid_leader_conflict(pgid: int, meta: Mapping[str, Any]) -> bool:
+    leader_state, leader_start, _leader_cmd, _leader_pgid = _identity_of(pgid)
+    if leader_state != "alive":
+        return False
+    holder_pid = _meta_int(meta, "holder_pid")
+    pi_pid = _meta_int(meta, "pi_pid")
+    if holder_pid == pgid:
+        holder_start = _meta_str(meta, "holder_starttime")
+        return not holder_start or leader_start != holder_start
+    if pi_pid == pgid:
+        pi_start = _meta_str(meta, "pi_starttime")
+        return not pi_start or leader_start != pi_start
+    return True
+
+
+def _pgid_member_authorized(pid: int, pgid: int, meta: Mapping[str, Any]) -> bool:
+    holder_pid = _meta_int(meta, "holder_pid")
+    pi_pid = _meta_int(meta, "pi_pid")
+    if pid == holder_pid:
+        holder_state, _pi_state = _pid_states_from_meta(meta)
+        return holder_state == "alive"
+    if pid == pi_pid:
+        _holder_state, pi_state = _pid_states_from_meta(meta)
+        return pi_state == "alive"
+    state, starttime, cmdline, member_pgid = _identity_of(pid)
+    if state != "alive" or member_pgid != pgid:
+        return False
+    holder_start = _meta_str(meta, "holder_starttime")
+    if not holder_start or not starttime.isdigit() or not holder_start.isdigit():
+        return False
+    if int(starttime) < int(holder_start):
+        return False
+    pi_cmd = _meta_str(meta, "pi_cmd")
+    if pi_cmd and (cmdline == pi_cmd or pi_cmd in cmdline or cmdline in pi_cmd):
+        return True
+    session_file = _meta_str(meta, "session_file")
+    if session_file and session_file in cmdline:
+        return True
+    if "hdlib.pi_rpc" in cmdline:
+        return True
+    tokens = cmdline.split()
+    return bool(session_file and session_file in tokens and "--mode" in tokens and "rpc" in tokens)
+
+
+def _terminate_pgid(
+    pgid: int | None, timeout_s: float, meta: Mapping[str, Any] | None = None
+) -> bool:
+    if pgid is None or meta is None:
+        return False
+    if _pgid_leader_conflict(pgid, meta):
         return False
     members = _process_group_pids(pgid)
     if members is None:
         return False
     if not members:
         return True
+    if not any(_pgid_member_authorized(pid, pgid, meta) for pid in members):
+        return False
 
     def live_members() -> list[int] | None:
         return _process_group_pids(pgid)
 
     for sig in (signal.SIGTERM, signal.SIGKILL):
+        if _pgid_leader_conflict(pgid, meta):
+            return False
         current = live_members()
         if current is None:
             return False
         if not current:
             return True
-        for pid in current:
+        authorized = [pid for pid in current if _pgid_member_authorized(pid, pgid, meta)]
+        if not authorized:
+            return False
+        for pid in authorized:
             _state, _start, _cmd, member_pgid = _identity_of(pid)
-            if member_pgid != pgid:
+            if member_pgid != pgid or not _pgid_member_authorized(pid, pgid, meta):
                 continue
             with suppress(ProcessLookupError, PermissionError, OSError):
                 os.kill(pid, sig)
@@ -782,6 +870,22 @@ def _terminate_pid(
             return True
         time.sleep(0.02)
     return confirmed_dead() or is_alive() is False
+
+
+@contextmanager
+def _turn_locked(run_dir: Path, name: str, timeout_s: float = 10.0) -> Iterator[Path]:
+    run = _absolute(run_dir)
+    _ensure_private_dir(run)
+    lock_file = _turn_lock_path(run, name)
+    if lock_file.is_symlink():
+        raise HdError(f"refusing symlinked turn lock file: {lock_file}")
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    with _locked(lock_file, f"turn record for {name} is busy", timeout_s) as locked:
+        yield locked
 
 
 @contextmanager
@@ -1203,11 +1307,9 @@ class RpcTransport:
             sock_path = _require_valid_socket_meta(meta, run, name)
         except HdError:
             return "unknown"
-        holder_state, pi_state = _pid_states_from_meta(meta)
-        # A fully verified pi can still prove the worker is alive; the
-        # incomplete pid below remains "unknown" and fails closed there.
-        if _meta_identity_incomplete(meta) and pi_state != "alive":
+        if _meta_identity_incomplete(meta):
             return "unknown"
+        holder_state, pi_state = _pid_states_from_meta(meta)
         sock_path = _socket_from_meta(meta, run, name)
         ping_kind, ping_generation = _ping_socket(sock_path)
         if ping_kind == "ok":
@@ -1478,7 +1580,7 @@ class RpcTransport:
             identity_state, holder_start, holder_cmd, holder_pgid_value = _verified_identity(
                 holder_process.pid
             )
-            if identity_state != "alive" or not holder_start:
+            if identity_state != "alive" or not holder_start or not holder_cmd:
                 with suppress(subprocess.TimeoutExpired):
                     holder_process.terminate()
                     try:
@@ -1579,7 +1681,7 @@ class RpcTransport:
                 for pgid in {
                     value for value in (_holder_pgid_from_meta(meta), pi_pgid) if value is not None
                 }:
-                    if not _terminate_pgid(pgid, self._stop_timeout_s):
+                    if not _terminate_pgid(pgid, self._stop_timeout_s, meta):
                         return False
                 _holder_dead, _pi_dead = _pid_states_from_meta(meta)
                 if _holder_dead == "alive" or _pi_dead == "alive":
@@ -1609,7 +1711,7 @@ class RpcTransport:
         for pgid in {
             value for value in (_holder_pgid_from_meta(old_meta), pi_pgid) if value is not None
         }:
-            if not _terminate_pgid(pgid, self._stop_timeout_s):
+            if not _terminate_pgid(pgid, self._stop_timeout_s, old_meta):
                 failed = True
         if failed:
             raise HdError(f"cannot confirm stale pi for {name} is dead")
@@ -1661,8 +1763,7 @@ class RpcTransport:
                     {"op": "ack", "turn_id": turn_id},
                     timeout_s=1.0,
                 )
-        with _worker_lock(run, name, self._lock_timeout_s):
-            _delete_turn_record(run, name, turn_id)
+        _delete_turn_record(run, name, turn_id)
 
     def abort(self, run_dir: Path, name: str) -> None:
         _validate_name(name)
@@ -1692,6 +1793,8 @@ class RpcTransport:
             captured = dict(meta)
         generation = _meta_generation(captured)
         if generation <= 0:
+            raise HdError(f"incomplete metadata for {name}")
+        if _meta_identity_incomplete(captured):
             raise HdError(f"incomplete metadata for {name}")
         sock_path = _require_valid_socket_meta(captured, run, name)
         meta_stop_timeout = captured.get("stop_timeout_s")
@@ -1811,7 +1914,7 @@ class RpcTransport:
             ):
                 raise HdError(f"cannot confirm pi for {name} is dead")
             for pgid in pgids:
-                if not _terminate_pgid(pgid, self._stop_timeout_s):
+                if not _terminate_pgid(pgid, self._stop_timeout_s, current_meta):
                     raise HdError(f"cannot confirm worker process group for {name} is dead")
             if holder_pid is not None:
                 refreshed_holder_state = _pid_state(
@@ -2270,11 +2373,20 @@ class _Holder:
             while True:
                 persisted = self._persisted_results.get(turn_id)
                 if persisted is not None and persisted.status != "blocked_ui":
-                    return {
-                        "ok": True,
-                        "kind": "terminal",
-                        "result": _turn_to_dict(persisted),
-                    }
+                    # The durable record is authoritative: if ack_turn
+                    # removed it from disk (even when its socket ack failed
+                    # transiently), never serve the stale cached copy.
+                    durable = _read_turn_file(self._run_dir, self._name, turn_id)
+                    if durable is None or durable.status == "blocked_ui":
+                        self._persisted_results.pop(turn_id, None)
+                        persisted = None
+                    else:
+                        self._persisted_results[turn_id] = durable
+                        return {
+                            "ok": True,
+                            "kind": "terminal",
+                            "result": _turn_to_dict(durable),
+                        }
                 if self._current_turn_id == turn_id:
                     if self._blocked_ui is not None:
                         blocked_result = TurnResult(
@@ -2751,25 +2863,29 @@ class _Holder:
             self._cleanup_prelaunch_failure()
             return 2
         self._launch = launch
-        try:
-            meta_on_disk = _read_meta(self._run_dir, self._name)
-        except _CorruptMeta:
-            meta_on_disk = None
-        if meta_on_disk is None:
-            self._append_log_text("holder meta missing\n")
-            _remove_launch_if_generation(self._run_dir, self._name, self._generation)
-            return 2
-        if _meta_generation(meta_on_disk) != self._generation:
-            return 2
-        holder_pid_value = _meta_int(meta_on_disk, "holder_pid")
-        if holder_pid_value != os.getpid():
-            return 2
-        self._persisted_results = _read_turn_records(self._run_dir, self._name)
-        _ensure_private_dir(self._run_dir)
         argv, env = self._build_pi_argv_and_env(launch)
         server_thread: threading.Thread | None = None
         try:
+            # Acquire the startup lock BEFORE the first metadata read: the
+            # spawn parent holds it through meta publication, so a slow
+            # parent identity lookup cannot race this holder into deleting
+            # its launch config and aborting before pi is ever launched.
             with _worker_lock(self._run_dir, self._name, max(self._lock_timeout_s, 10.0)):
+                try:
+                    meta_on_disk = _read_meta(self._run_dir, self._name)
+                except _CorruptMeta:
+                    meta_on_disk = None
+                if meta_on_disk is None:
+                    self._append_log_text("holder meta missing\n")
+                    _remove_launch_if_generation(self._run_dir, self._name, self._generation)
+                    return 2
+                if _meta_generation(meta_on_disk) != self._generation:
+                    return 2
+                holder_pid_value = _meta_int(meta_on_disk, "holder_pid")
+                if holder_pid_value != os.getpid():
+                    return 2
+                self._persisted_results = _read_turn_records(self._run_dir, self._name)
+                _ensure_private_dir(self._run_dir)
                 with self._meta_lock:
                     self._meta = dict(meta_on_disk)
                     if not self._session_file:
@@ -2803,7 +2919,7 @@ class _Holder:
                 self._pi = process
                 self._pi_pid = process.pid
                 identity_state, pi_start, pi_cmd, pi_pgid_identity = _verified_identity(process.pid)
-                if identity_state != "alive" or not pi_start:
+                if identity_state != "alive" or not pi_start or not pi_cmd:
                     self._startup_failed = True
                     terminated = self._terminate_pi()
                     if not terminated or process.poll() is None:
