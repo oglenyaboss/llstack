@@ -1375,6 +1375,8 @@ def test_spawn_retired_agent_refused_without_state(hd_env: HdEnv, agent: str) ->
     assert result.returncode == 1, result.output
     assert '"pi"' in result.output
     assert "pi-only" in result.output
+    assert f"--agent {agent}" in result.output
+    assert 'change its "harness" to "pi" in that config' not in result.output
     assert hd_env.pane_calls() == 0
     assert list(hd_env.run_dir.glob("w1.*")) == []
 
@@ -1389,6 +1391,7 @@ def test_spawn_retired_slot_and_fallback_refused_without_state(hd_env: HdEnv) ->
     refused = hd_env.hd("spawn", "w1", "worker")
     assert refused.returncode == 1, refused.output
     assert '"pi"' in refused.output
+    assert str(hd_env.config_path) in refused.output
     assert hd_env.pane_calls() == 0
     assert list(hd_env.run_dir.glob("w1.*")) == []
 
@@ -1430,6 +1433,32 @@ def test_resume_retired_agent_refused_state_unchanged(hd_env: HdEnv, name: str, 
         if path.is_file()
     }
     assert after == before
+
+
+def test_resume_does_not_restore_retired_saved_fallback(hd_env: HdEnv) -> None:
+    write_pi_models(hd_env, "prov m1\nprov m2\n")
+    hd_env.write_config(
+        {
+            "default": {
+                "harness": "pi",
+                "model": "prov/m1",
+                "fallback": [{"model": "prov/m2"}],
+            }
+        }
+    )
+    spawned = hd_env.hd("spawn", "w1", "worker")
+    assert spawned.returncode == 0, spawned.output
+    assert hd_env.hd("stop", "w1").returncode == 0
+    fallback_file = hd_env.run_entry("fallback")
+    fallback_file.write_text(
+        '[{"harness":"codex","model":"old","thinking":""}]\n', encoding="utf-8"
+    )
+    resumed = hd_env.hd("resume", "w1")
+    assert resumed.returncode == 0, resumed.output
+    restored = fallback_file.read_text(encoding="utf-8")
+    assert "codex" not in restored
+    entries = json.loads(restored)
+    assert entries == [{"harness": "pi", "model": "prov/m2", "thinking": ""}]
 
 
 def test_spawn_designer_linked_worktree_and_pi_fallback_chain(hd_env: HdEnv) -> None:

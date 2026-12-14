@@ -238,6 +238,13 @@ def retired_harness_error(config: str | Path, slot: str, harness: str) -> HdErro
     )
 
 
+def retired_agent_error(slot: str, harness: str) -> HdError:
+    return HdError(
+        f"--agent {harness} is retired for slot {slot}:"
+        ' hd workers are pi-only now; omit --agent or pass --agent "pi"'
+    )
+
+
 def check_harness(config: str | Path, slot: str, harness: str) -> None:
     if harness in HARNESSES:
         return

@@ -577,6 +577,21 @@ def _fallback_refusal(name: str) -> str:
         except json.JSONDecodeError:
             entries = []
         if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                item_harness = str(item.get("harness") or "")
+                if not item_harness:
+                    continue
+                try:
+                    config.check_harness(path, slot, item_harness)
+                except HdError:
+                    if item_harness in config.RETIRED_HARNESSES:
+                        return (
+                            f'fallback skipped: saved fallback harness "{item_harness}" is retired;'
+                            ' hd workers are pi-only now; use "pi"'
+                        )
+                    return f"fallback skipped: saved fallback harness '{item_harness}' is not valid"
             next_harness = str(entries[0].get("harness") or "")
             next_model = str(entries[0].get("model") or "")
             next_thinking = str(entries[0].get("thinking") or "")
@@ -632,6 +647,10 @@ def _fallback_switch_inner(
     harness = str(entry.get("harness") or "")
     model = str(entry.get("model") or "")
     thinking = str(entry.get("thinking") or "")
+    if harness:
+        config.check_harness(
+            config.config_path(), state.read(name, "slot") or state.read_role(name), harness
+        )
     old = state.read_model(name)
     out = state.read_out(name)
     pane = _agent_pane(name, client)

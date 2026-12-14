@@ -2313,3 +2313,26 @@ def test_cli_dispatches_ask_and_wait_to_the_default_implementations(
     assert "ctx=" in captured.out
     assert "=== w1 ===" not in captured.out
     assert state.exists("w1", "ask-end")
+
+
+def test_fallback_refusal_rejects_retired_saved_harness_before_pane_close(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    paths.config.write_text(
+        json.dumps({"default": {"harness": "pi", "model": "prov/m1"}}),
+        encoding="utf-8",
+    )
+    setup_agent(paths, fake)
+    state.write_raw(
+        "w1",
+        "fallback",
+        '[{"harness":"codex","model":"old","thinking":""}]\n',
+    )
+    refusal = ask._fallback_refusal("w1")
+    assert refusal
+    assert '"codex"' in refusal
+    assert '"pi"' in refusal
+    assert [call for call in fake.calls if call[:2] == ["pane", "close"]] == []
+    with pytest.raises(HdError, match="codex"):
+        ask._fallback_switch_inner("w1", "provider failed", client=client_of(fake))
+    assert [call for call in fake.calls if call[:2] == ["pane", "close"]] == []

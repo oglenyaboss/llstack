@@ -284,7 +284,9 @@ def _cmd_spawn(
         raise HdError(f"unknown slot {slot} in {path}")
     resolved = config.resolve_slot(cfg, slot, harness=agent, model=model, thinking=thinking)
     entries = _chain(resolved, slot)
-    for label, entry_harness, entry_model in entries:
+    for index, (label, entry_harness, entry_model) in enumerate(entries):
+        if index == 0 and agent is not None and entry_harness in config.RETIRED_HARNESSES:
+            raise config.retired_agent_error(slot, entry_harness)
         config.check_harness(path, label, entry_harness)
         config.check_role_harness(path, label, resolved.role, entry_harness)
         if not entry_model:
@@ -516,7 +518,19 @@ def _cmd_resume(
         keep_ask_state=True,
     )
     if saved_fallback and role not in config.STRICT_PIN_ROLES:
-        state.write_raw(name, "fallback", saved_fallback + "\n")
+        try:
+            parsed_fallback: object = json.loads(saved_fallback)
+        except json.JSONDecodeError:
+            parsed_fallback = None
+        if (
+            isinstance(parsed_fallback, list)
+            and parsed_fallback
+            and all(
+                isinstance(entry, dict) and str(entry.get("harness") or "pi") in config.HARNESSES
+                for entry in parsed_fallback
+            )
+        ):
+            state.write_raw(name, "fallback", saved_fallback + "\n")
     return output
 
 
