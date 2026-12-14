@@ -4,7 +4,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -237,6 +237,23 @@ def read_reply_text(name: str) -> str:
     return read(name, "reply-text")
 
 
+def read_pending(name: str) -> dict[str, Any] | None:
+    kind = read(name, "pending-kind")
+    if not kind:
+        return None
+    try:
+        data: Any = json.loads(read(name, "pending-data", "{}"))
+    except json.JSONDecodeError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {
+        "kind": kind,
+        "message": read(name, "pending-prompt"),
+        "data": {str(key): value for key, value in data.items()},
+    }
+
+
 def read_concurrent(name: str) -> list[str]:
     return read_lines(name, "concurrent")
 
@@ -442,6 +459,18 @@ def write_turn_id(name: str, turn_id: int) -> None:
 
 def write_reply_text(name: str, text: str) -> None:
     write_raw(name, "reply-text", text)
+
+
+def write_pending(name: str, kind: str, message: str, data: Mapping[str, Any]) -> None:
+    write(name, "pending-kind", kind)
+    write_raw(name, "pending-prompt", message)
+    write(name, "pending-data", json.dumps(dict(data), separators=(",", ":")))
+
+
+def clear_pending(name: str) -> None:
+    remove(name, "pending-kind")
+    remove(name, "pending-prompt")
+    remove(name, "pending-data")
 
 
 def write_concurrent(name: str, names: Sequence[str]) -> None:

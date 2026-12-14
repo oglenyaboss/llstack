@@ -1619,6 +1619,7 @@ def test_cmd_wait_isolates_a_broken_agent_and_returns_one(
     # Break a by removing its session file and clearing its queued turn so
     # settlement must resolve it from the (missing) session.
     fake.pending.pop(("a", 1), None)
+    fake.set_probe("a", "dead")
     state.remove("a", "turn-id")
     Path(state.read_session("a") or fake.workers["a"].session_file or "").unlink(missing_ok=True)
     with pytest.raises(SystemExit) as raised:
@@ -1744,6 +1745,7 @@ def test_single_wait_signal_exits_without_touching_the_worker(
                 pytest.fail(f"single wait helper exited early: {process.returncode}")
             time.sleep(0.01)
         assert marker.exists()
+        time.sleep(0.3)
         started = time.monotonic()
         process.send_signal(signum)
         exit_code = process.wait(timeout=10)
@@ -2218,3 +2220,168 @@ def test_wait_one_missing_name_does_not_spin(paths: Paths, fake: FakeHerdr) -> N
     cpu = time.process_time() - started_cpu
     assert "STATUS: still_working" in output
     assert cpu < 0.08
+
+
+def test_settle_slow_error_ts_expiry_does_not_count_retry(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_error("overloaded"))
+
+    def slow_error_ts(name: str, transport: Any) -> int:
+        time.sleep(0.15)
+        return int(time.time())
+
+    original_error_ts = ask._error_ts
+    monkeypatch.setattr(ask, "_error_ts", slow_error_ts)
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() + 0.05)
+    assert result.output.startswith("STATUS: still_working")
+    assert not state.retried("w1")
+    assert fake.acks == []
+    assert fake.prompts == []
+
+    monkeypatch.setattr(ask, "_error_ts", original_error_ts)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    settled = ask.settle_ask("w1", 600000, transport=client_of(fake))
+    assert settled.settled
+    assert state.retried("w1")
+    assert len(fake.prompts) == 1
+
+
+def test_settle_slow_ack_autofix_pending_resumes_on_wait(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    slow_ack_done = False
+    original_ack = fake.ack_turn
+
+    def slow_ack(run_dir_arg: Any, name: str, turn_id: int) -> None:
+        nonlocal slow_ack_done
+        if not slow_ack_done:
+            slow_ack_done = True
+            time.sleep(1.0)
+        original_ack(run_dir_arg, name, turn_id)
+
+    monkeypatch.setattr(fake, "ack_turn", slow_ack)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 1:
+            write_session(session, pi_reply("did it\nSTATUS: done"))
+        else:
+            (paths.repo / "src" / "missing.txt").write_text("x\n", encoding="utf-8")
+            write_session(session, pi_reply("fixed\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    first = make_ask_call(
+        paths, fake, "w1", "Do the work.\nCheck: `test -f src/missing.txt`", "--timeout", "800"
+    )
+    assert "STATUS: still_working" in first
+    assert len(fake.prompts) == 1
+    assert state.read_autofix("w1") == 0
+    assert state.read_pending("w1") is not None
+    assert not state.exists("w1", "ask-end")
+
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "--- autofix 1/2" in waited
+    assert "fixed" in waited
+    assert len(fake.prompts) == 2
+    assert state.read_autofix("w1") == 1
+    assert state.read_pending("w1") is None
+    assert state.exists("w1", "ask-end")
+
+
+def test_settle_fallback_expiry_during_spawn_resumes_pending_prompt(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths.config.write_text(
+        json.dumps(
+            {
+                "default": {"harness": "pi", "model": "prov/m1"},
+                "slots": {
+                    "worker": {
+                        "harness": "pi",
+                        "model": "prov/m1",
+                        "fallback": [{"harness": "pi", "model": "prov/m2"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_dir = paths.tmp / "bin"
+    bin_dir.mkdir()
+    pi = bin_dir / "pi"
+    pi.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "sys.stdout.write('provider model\\nprov m1\\nprov m2\\n')\n",
+        encoding="utf-8",
+    )
+    pi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    session = setup_agent(paths, fake)
+    state.touch_retried("w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("partial\n", encoding="utf-8")
+    (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    write_session(session, pi_error("overloaded"))
+
+    original_spawn = fake.spawn
+
+    def slow_spawn(launch: Any) -> Any:
+        status = original_spawn(launch)
+        time.sleep(0.4)
+        return status
+
+    monkeypatch.setattr(fake, "spawn", slow_spawn)
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() + 0.25)
+    assert result.output.startswith("STATUS: still_working")
+    assert fake.prompts == []
+    pending = state.read_pending("w1")
+    assert pending is not None and pending["kind"] == "fallback"
+    assert pending["data"]["phase"] == "prompt"
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        current_session = Path(fake.workers["w1"].session_file or str(session))
+        write_session(current_session, pi_reply("fallback done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "--- fallback: prov/m1 → prov/m2: overloaded" in waited
+    assert "STATUS: done" in waited
+    assert "no_reply" not in waited
+    assert len(fake.prompts) == 1
+    assert state.read_pending("w1") is None
+    assert state.read_model("w1") == "prov/m2"
+
+
+def test_wait_keeps_dispatch_in_progress_ask_pending(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+
+    def publish() -> None:
+        time.sleep(0.02)
+        state.write_ask_start("w1", int(time.time()))
+        time.sleep(0.23)
+        turn_id = fake.queue_pending("w1", delay=10.0)
+        state.write_turn_id("w1", turn_id)
+
+    publisher = threading.Thread(target=publish, daemon=True)
+    publisher.start()
+    result = wait.wait_one("w1", 150, transport=client_of(fake))
+    publisher.join(timeout=5)
+    assert result.startswith("STATUS: still_working")
+    assert "no_reply" not in result
+    assert not state.exists("w1", "ask-end")
+
+    fake.ready_at[("w1", 1)] = 0.0
+    settled = wait.wait_one("w1", 5000, transport=client_of(fake))
+    assert "STATUS: done" in settled
+    assert state.exists("w1", "ask-end")

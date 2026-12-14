@@ -6,12 +6,19 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn
 
 from . import env as environment
 from . import state, verify
-from .ask import DEFAULT_TIMEOUT_MS, finish, still_working
+from .ask import (
+    DEFAULT_TIMEOUT_MS,
+    _DeadlineExceeded,
+    dispatch_pending_prompt,
+    finish,
+    still_working,
+)
 from .errors import HdError
 from .transport import TurnResult, WaitHandle, WorkerTransport
 
@@ -91,6 +98,17 @@ def _synthetic_turn(name: str, transport: WorkerTransport) -> TurnResult:
     return result
 
 
+def _dispatch_pending(name: str, transport: WorkerTransport, deadline: float) -> bool:
+    try:
+        return dispatch_pending_prompt(name, transport=transport, deadline=deadline)
+    except _DeadlineExceeded:
+        return False
+
+
+def _legacy_synthetic(name: str, transport: WorkerTransport, run_dir: Path) -> bool:
+    return state.exists(name, "ask-start") and transport.probe(run_dir, name) == "dead"
+
+
 def _poll(
     names: Sequence[str],
     deadline: float,
@@ -107,8 +125,24 @@ def _poll(
     for name in names:
         if state.exists(name, "ask-end"):
             continue
+        if state.read_pending(name) is not None:
+            try:
+                dispatched = _dispatch_pending(name, transport, deadline)
+            except HdError as error:
+                errors[name] = error
+                continue
+            if dispatched:
+                new_turn_id = state.read_turn_id(name)
+                if new_turn_id is not None:
+                    handles[name] = transport.wait_handle(run_dir, name, new_turn_id)
+                    pending.append(name)
+                    continue
+            if state.read_pending(name) is not None:
+                pending.append(name)
+                continue
         turn_id = state.read_turn_id(name)
-        if turn_id is None and not state.exists(name, "ask-start"):
+        if turn_id is None and not _legacy_synthetic(name, transport, run_dir):
+            # No ask yet, or a live ask whose turn-id is being published.
             pending.append(name)
             continue
         if turn_id is None:
@@ -128,10 +162,24 @@ def _poll(
                 if state.exists(name, "ask-end"):
                     pending.remove(name)
                     continue
+                if state.read_pending(name) is not None:
+                    try:
+                        dispatched = _dispatch_pending(name, transport, deadline)
+                    except HdError as error:
+                        errors[name] = error
+                        pending.remove(name)
+                        continue
+                    if dispatched:
+                        refreshed_id = state.read_turn_id(name)
+                        if refreshed_id is not None:
+                            handles[name] = transport.wait_handle(run_dir, name, refreshed_id)
+                        continue
+                    if state.read_pending(name) is not None:
+                        continue
                 refreshed_id = state.read_turn_id(name)
                 if refreshed_id is not None:
                     handles[name] = transport.wait_handle(run_dir, name, refreshed_id)
-                elif state.exists(name, "ask-start"):
+                elif _legacy_synthetic(name, transport, run_dir):
                     pending.remove(name)
                     try:
                         ready[name] = _synthetic_turn(name, transport)
@@ -234,6 +282,21 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
         for name in list(pending):
             if name in handles:
                 continue
+            if state.read_pending(name) is not None:
+                try:
+                    dispatched = _dispatch_pending(name, transport, deadline)
+                except HdError as error:
+                    errors[name] = str(error)
+                    settled_names.append(name)
+                    pending.remove(name)
+                    continue
+                if dispatched:
+                    refreshed_id = state.read_turn_id(name)
+                    if refreshed_id is not None:
+                        handles[name] = transport.wait_handle(run_dir, name, refreshed_id)
+                    continue
+                if state.read_pending(name) is not None:
+                    continue
             if state.exists(name, "ask-end"):
                 pending.remove(name)
                 settled_names.append(name)
@@ -245,7 +308,7 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
             refreshed_id = state.read_turn_id(name)
             if refreshed_id is not None:
                 handles[name] = transport.wait_handle(run_dir, name, refreshed_id)
-            elif state.exists(name, "ask-start"):
+            elif _legacy_synthetic(name, transport, run_dir):
                 pending.remove(name)
                 try:
                     turn = _synthetic_turn(name, transport)
@@ -279,8 +342,24 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
                 except Exception as error:
                     errors[name] = str(error)
                 continue
+            if state.read_pending(name) is not None:
+                try:
+                    dispatched = _dispatch_pending(name, transport, deadline)
+                except HdError as error:
+                    errors[name] = str(error)
+                    settled_names.append(name)
+                    continue
+                if dispatched:
+                    new_turn_id = state.read_turn_id(name)
+                    if new_turn_id is not None:
+                        handles[name] = transport.wait_handle(run_dir, name, new_turn_id)
+                        pending.append(name)
+                        continue
+                if state.read_pending(name) is not None:
+                    pending.append(name)
+                    continue
             turn_id = state.read_turn_id(name)
-            if turn_id is None and not state.exists(name, "ask-start"):
+            if turn_id is None and not _legacy_synthetic(name, transport, run_dir):
                 pending.append(name)
                 continue
             if turn_id is None:

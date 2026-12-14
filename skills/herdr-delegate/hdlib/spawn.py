@@ -10,7 +10,7 @@ from pathlib import Path
 from . import config, gitops, progress, state, verify, wt
 from . import env as environment
 from .errors import HdError
-from .transport import ProgressSinkSpec, WorkerLaunch, WorkerTransport
+from .transport import ProgressSinkSpec, WorkerLaunch, WorkerStatus, WorkerTransport
 
 PI_FLAGS = (
     "--no-extensions",
@@ -152,6 +152,7 @@ def record_spawn(
     state.write_cwd(name, os.path.realpath(cwd))
     state.write_role(name, role)
     if not keep_ask_state:
+        state.clear_pending(name)
         state.close_ask(name)
         state.remove(name, "brief-validated")
         state.clear_critic_disposition(name)
@@ -200,7 +201,7 @@ def _cmd_spawn(
     thinking: str | None = None,
     session: str | None = None,
     keep_ask_state: bool = False,
-) -> str:
+) -> tuple[str, WorkerStatus]:
     directory = _directory(cwd)
     probe = transport.probe(environment.run_dir(), name)
     if probe == "alive":
@@ -316,8 +317,65 @@ def _cmd_spawn(
         state.write_session(name, status.session_file)
     return (
         f"spawned {name} role={resolved.role}{state.spawn_slot_suffix(slot, resolved.role)}"
-        f" model={resolved.model} cwd={directory}"
+        f" model={resolved.model} cwd={directory}",
+        status,
     )
+
+
+def _spawn_admitted(
+    name: str,
+    slot: str,
+    *,
+    transport: WorkerTransport,
+    agent: str | None = None,
+    cwd: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    session: str | None = None,
+    keep_ask_state: bool = False,
+    _admitted: bool = False,
+    worktree: str | None = None,
+    _launched: list[WorkerStatus] | None = None,
+) -> tuple[str, WorkerStatus]:
+    if worktree is not None:
+        if cwd is not None:
+            raise HdError("--wt and --cwd cannot be combined")
+        with wt.named_admission(worktree) as target:
+            return _spawn_admitted(
+                name,
+                slot,
+                transport=transport,
+                agent=agent,
+                cwd=target,
+                model=model,
+                thinking=thinking,
+                session=session,
+                keep_ask_state=keep_ask_state,
+                _admitted=True,
+                _launched=_launched,
+            )
+    directory = _directory(cwd)
+
+    def run() -> tuple[str, WorkerStatus]:
+        output, status = _cmd_spawn(
+            name,
+            slot,
+            transport=transport,
+            agent=agent,
+            cwd=directory,
+            model=model,
+            thinking=thinking,
+            session=session,
+            keep_ask_state=keep_ask_state,
+        )
+        if _launched is not None:
+            _launched.append(status)
+        return output, status
+
+    if _admitted:
+        return run()
+    with wt.admission(directory):
+        return run()
 
 
 def cmd_spawn(
@@ -334,41 +392,20 @@ def cmd_spawn(
     _admitted: bool = False,
     worktree: str | None = None,
 ) -> str:
-    if worktree is not None:
-        if cwd is not None:
-            raise HdError("--wt and --cwd cannot be combined")
-        with wt.named_admission(worktree) as target:
-            return cmd_spawn(
-                name,
-                slot,
-                transport=transport,
-                agent=agent,
-                cwd=target,
-                model=model,
-                thinking=thinking,
-                session=session,
-                keep_ask_state=keep_ask_state,
-                _admitted=True,
-            )
-    directory = _directory(cwd)
-
-    def run() -> str:
-        return _cmd_spawn(
-            name,
-            slot,
-            transport=transport,
-            agent=agent,
-            cwd=directory,
-            model=model,
-            thinking=thinking,
-            session=session,
-            keep_ask_state=keep_ask_state,
-        )
-
-    if _admitted:
-        return run()
-    with wt.admission(directory):
-        return run()
+    output, _status = _spawn_admitted(
+        name,
+        slot,
+        transport=transport,
+        agent=agent,
+        cwd=cwd,
+        model=model,
+        thinking=thinking,
+        session=session,
+        keep_ask_state=keep_ask_state,
+        _admitted=_admitted,
+        worktree=worktree,
+    )
+    return output
 
 
 def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
@@ -454,9 +491,10 @@ def _resume_launch(
     preflight: tuple[str, str, str, dict[str, str], str],
     *,
     transport: WorkerTransport,
+    _launched: list[WorkerStatus] | None = None,
 ) -> str:
     session, role, slot, saved, saved_fallback = preflight
-    output = cmd_spawn(
+    output, _status = _spawn_admitted(
         name,
         slot,
         transport=transport,
@@ -466,6 +504,7 @@ def _resume_launch(
         thinking=saved.get("thinking"),
         session=session,
         keep_ask_state=True,
+        _launched=_launched,
     )
     if saved_fallback and role not in config.STRICT_PIN_ROLES:
         try:
@@ -510,10 +549,6 @@ def cmd_resume(
         name, transport=transport, cwd=cwd, model=model, thinking=thinking
     )
     directory = environment.run_dir()
-    try:
-        prior_generation = transport.status(directory, name).generation
-    except Exception:
-        prior_generation = 0
     suffixes = (
         "cwd",
         "role",
@@ -530,21 +565,19 @@ def cmd_resume(
     )
     paths = [state.path(name, suffix) for suffix in suffixes]
     prior = {p.name: p.read_bytes() for p in paths if p.is_file()}
+    launched: list[WorkerStatus] = []
     try:
-        return _resume_launch(name, preflight, transport=transport)
+        return _resume_launch(name, preflight, transport=transport, _launched=launched)
     except BaseException:
-        launched_new = False
-        try:
-            current = transport.status(directory, name)
-            launched_new = current.liveness == "alive" and current.generation != prior_generation
-        except Exception:
-            launched_new = False
-        if launched_new:
+        # Only roll back a generation THIS invocation actually launched
+        # (recorded by _spawn_admitted after transport.spawn succeeded).
+        # A concurrent winner's generation is never ours to stop/restore.
+        if launched:
             with contextlib.suppress(Exception):
                 transport.stop(directory, name)
-        for p in paths:
-            if p.is_file() and p.name not in prior:
-                p.unlink()
-        for filename, content in prior.items():
-            (directory / filename).write_bytes(content)
+            for p in paths:
+                if p.is_file() and p.name not in prior:
+                    p.unlink()
+            for filename, content in prior.items():
+                (directory / filename).write_bytes(content)
         raise

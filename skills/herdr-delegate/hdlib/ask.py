@@ -268,6 +268,138 @@ def _prompt_turn(name: str, message: str, transport: WorkerTransport) -> int:
     return turn_id
 
 
+def _pending_superseded(name: str, pending: dict[str, Any]) -> bool:
+    old_turn_id = pending["data"].get("old_turn_id")
+    current_turn_id = state.read_turn_id(name)
+    return (
+        isinstance(old_turn_id, int)
+        and current_turn_id is not None
+        and current_turn_id != old_turn_id
+    )
+
+
+def dispatch_pending_prompt(
+    name: str,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+    record_prefix: bool = True,
+) -> bool:
+    """Commit counters and dispatch a persisted pending prompt exactly once."""
+    pending = state.read_pending(name)
+    if pending is None:
+        return False
+    if _pending_superseded(name, pending):
+        state.clear_pending(name)
+        state.remove(name, "pending-prefix")
+        return False
+    _check_deadline(deadline)
+    kind = str(pending["kind"])
+    data = pending["data"]
+    if kind == "retry":
+        state.touch_retried(name)
+        _close_turn_model_time(name, int(data.get("failed_at") or time.time()))
+    elif kind == "autofix":
+        state.write_autofix(name, int(data.get("rounds") or 0))
+        reasons = data.get("reasons")
+        new_reasons = [str(item) for item in reasons] if isinstance(reasons, list) else []
+        existing_reasons = state.read_lines(name, "autofix-reasons")
+        state.write_lines(
+            name,
+            "autofix-reasons",
+            [*existing_reasons, *[key for key in new_reasons if key not in existing_reasons]],
+        )
+        state.remove(name, "reply-ts")
+    prefix = ""
+    if kind == "fallback":
+        prefix = str(data.get("line") or "")
+    elif kind == "autofix":
+        prefix = str(data.get("output") or "")
+    if record_prefix and prefix:
+        state.write(name, "pending-prefix", prefix)
+    try:
+        _prompt_turn(name, str(pending["message"]), transport)
+    except HdError:
+        state.clear_pending(name)
+        state.remove(name, "pending-prefix")
+        raise
+    state.clear_pending(name)
+    return True
+
+
+def advance_fallback_pending(
+    name: str,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+) -> dict[str, Any] | None:
+    pending = state.read_pending(name)
+    if pending is None or pending["kind"] != "fallback":
+        return pending
+    data = pending["data"]
+    if data.get("phase") != "pre":
+        return pending
+    _check_deadline(deadline)
+    line = _fallback_switch(name, str(data.get("error") or "provider error"), transport=transport)
+    archived = data.get("archived")
+    state.append_archived_provider_errors(
+        name,
+        [str(item) for item in archived] if isinstance(archived, list) else [],
+    )
+    _close_turn_model_time(name, int(data.get("failed_at") or time.time()))
+    new_data = {**data, "phase": "prompt", "line": line}
+    state.write_pending(name, "fallback", str(pending["message"]), new_data)
+    return state.read_pending(name)
+
+
+def resume_pending(
+    name: str,
+    timeout: int,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+) -> Settlement | None:
+    pending = state.read_pending(name)
+    if pending is None:
+        return None
+    if _pending_superseded(name, pending):
+        state.clear_pending(name)
+        return None
+    kind = str(pending["kind"])
+    prefix = ""
+    if kind == "fallback":
+        advanced = advance_fallback_pending(name, transport=transport, deadline=deadline)
+        if advanced is None:
+            return None
+        pending = advanced
+        prefix = str(pending["data"].get("line") or "")
+    elif kind == "autofix":
+        prefix = str(pending["data"].get("output") or "")
+    note = {
+        "retry": "was retried after a provider error",
+        "fallback": "moved to a fallback model",
+        "autofix": "was sent an autofix round",
+    }.get(kind, "has not finished")
+    try:
+        dispatched = dispatch_pending_prompt(
+            name, transport=transport, deadline=deadline, record_prefix=False
+        )
+    except HdError:
+        if kind == "autofix" and prefix:
+            sys.stdout.write(prefix + "\n")
+            sys.stdout.flush()
+        raise
+    if not dispatched:
+        return None
+    turn = _wait_turn(name, deadline, transport)
+    if turn is None:
+        parts = [part for part in (prefix, still_working(name, note, transport=transport)) if part]
+        return Settlement("\n".join(parts), False)
+    settled = settle_ask(name, timeout, transport=transport, deadline=deadline, turn=turn)
+    parts = [part for part in (prefix, settled.output) if part]
+    return Settlement("\n".join(parts), settled.settled)
+
+
 def still_working(
     name: str,
     note: str,
@@ -539,6 +671,7 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
         state.remove(name, "check-exit")
         state.remove(name, "check-out")
         state.remove(name, "turn-id")
+        state.clear_pending(name)
         state.remove(name, "reply-text")
         state.clear_critic_disposition(name)
         state.clear_critic_state(name)
@@ -904,11 +1037,17 @@ def settle_ask(
 ) -> Settlement:
     effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     try:
-        return _settle_ask_inner(
+        result = _settle_ask_inner(
             name, timeout, transport=transport, deadline=effective_deadline, turn=turn
         )
     except _DeadlineExceeded:
         return Settlement(still_working(name, "has not finished", transport=transport), False)
+    prefix = state.read(name, "pending-prefix")
+    if prefix:
+        state.remove(name, "pending-prefix")
+        if not result.output.startswith(prefix):
+            result = Settlement(prefix + "\n" + result.output, result.settled)
+    return result
 
 
 def _settle_ask_inner(
@@ -920,6 +1059,9 @@ def _settle_ask_inner(
     turn: TurnResult | None,
 ) -> Settlement:
     verify.raise_if_cancelled()
+    resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+    if resumed is not None:
+        return resumed
     directory = environment.run_dir()
     kind = _kind(name)
     if turn is None:
@@ -974,21 +1116,23 @@ def _settle_ask_inner(
                     ]
                     failed_at = _error_ts(name, transport)
                     _check_deadline(deadline)
-                    _ack_turn(name, turn, transport)
-                    line = _fallback_switch(name, error, transport=transport)
-                    state.append_archived_provider_errors(name, archived_errors)
-                    _close_turn_model_time(name, failed_at)
-                    state.write_turn_start(name, int(time.time()))
-                    result = _answer_turn(
+                    state.write_pending(
                         name,
-                        message,
-                        timeout,
                         "fallback",
-                        "moved to a fallback model",
-                        transport=transport,
-                        deadline=deadline,
+                        message,
+                        {
+                            "phase": "pre",
+                            "error": error,
+                            "archived": archived_errors,
+                            "failed_at": failed_at,
+                            "old_turn_id": turn.turn_id,
+                        },
                     )
-                    return Settlement("\n".join([line, result.output]), result.settled)
+                    _check_deadline(deadline)
+                    _ack_turn(name, turn, transport)
+                    resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+                    if resumed is not None:
+                        return resumed
             lines = [
                 "STATUS: provider_error",
                 f"{error} (already retried once; check the working tree, then re-ask or re-brief)",
@@ -1098,23 +1242,25 @@ def _settle_ask_inner(
                     ),
                 )
             return Settlement("\n".join(lines), True)
-        _check_deadline(deadline)
-        state.touch_retried(name)
-        _close_turn_model_time(name, _error_ts(name, transport))
-        _check_deadline(deadline)
-        _ack_turn(name, turn, transport)
-        state.write_turn_start(name, int(time.time()))
-        return _answer_turn(
-            name,
+        failed_at = _error_ts(name, transport)
+        retry_message = (
             "Previous turn died on a provider error"
             f" ({error}). Continue the same task from where you stopped, then end with the"
-            " report envelope.",
-            timeout,
-            "retry",
-            "was retried after a provider error",
-            transport=transport,
-            deadline=deadline,
+            " report envelope."
         )
+        _check_deadline(deadline)
+        state.write_pending(
+            name,
+            "retry",
+            retry_message,
+            {"failed_at": failed_at, "old_turn_id": turn.turn_id},
+        )
+        _check_deadline(deadline)
+        _ack_turn(name, turn, transport)
+        resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+        if resumed is not None:
+            return resumed
+        return Settlement(still_working(name, "has not finished", transport=transport), False)
     archived_errors = state.read_archived_provider_errors(name)
     if text:
         replied = _reply_ts(name, transport)
@@ -1448,8 +1594,6 @@ def _settle_ask_inner(
     ):
         verify.raise_if_cancelled()
         rounds += 1
-        _check_deadline(deadline)
-        state.write_autofix(name, rounds)
         claim_reasons: list[str] = []
         if bad and claims_autofix:
             claim_reasons.append(f"{bad} not found")
@@ -1465,11 +1609,7 @@ def _settle_ask_inner(
         if red_fail:
             details["red"] = "red: tests pass without the implementation"
         existing_reasons = state.read_lines(name, "autofix-reasons")
-        state.write_lines(
-            name,
-            "autofix-reasons",
-            [*existing_reasons, *[key for key in details if key not in existing_reasons]],
-        )
+        new_reason_keys = [key for key in details if key not in existing_reasons]
         reason = "; ".join(details.values())
         message = _autofix_message(
             name,
@@ -1487,34 +1627,24 @@ def _settle_ask_inner(
             needs_decision_claims=needs_decision_claims,
         )
         output = f"--- autofix {rounds}/{AUTOFIX_LIMIT}: {reason}\n{message}"
-        state.remove(name, "reply-ts")
+        _check_deadline(deadline)
+        state.write_pending(
+            name,
+            "autofix",
+            message,
+            {
+                "rounds": rounds,
+                "reasons": new_reason_keys,
+                "output": output,
+                "old_turn_id": turn.turn_id,
+            },
+        )
         _check_deadline(deadline)
         _ack_turn(name, turn, transport)
-        try:
-            _prompt_turn(name, message, transport)
-        except HdError as dispatch_error:
-            sys.stdout.write(output + "\n")
-            sys.stdout.flush()
-            raise HdError(str(dispatch_error)) from None
-        autofix_turn = _wait_turn(name, deadline, transport)
-        if autofix_turn is None:
-            return Settlement(
-                "\n".join(
-                    [
-                        output,
-                        still_working(
-                            name,
-                            "was sent an autofix round",
-                            transport=transport,
-                        ),
-                    ]
-                ),
-                False,
-            )
-        settled = settle_ask(
-            name, timeout, transport=transport, deadline=deadline, turn=autofix_turn
-        )
-        return Settlement("\n".join([output, settled.output]), settled.settled)
+        resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+        if resumed is not None:
+            return resumed
+        return Settlement(still_working(name, "has not finished", transport=transport), False)
 
     parts: list[str] = []
     if (

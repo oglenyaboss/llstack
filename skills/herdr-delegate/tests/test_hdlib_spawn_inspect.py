@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -1107,3 +1107,34 @@ def test_cmd_spawn_transport_rejection_leaves_prior_state_intact(
     assert state.read_cwd("w1") == str(other)
     assert state.read_role("w1") == "worker"
     assert state.read_session("w1") == str(other / "sess.jsonl")
+
+
+def test_cmd_resume_loser_does_not_stop_concurrent_winner(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
+    loser_session = state.read_session("w1")
+    stops_before = list(fake_transport.stops)
+
+    winner_session = paths.tmp / "winner-session.jsonl"
+    winner_session.write_text("", encoding="utf-8")
+    winner_launch = replace(fake_transport.launches[0], resume_session=winner_session)
+    original_spawn = fake_transport.spawn
+
+    def winning_spawn(launch: Any) -> Any:
+        # A concurrent caller launches generation 2 first; our spawn then loses.
+        original_spawn(winner_launch)
+        state.write_session("w1", str(winner_session))
+        state.write_cwd("w1", str(paths.repo))
+        raise HdError("worker w1 is already running")
+
+    monkeypatch_spawn = winning_spawn
+    fake_transport.spawn = monkeypatch_spawn  # type: ignore[method-assign]
+    with pytest.raises(HdError, match="already running"):
+        spawn.cmd_resume("w1", transport=fake_transport)
+    assert fake_transport.stops == stops_before
+    assert fake_transport.probe(paths.run_dir, "w1") == "alive"
+    assert state.read_session("w1") == str(winner_session)
+    assert state.read_session("w1") != loser_session
