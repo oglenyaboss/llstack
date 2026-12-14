@@ -19,7 +19,6 @@ import hdlib.state as state
 import pytest
 from hdlib.config import FallbackEntry
 from hdlib.errors import HdError
-from hdlib.zcode_iface import NullZCodeAdapter, ZCodeAdapter
 
 PI_CATALOG = "provider model\nprov m1\nprov m2\ncc m9\n"
 SKILL_DIR = hd_env.skill_dir()
@@ -324,178 +323,6 @@ class FakeHerdr:
 
 
 @dataclass(frozen=True)
-class SpawnCall:
-    name: str
-    role: str
-    cwd: str
-    model: str
-    thinking: str
-    session: str
-    slot: str
-    fallback: str
-    keep_ask_state: bool
-
-
-@dataclass(frozen=True)
-class ResumeCall:
-    name: str
-    cwd: str | None
-    model: str | None
-    thinking: str | None
-
-
-class FakeZCode:
-    def __init__(self) -> None:
-        self.ops: list[str] = []
-        self.spawn_calls: list[SpawnCall] = []
-        self.resume_calls: list[ResumeCall] = []
-        self.panes: dict[str, str] = {}
-        self.replies: dict[str, str] = {}
-        self.settled: dict[str, str] = {}
-        self.pending: set[str] = set()
-        self.flight: set[str] = set()
-        self.saved: list[str] = []
-
-    def validate_model(self, model: str) -> bool:
-        self.ops.append("validate_model")
-        return True
-
-    def spawn(
-        self,
-        *,
-        name: str,
-        role: str,
-        cwd: str,
-        model: str,
-        thinking: str,
-        session: str,
-        slot: str,
-        fallback: str,
-        keep_ask_state: bool,
-        place: Any,
-        record: Any,
-    ) -> str:
-        self.ops.append("spawn")
-        self.spawn_calls.append(
-            SpawnCall(
-                name=name,
-                role=role,
-                cwd=cwd,
-                model=model,
-                thinking=thinking,
-                session=session,
-                slot=slot,
-                fallback=fallback,
-                keep_ask_state=keep_ask_state,
-            )
-        )
-        if not self.validate_model(model):
-            raise HdError(f"zcode model must be providerId/modelId: {model}")
-        if session:
-            raise HdError("zcode sessions are not imported with --session; use hd resume")
-        pane = place(cwd)
-        record(
-            pane,
-            name=name,
-            role=role,
-            harness="zcode",
-            model=model,
-            cwd=cwd,
-            slot=slot,
-            thinking=thinking,
-            fallback=fallback,
-            keep_ask_state=keep_ask_state,
-        )
-        return (
-            f"spawned {name} role={role}{state.spawn_slot_suffix(slot, role)}"
-            f" agent=zcode pane={pane} model={model} cwd={cwd}"
-        )
-
-    def resume(
-        self,
-        name: str,
-        *,
-        cwd: str | None,
-        model: str | None,
-        thinking: str | None,
-        place: Any,
-        record: Any,
-    ) -> str:
-        self.ops.append("resume")
-        self.resume_calls.append(ResumeCall(name, cwd, model, thinking))
-        role = state.read_role(name)
-        target = cwd or state.read_cwd(name)
-        pane = place(target)
-        record(
-            pane,
-            name=name,
-            role=role,
-            harness="zcode",
-            model=state.read_model(name),
-            cwd=target,
-            slot=state.read(name, "slot", role),
-            thinking=state.read_thinking(name),
-            fallback=state.read(name, "fallback", "[]"),
-            keep_ask_state=True,
-        )
-        return f"spawned {name} role={role} agent=zcode pane={pane} cwd={target}"
-
-    def pane(self, name: str) -> str:
-        self.ops.append("pane")
-        return self.panes.get(name, "")
-
-    def has_pending_request(self, name: str) -> bool:
-        self.ops.append("has_pending_request")
-        return name in self.pending
-
-    def in_flight(self, name: str) -> bool:
-        self.ops.append("in_flight")
-        return name in self.flight
-
-    def settled_state(self, name: str) -> str:
-        self.ops.append("settled_state")
-        return self.settled.get(name, "")
-
-    def exit_marker(self, name: str) -> str:
-        self.ops.append("exit_marker")
-        return ""
-
-    def print_exit(self, name: str) -> str:
-        self.ops.append("print_exit")
-        return "STATUS: tui_exited"
-
-    def dispatch_prompt(
-        self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
-    ) -> str:
-        self.ops.append("dispatch_prompt")
-        return ""
-
-    def wait_turn(self, name: str, timeout_ms: int) -> str:
-        self.ops.append("wait_turn")
-        return "completed"
-
-    def reply_text(self, name: str) -> str:
-        self.ops.append("reply_text")
-        return self.replies.get(name, "")
-
-    def provider_error(self, name: str) -> str:
-        self.ops.append("provider_error")
-        return ""
-
-    def ctx(self, name: str) -> str:
-        self.ops.append("ctx")
-        return "7k"
-
-    def save_session(self, name: str) -> None:
-        self.ops.append("save_session")
-        self.saved.append(name)
-
-    def log_dir(self, name: str) -> str:
-        self.ops.append("log_dir")
-        return str(hd_env.run_dir() / f"{name}.zcode/log")
-
-
-@dataclass(frozen=True)
 class Paths:
     tmp: Path
     home: Path
@@ -586,7 +413,6 @@ def spawn_pi(
         name,
         slot,
         client=client,
-        zcode=NullZCodeAdapter(),
         keep_ask_state=keep_ask_state,
     )
 
@@ -618,84 +444,6 @@ def write_reply(session: Path, text: str, tokens: int = 5000) -> None:
         },
     }
     session.write_text(json.dumps(record) + "\n", encoding="utf-8")
-
-
-def no_place(cwd: str) -> str:
-    return "p1"
-
-
-def no_record(
-    pane: str,
-    *,
-    name: str,
-    role: str,
-    harness: str,
-    model: str,
-    cwd: str,
-    slot: str,
-    thinking: str,
-    fallback: str,
-    keep_ask_state: bool,
-) -> None:
-    return None
-
-
-def test_zcode_adapter_protocol_defines_the_sixteen_operations() -> None:
-    expected = {
-        "validate_model",
-        "spawn",
-        "resume",
-        "pane",
-        "has_pending_request",
-        "in_flight",
-        "settled_state",
-        "exit_marker",
-        "print_exit",
-        "dispatch_prompt",
-        "wait_turn",
-        "reply_text",
-        "provider_error",
-        "ctx",
-        "save_session",
-        "log_dir",
-    }
-    declared = {name for name in ZCodeAdapter.__dict__ if not name.startswith("_")}
-    assert declared == expected
-    fake = FakeZCode()
-    for operation in expected:
-        assert callable(getattr(fake, operation))
-
-
-def test_null_adapter_spawn_raises_not_configured() -> None:
-    with pytest.raises(HdError) as raised:
-        NullZCodeAdapter().spawn(
-            name="w1",
-            role="worker",
-            cwd=str(SKILL_DIR),
-            model="provA/model-a",
-            thinking="",
-            session="",
-            slot="worker",
-            fallback="[]",
-            keep_ask_state=False,
-            place=no_place,
-            record=no_record,
-        )
-    assert str(raised.value) == "zcode adapter not configured"
-
-
-def test_null_adapter_reads_are_neutral() -> None:
-    adapter = NullZCodeAdapter()
-    assert adapter.validate_model("anything")
-    assert adapter.pane("w1") == ""
-    assert not adapter.has_pending_request("w1")
-    assert not adapter.in_flight("w1")
-    assert adapter.settled_state("w1") == ""
-    assert adapter.exit_marker("w1") == ""
-    assert adapter.reply_text("w1") == ""
-    assert adapter.provider_error("w1") == ""
-    assert adapter.ctx("w1") == ""
-    assert adapter.log_dir("w1") == ""
 
 
 def test_cmd_spawn_pi_records_state_and_starts_agent(
@@ -744,9 +492,7 @@ def test_cmd_spawn_pi_passes_thinking_and_session(
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1", "thinking": "low"}})
     rollout = paths.tmp / "rollout.jsonl"
     rollout.write_text("", encoding="utf-8")
-    spawn.cmd_spawn(
-        "w1", "worker", client=fake_herdr, zcode=NullZCodeAdapter(), session=str(rollout)
-    )
+    spawn.cmd_spawn("w1", "worker", client=fake_herdr, session=str(rollout))
     command = command_of(start_call(fake_herdr))
     assert command[command.index("--thinking") + 1] == "low"
     assert command[command.index("--session") + 1] == str(rollout)
@@ -823,120 +569,6 @@ def test_cmd_spawn_rejects_an_unknown_slot(
     assert fake_herdr.calls == []
 
 
-def test_cmd_spawn_pi_primary_accepts_a_zcode_fallback(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
-) -> None:
-    write_config(
-        paths,
-        {
-            "default": {
-                "harness": "pi",
-                "model": "prov/m1",
-                "fallback": [{"harness": "zcode", "model": "provA/model-a"}],
-            }
-        },
-    )
-    line = spawn.cmd_spawn("w1", "worker", client=fake_herdr, zcode=NullZCodeAdapter())
-    assert "pane=p1 model=prov/m1" in line
-    assert json.loads(state.read("w1", "fallback")) == [
-        {"harness": "zcode", "model": "provA/model-a", "thinking": ""}
-    ]
-
-
-def test_cmd_spawn_rejects_an_invalid_zcode_fallback_without_a_pane(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
-) -> None:
-    write_config(
-        paths,
-        {
-            "default": {
-                "harness": "pi",
-                "model": "prov/m1",
-                "fallback": [{"harness": "zcode", "model": "nope"}],
-            }
-        },
-    )
-    with pytest.raises(HdError) as raised:
-        spawn.cmd_spawn("w1", "worker", client=fake_herdr, zcode=NullZCodeAdapter())
-    assert str(raised.value) == (
-        f"slot worker fallback[0]: zcode model must be providerId/modelId ({paths.config})"
-    )
-    assert fake_herdr.calls == []
-
-
-def test_cmd_spawn_zcode_delegates_validation_and_placement(
-    paths: Paths, fake_herdr: FakeHerdr
-) -> None:
-    write_config(
-        paths,
-        {"default": {"harness": "zcode", "model": "provA/model-a", "thinking": "max"}},
-    )
-    adapter = FakeZCode()
-    line = spawn.cmd_spawn("z1", "worker", client=fake_herdr, zcode=adapter)
-    assert adapter.ops == ["spawn", "validate_model"]
-    assert adapter.spawn_calls[0] == SpawnCall(
-        name="z1",
-        role="worker",
-        cwd=str(paths.repo),
-        model="provA/model-a",
-        thinking="max",
-        session="",
-        slot="worker",
-        fallback="[]",
-        keep_ask_state=False,
-    )
-    assert line == (
-        f"spawned z1 role=worker agent=zcode pane=p1 model=provA/model-a cwd={paths.repo}"
-    )
-    assert state.read_kind("z1") == "zcode"
-
-
-def test_cmd_spawn_zcode_without_an_adapter_creates_no_pane(
-    paths: Paths, fake_herdr: FakeHerdr
-) -> None:
-    write_config(paths, {"default": {"harness": "zcode", "model": "provA/model-a"}})
-    with pytest.raises(HdError) as raised:
-        spawn.cmd_spawn("z1", "worker", client=fake_herdr, zcode=NullZCodeAdapter())
-    assert str(raised.value) == "zcode adapter not configured"
-    assert fake_herdr.matching("tab", "create") == []
-    assert fake_herdr.matching("pane", "split") == []
-
-
-def test_cmd_spawn_codex_maps_max_thinking_to_xhigh(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    write_config(
-        paths,
-        {"default": {"harness": "codex", "model": "gpt-x", "thinking": "max"}},
-    )
-    line = spawn.cmd_spawn("w1", "worker", client=fake_herdr, zcode=NullZCodeAdapter())
-    command = command_of(start_call(fake_herdr))
-    assert 'model_reasoning_effort="xhigh"' in command
-    assert command[command.index("-s") + 1] == "danger-full-access"
-    assert command[command.index("-m") + 1] == "gpt-x"
-    assert command[command.index("-C") + 1] == str(paths.repo)
-    assert "-a" in command and command[command.index("-a") + 1] == "never"
-    assert 'project_doc_fallback_filenames=["CLAUDE.md"]' in command
-    assert line == (
-        f"spawned w1 role=worker agent=codex pane=p1 model=gpt-x thinking=max cwd={paths.repo}"
-    )
-    developer = [value for value in command if value.startswith("developer_instructions=")]
-    assert len(developer) == 1
-    assert "# Role: worker" in json.loads(developer[0].split("=", 1)[1])
-    assert "OUTPUT_FILE" in json.loads(developer[0].split("=", 1)[1])
-
-
-def test_cmd_spawn_codex_scout_uses_workspace_write(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    write_config(
-        paths,
-        {"slots": {"review-a": {"role": "scout", "harness": "codex", "model": "gpt-x"}}},
-    )
-    line = spawn.cmd_spawn("r1", "review-a", client=fake_herdr, zcode=NullZCodeAdapter())
-    command = command_of(start_call(fake_herdr))
-    assert command[command.index("-s") + 1] == "workspace-write"
-    assert command[command.index("--add-dir") + 1] == str(paths.run_dir)
-    assert "model_reasoning_effort" not in " ".join(command)
-    assert "slot=review-a" in line
-
-
 def test_cmd_spawn_fresh_resets_brief_validation_and_closes_the_ask(
     paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
 ) -> None:
@@ -988,7 +620,7 @@ def test_cmd_stop_saves_session_closes_pane_and_ends_the_ask(
     spawn_pi(paths, fake_herdr)
     state.write_ask_start("w1", 1000)
     state.write_mark("w1", "session", 3)
-    line = spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    line = spawn.cmd_stop("w1", client=fake_herdr)
     session = fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"]
     assert line == "stopped w1 (p1); bring back with: hd resume w1"
     assert state.read_session("w1") == session
@@ -1004,12 +636,12 @@ def test_cmd_stop_leaves_ask_end_alone_without_an_open_ask(
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
     state.remove("w1", "ask-start")
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     assert not state.exists("w1", "ask-end")
     spawn_pi(paths, fake_herdr, name="w2")
     state.write_ask_start("w2", 10)
     state.write_ask_end("w2", 5)
-    spawn.cmd_stop("w2", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w2", client=fake_herdr)
     assert state.read_ask_end("w2") == 5
 
 
@@ -1022,7 +654,7 @@ def test_cmd_stop_keeps_state_when_the_pane_close_fails(
     state.write_mark("w1", "session", 3)
     fake_herdr.close_failures.add("p1")
     with pytest.raises(HdError) as raised:
-        spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+        spawn.cmd_stop("w1", client=fake_herdr)
     assert "p1" in str(raised.value)
     assert state.exists("w1", "mark")
     assert not state.exists("w1", "ask-end")
@@ -1030,39 +662,22 @@ def test_cmd_stop_keeps_state_when_the_pane_close_fails(
     assert fake_herdr.matching("pane", "close")[-1] == ["pane", "close", "p1"]
 
 
-def test_cmd_stop_zcode_saves_the_session_and_requires_a_pane(
-    paths: Paths, fake_herdr: FakeHerdr
-) -> None:
-    paths.run_dir.mkdir(parents=True)
-    state.write_role("z1", "worker")
-    state.write_kind("z1", "zcode")
-    adapter = FakeZCode()
-    adapter.panes["z1"] = "p9"
-    line = spawn.cmd_stop("z1", client=fake_herdr, zcode=adapter)
-    assert adapter.saved == ["z1"]
-    assert line == "stopped z1 (p9); bring back with: hd resume z1"
-    assert state.read_session("z1") == str(paths.run_dir / "z1.zcode/events.jsonl")
-    with pytest.raises(HdError) as raised:
-        spawn.cmd_stop("z1", client=fake_herdr, zcode=FakeZCode())
-    assert str(raised.value) == "no pane for z1"
-
-
 def test_cmd_resume_restores_saved_flags_and_the_raw_fallback(
     paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1", "thinking": "low"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     session = state.read_session("w1")
     other = paths.tmp / "other"
     other.mkdir()
     state.write_cwd("w1", str(other))
     state.write_model("w1", "prov/m2")
     state.write("w1", "thinking", "")
-    saved_fallback = '[{"harness":"codex","model":"gpt-x","thinking":"max"}]'
+    saved_fallback = '[{"harness":"pi","model":"prov/m9","thinking":"max"}]'
     state.write_raw("w1", "fallback", saved_fallback)
     fake_herdr.calls.clear()
-    line = spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    line = spawn.cmd_resume("w1", client=fake_herdr)
     assert line == f"spawned w1 role=worker pane=p2 model=prov/m2 cwd={other}"
     command = command_of(start_call(fake_herdr))
     assert command[command.index("--session") + 1] == session
@@ -1085,9 +700,9 @@ def test_cmd_resume_falls_back_to_the_saved_role_for_a_gone_slot(
         },
     )
     spawn_pi(paths, fake_herdr, slot="custom")
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    line = spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    line = spawn.cmd_resume("w1", client=fake_herdr)
     assert line == f"spawned w1 role=worker pane=p2 model=prov/m2 cwd={paths.repo}"
     assert state.read_slot("w1") == "worker"
 
@@ -1097,8 +712,8 @@ def test_cmd_resume_restores_the_saved_thinking(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1", "thinking": "high"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
-    spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn.cmd_resume("w1", client=fake_herdr)
     command = command_of(start_call(fake_herdr, -1))
     assert command[command.index("--thinking") + 1] == "high"
 
@@ -1108,9 +723,9 @@ def test_cmd_resume_restores_the_saved_agent_over_the_config(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     write_config(paths, {"default": {"harness": "codex", "model": "gpt-x"}})
-    spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_resume("w1", client=fake_herdr)
     start = start_call(fake_herdr, -1)
     assert start[start.index("--kind") + 1] == "pi"
     assert state.read_kind("w1") == "pi"
@@ -1122,10 +737,10 @@ def test_cmd_resume_requires_an_existing_session_file(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     state.write_session("w1", str(paths.tmp / "missing.jsonl"))
     with pytest.raises(HdError) as raised:
-        spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+        spawn.cmd_resume("w1", client=fake_herdr)
     assert str(raised.value) == "no stopped session for w1"
 
 
@@ -1134,7 +749,7 @@ def test_cmd_resume_pi_validates_cwd_against_session_header(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     session = Path(state.read_session("w1"))
     orig = paths.repo
     other = paths.tmp / "other"
@@ -1142,9 +757,9 @@ def test_cmd_resume_pi_validates_cwd_against_session_header(
     session.write_text(json.dumps({"type": "session", "cwd": str(orig)}) + "\n", encoding="utf-8")
     state.write_cwd("w1", str(other))
     with pytest.raises(HdError) as raised:
-        spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter(), cwd=str(other))
+        spawn.cmd_resume("w1", client=fake_herdr, cwd=str(other))
     assert str(orig) in str(raised.value)
-    spawn.cmd_resume("w1", client=fake_herdr, zcode=NullZCodeAdapter(), cwd=str(orig))
+    spawn.cmd_resume("w1", client=fake_herdr, cwd=str(orig))
     assert state.read_cwd("w1") == str(orig.resolve())
 
 
@@ -1153,7 +768,7 @@ def test_cmd_resume_pi_symlink_alias_persists_canonical_pinned_cwd(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     session = Path(state.read_session("w1"))
     session.write_text(
         json.dumps({"type": "session", "cwd": str(paths.repo)}) + "\n", encoding="utf-8"
@@ -1163,36 +778,9 @@ def test_cmd_resume_pi_symlink_alias_persists_canonical_pinned_cwd(
     other = paths.tmp / "other"
     other.mkdir()
     (other / "link").symlink_to(subdir, target_is_directory=True)
-    spawn.cmd_resume(
-        "w1", client=fake_herdr, zcode=NullZCodeAdapter(), cwd=str(other / "link" / "..")
-    )
+    spawn.cmd_resume("w1", client=fake_herdr, cwd=str(other / "link" / ".."))
     assert state.read_cwd("w1") == str(paths.repo.resolve())
     assert state.read_cwd("w1") != str(other)
-
-
-def test_cmd_resume_zcode_passes_only_overrides_and_preserves_state(
-    paths: Paths, fake_herdr: FakeHerdr
-) -> None:
-    paths.run_dir.mkdir(parents=True)
-    state.write_role("z1", "worker")
-    state.write_kind("z1", "zcode")
-    state.write_slot("z1", "worker")
-    state.write_model("z1", "provA/model-a")
-    state.write_thinking("z1", "low")
-    state.write_raw("z1", "fallback", '[{"harness":"pi","model":"prov/m1","thinking":"low"}]')
-    state.touch_brief_validated("z1")
-    state.write_ask_start("z1", 7)
-    adapter = FakeZCode()
-    line = spawn.cmd_resume(
-        "z1", client=fake_herdr, zcode=adapter, thinking="max", cwd=str(paths.repo)
-    )
-    assert adapter.resume_calls == [ResumeCall("z1", str(paths.repo), None, "max")]
-    assert adapter.ops == ["resume"]
-    assert line == f"spawned z1 role=worker agent=zcode pane=p1 cwd={paths.repo}"
-    assert state.brief_validated("z1")
-    assert not state.exists("z1", "ask-end")
-    assert state.read("z1", "fallback") == ('[{"harness":"pi","model":"prov/m1","thinking":"low"}]')
-    assert state.read_model("z1") == "provA/model-a"
 
 
 def test_cmd_ls_reports_each_live_agent(paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path) -> None:
@@ -1260,7 +848,7 @@ def test_cmd_peek_falls_back_to_the_visible_screen(paths: Paths, fake_herdr: Fak
 def test_screen_tail_falls_back_to_the_visible_screen(paths: Paths, fake_herdr: FakeHerdr) -> None:
     fake_herdr.recent_error = "no recent output"
     fake_herdr.visible_screens[hd_env.target("w1")] = "LIVE\n"
-    assert inspect.screen_tail("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == "LIVE\n"
+    assert inspect.screen_tail("w1", client=fake_herdr) == "LIVE\n"
 
 
 def test_cmd_peek_keeps_the_primary_error_when_both_sources_fail(
@@ -1307,9 +895,7 @@ def test_print_result_prints_the_reply_and_ctx(
     spawn_pi(paths, fake_herdr)
     session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
     write_reply(session, "done")
-    assert inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == (
-        "done\nctx=5k"
-    )
+    assert inspect.print_result("w1", client=fake_herdr) == ("done\nctx=5k")
 
 
 def test_print_result_marks_unsettled_ask(
@@ -1320,10 +906,10 @@ def test_print_result_marks_unsettled_ask(
     session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
     write_reply(session, "done")
     state.write_ask_start("w1", 100)
-    unsettled = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    unsettled = inspect.print_result("w1", client=fake_herdr)
     assert unsettled.endswith("[unsettled — run hd wait w1]")
     state.write_ask_end("w1", 101)
-    settled = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    settled = inspect.print_result("w1", client=fake_herdr)
     assert "[unsettled" not in settled
     assert settled == "done\nctx=5k"
 
@@ -1348,9 +934,7 @@ def test_print_result_skips_entries_before_the_mark(
     }
     session.write_text(json.dumps(old) + "\n" + json.dumps(new) + "\n", encoding="utf-8")
     state.write_mark("w1", str(session), 1)
-    assert inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == (
-        "new\nctx=2k"
-    )
+    assert inspect.print_result("w1", client=fake_herdr) == ("new\nctx=2k")
 
 
 def test_print_result_falls_back_to_the_screen_tail(
@@ -1359,7 +943,7 @@ def test_print_result_falls_back_to_the_screen_tail(
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
     fake_herdr.screens[hd_env.target("w1")] = "SCREEN\n"
-    assert inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == (
+    assert inspect.print_result("w1", client=fake_herdr) == (
         "STATUS: no_reply\n--- screen tail:\nSCREEN\n"
     )
 
@@ -1370,7 +954,7 @@ def test_print_result_no_reply_marks_unsettled_ask(
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
     state.write_ask_start("w1", 100)
-    result = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    result = inspect.print_result("w1", client=fake_herdr)
     assert "STATUS: no_reply" in result
     assert result.endswith("[unsettled — run hd wait w1]")
 
@@ -1378,7 +962,7 @@ def test_print_result_no_reply_marks_unsettled_ask(
 def test_print_result_requires_a_session_file(paths: Paths, fake_herdr: FakeHerdr) -> None:
     paths.run_dir.mkdir(parents=True)
     with pytest.raises(HdError) as raised:
-        inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+        inspect.print_result("w1", client=fake_herdr)
     assert str(raised.value) == "no session file for w1"
 
 
@@ -1390,7 +974,7 @@ def test_print_result_respects_a_legacy_one_line_mark(
     session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
     write_reply(session, "stale")
     (paths.run_dir / "w1.mark").write_text(f"{session} 1\n", encoding="utf-8")
-    assert inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter()) == (
+    assert inspect.print_result("w1", client=fake_herdr) == (
         "STATUS: no_reply\n--- screen tail:\nSCREEN\n"
     )
     fresh = {
@@ -1403,35 +987,10 @@ def test_print_result_respects_a_legacy_one_line_mark(
     }
     with session.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(fresh) + "\n")
-    result = inspect.print_result("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    result = inspect.print_result("w1", client=fake_herdr)
     assert "fresh" in result
     assert "stale" not in result
     assert result.endswith("ctx=3k")
-
-
-def test_print_result_uses_the_adapter_ctx_for_zcode(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    paths.run_dir.mkdir(parents=True)
-    state.write_kind("z1", "zcode")
-    adapter = FakeZCode()
-    adapter.replies["z1"] = "done"
-    assert inspect.print_result("z1", client=fake_herdr, zcode=adapter) == "done\nctx=7k"
-    assert "ctx" in adapter.ops
-
-
-def test_print_result_reads_the_zcode_pane_screen(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    paths.run_dir.mkdir(parents=True)
-    state.write_kind("z1", "zcode")
-    adapter = FakeZCode()
-    adapter.panes["z1"] = "p9"
-    fake_herdr.panes["p9"] = {"tab_id": "w1:t1", "rows": 52, "closed": False}
-    fake_herdr.screens["p9"] = "ZCODE\n"
-    assert inspect.print_result("z1", client=fake_herdr, zcode=adapter) == (
-        "STATUS: no_reply\n--- screen tail:\nZCODE\n"
-    )
-    adapter.panes.pop("z1")
-    assert inspect.print_result("z1", client=fake_herdr, zcode=adapter) == (
-        "STATUS: no_reply\n--- screen tail:\nSCREEN TAIL"
-    )
 
 
 def test_cli_usage_without_a_command(
@@ -1439,14 +998,14 @@ def test_cli_usage_without_a_command(
 ) -> None:
     for argv in ([], ["bogus"]):
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+            cli.main(argv, client=fake_herdr)
         assert raised.value.code == 2
         captured = capsys.readouterr()
         assert captured.out == cli.USAGE
         assert captured.err == ""
     lines = cli.USAGE.splitlines()
     assert lines[0] == (
-        "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR | --wt NAME]"
+        "hd spawn <name> <slot> [--agent pi] [--cwd DIR | --wt NAME]"
         " [--model M] [--thinking T] [--session FILE]"
     )
     assert lines[2] == "hd wait [--any] <name...> [--timeout MS]"
@@ -1471,9 +1030,7 @@ def test_cmd_ask_counts_only_lf_bytes_for_session_mark(paths: Paths, fake_herdr:
         "agent_status": "idle",
         "agent_session": {"value": str(session)},
     }
-    assert ask.cmd_ask(["w1", "test prompt", "--no-wait"], fake_herdr, NullZCodeAdapter()) == (
-        "asked w1"
-    )
+    assert ask.cmd_ask(["w1", "test prompt", "--no-wait"], fake_herdr) == ("asked w1")
     assert state.read_mark("w1") == (str(session), 1)
 
 
@@ -1503,7 +1060,7 @@ def test_settle_ask_sends_utf8_autofix_for_raw_outside_path(
         "agent_session": {"value": str(session)},
     }
 
-    assert ask.settle_ask("w1", 1000, client=fake_herdr, zcode=NullZCodeAdapter()).settled
+    assert ask.settle_ask("w1", 1000, client=fake_herdr).settled
     [prompt] = fake_herdr.matching("agent", "prompt")
     assert b"Files changed outside Scope: caf\xef\xbf\xbd.md." in prompt[3].encode("utf-8")
     assert (paths.run_dir / "w1.outside").read_bytes() == b"caf\xe9.md\n"
@@ -1516,15 +1073,15 @@ def test_cli_dispatches_spawn_stop_resume_and_ls(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    cli.main(["spawn", "w1", "worker"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["spawn", "w1", "worker"], client=fake_herdr)
     assert capsys.readouterr().out == (
         f"spawned w1 role=worker pane=p1 model=prov/m1 cwd={paths.repo}\n"
     )
-    cli.main(["ls"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["ls"], client=fake_herdr)
     assert capsys.readouterr().out == "w1 worker idle p1 ctx= model=prov/m1\n"
-    cli.main(["stop", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["stop", "w1"], client=fake_herdr)
     assert capsys.readouterr().out == "stopped w1 (p1); bring back with: hd resume w1\n"
-    cli.main(["resume", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["resume", "w1"], client=fake_herdr)
     assert capsys.readouterr().out == (
         f"spawned w1 role=worker pane=p2 model=prov/m1 cwd={paths.repo}\n"
     )
@@ -1540,17 +1097,17 @@ def test_cli_dispatches_result_diff_peek_and_note(
     spawn_pi(paths, fake_herdr)
     session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
     write_reply(session, "hello")
-    cli.main(["result", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["result", "w1"], client=fake_herdr)
     assert capsys.readouterr().out == "hello\nctx=5k\n"
     fake_herdr.screens[hd_env.target("w1")] = "peek body\n"
-    cli.main(["peek", "w1", "7"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["peek", "w1", "7"], client=fake_herdr)
     assert capsys.readouterr().out == "peek body\n"
     assert fake_herdr.matching("agent", "read")[-1][-1] == "7"
     state.write_base("w1", herdr.snapshot_tree(str(paths.repo)))
     (paths.repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
-    cli.main(["diff", "w1", "--name-only"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["diff", "w1", "--name-only"], client=fake_herdr)
     assert capsys.readouterr().out == "tracked.txt\n"
-    cli.main(["note", "w1", "root cause"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["note", "w1", "root cause"], client=fake_herdr)
     assert capsys.readouterr().out == f"noted in {paths.run_root / 'journal.jsonl'}\n"
 
 
@@ -1562,7 +1119,6 @@ def test_cli_dispatches_friction_without_spawning_an_agent(
     cli.main(
         ["friction", "brief gate rejected Removes"],
         client=fake_herdr,
-        zcode=NullZCodeAdapter(),
     )
     assert capsys.readouterr().out == (f"recorded friction in {paths.run_root / 'journal.jsonl'}\n")
     assert fake_herdr.matching("agent", "prompt") == []
@@ -1578,7 +1134,7 @@ def test_cli_friction_requires_one_non_blank_text_argument(
 ) -> None:
     for argv in (["friction"], ["friction", "   "], ["friction", "a", "b"]):
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+            cli.main(argv, client=fake_herdr)
         assert raised.value.code == 2
         assert capsys.readouterr().out == cli.USAGE
         assert "hd friction <text>" in cli.USAGE
@@ -1611,10 +1167,10 @@ def test_cli_diff_preserves_git_output_and_status(
     argv = ["diff", "w1", *args]
     if status:
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+            cli.main(argv, client=fake_herdr)
         assert raised.value.code == status
     else:
-        cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+        cli.main(argv, client=fake_herdr)
     captured = capsysbinary.readouterr()
     assert captured.err == b""
     if "-z" in args:
@@ -1636,7 +1192,7 @@ def test_cli_diff_forwards_git_stderr_and_fatal_status(
     assert direct.returncode == 128
     assert b"ambiguous argument 'missing-diff-base'" in direct.stderr
     with pytest.raises(SystemExit) as raised:
-        cli.main(["diff", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+        cli.main(["diff", "w1"], client=fake_herdr)
     assert raised.value.code == 128
     captured = capsysbinary.readouterr()
     assert captured.err == direct.stderr
@@ -1648,21 +1204,19 @@ def test_cli_passes_ask_and_wait_arguments_to_the_handlers(
 ) -> None:
     received: list[list[str]] = []
 
-    def handler(arguments: Sequence[str], client: Any, zcode: Any) -> str:
+    def handler(arguments: Sequence[str], client: Any) -> str:
         received.append(list(arguments))
         return f"handled {arguments[0]}"
 
     cli.main(
         ["ask", "w1", "brief", "--timeout", "5"],
         client=fake_herdr,
-        zcode=NullZCodeAdapter(),
         ask=handler,
     )
     assert capsys.readouterr().out == "handled w1\n"
     cli.main(
         ["wait", "w1", "w2", "--timeout", "5"],
         client=fake_herdr,
-        zcode=NullZCodeAdapter(),
         wait=handler,
     )
     assert capsys.readouterr().out == "handled w1\n"
@@ -1680,18 +1234,18 @@ def test_cli_default_ask_and_wait_dispatch(
 
     received: list[tuple[str, list[str]]] = []
 
-    def fake_ask(arguments: Sequence[str], client: Any, zcode: Any) -> str:
+    def fake_ask(arguments: Sequence[str], client: Any) -> str:
         received.append(("ask", list(arguments)))
         return "asked"
 
-    def fake_wait(arguments: Sequence[str], client: Any, zcode: Any) -> str:
+    def fake_wait(arguments: Sequence[str], client: Any) -> str:
         received.append(("wait", list(arguments)))
         return "waited"
 
     monkeypatch.setattr(ask_module, "cmd_ask", fake_ask)
     monkeypatch.setattr(wait_module, "cmd_wait", fake_wait)
-    cli.main(["ask", "w1", "hi", "--no-wait"], client=fake_herdr, zcode=NullZCodeAdapter())
-    cli.main(["wait", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["ask", "w1", "hi", "--no-wait"], client=fake_herdr)
+    cli.main(["wait", "w1"], client=fake_herdr)
     assert received == [
         ("ask", ["w1", "hi", "--no-wait"]),
         ("wait", ["w1"]),
@@ -1703,7 +1257,7 @@ def test_cli_reports_hd_errors_on_stderr(
     paths: Paths, fake_herdr: FakeHerdr, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as raised:
-        cli.main(["stop", "w1"], client=fake_herdr, zcode=NullZCodeAdapter())
+        cli.main(["stop", "w1"], client=fake_herdr)
     assert raised.value.code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -1711,7 +1265,7 @@ def test_cli_reports_hd_errors_on_stderr(
 
 
 def test_cli_passes_spawn_flags_through(
-    paths: Paths, fake_herdr: FakeHerdr, capsys: pytest.CaptureFixture[str]
+    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     cli.main(
@@ -1720,22 +1274,21 @@ def test_cli_passes_spawn_flags_through(
             "w1",
             "worker",
             "--agent",
-            "codex",
+            "pi",
             "--model",
-            "gpt-x",
+            "prov/m1",
             "--thinking",
             "max",
             "--cwd",
             str(paths.repo),
         ],
         client=fake_herdr,
-        zcode=NullZCodeAdapter(),
     )
     assert capsys.readouterr().out.startswith(
-        f"spawned w1 role=worker agent=codex pane=p1 model=gpt-x thinking=max cwd={paths.repo}"
+        f"spawned w1 role=worker pane=p1 model=prov/m1 cwd={paths.repo}"
     )
     command = command_of(start_call(fake_herdr))
-    assert 'model_reasoning_effort="xhigh"' in command
+    assert command[command.index("--thinking") + 1] == "max"
 
 
 def test_cli_passes_resume_flags_through(
@@ -1746,9 +1299,9 @@ def test_cli_passes_resume_flags_through(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr, zcode=NullZCodeAdapter())
+    spawn.cmd_stop("w1", client=fake_herdr)
     capsys.readouterr()
-    cli.main(["resume", "w1", "--model", "prov/m2"], client=fake_herdr, zcode=NullZCodeAdapter())
+    cli.main(["resume", "w1", "--model", "prov/m2"], client=fake_herdr)
     command = command_of(start_call(fake_herdr, -1))
     assert command[command.index("--model") + 1] == "prov/m2"
 
@@ -1768,18 +1321,18 @@ def test_cli_requires_arguments(
         ["note", "w1"],
     ):
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr, zcode=NullZCodeAdapter())
+            cli.main(argv, client=fake_herdr)
         assert raised.value.code == 2
         assert capsys.readouterr().out == cli.USAGE
 
 
 def test_fallback_text_matches_the_stored_shape() -> None:
     entries = [
-        FallbackEntry(harness="codex", model="gpt-x", thinking="max"),
+        FallbackEntry(harness="pi", model="prov/m9", thinking="max"),
         FallbackEntry(harness="pi", model="prov/m1", thinking=""),
     ]
     assert spawn.fallback_text(entries) == (
-        '[{"harness":"codex","model":"gpt-x","thinking":"max"},'
+        '[{"harness":"pi","model":"prov/m9","thinking":"max"},'
         '{"harness":"pi","model":"prov/m1","thinking":""}]'
     )
     assert spawn.fallback_text([]) == "[]"

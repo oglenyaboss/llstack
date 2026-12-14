@@ -9,7 +9,6 @@ import pytest
 from hdlib import ask, config, reply, spawn, state
 from hdlib.errors import HdError
 from hdlib.herdr import HerdrClient
-from hdlib.zcode_iface import NullZCodeAdapter
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -169,30 +168,29 @@ def test_reply_failed_and_failed_streak_stop_banner(
     state.write_head("w1", _git(repo, "rev-parse", "HEAD"))
 
     client = cast(HerdrClient, _StubClient(session))
-    zcode = NullZCodeAdapter()
-    first = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
+    first = ask.settle_ask("w1", 1000, client=client)
     assert "--- stop:" not in first.output
     assert state.read_failed_streak("w1") == 1
 
     # Re-settling the identical reply is idempotent (F6)
-    repeat_same = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
+    repeat_same = ask.settle_ask("w1", 1000, client=client)
     assert "--- stop:" not in repeat_same.output
     assert state.read_failed_streak("w1") == 1
 
     # Distinct second failed ask triggers stop banner
     state.write_out("w1", str(run_dir / "w1-02.md"))
-    second = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
+    second = ask.settle_ask("w1", 1000, client=client)
     assert "--- stop: 2 consecutive STATUS: failed" in second.output
     assert state.read_failed_streak("w1") == 2
 
     _write_pi_session(session, "SUMMARY: fixed\nSTATUS: done")
     state.write_out("w1", str(run_dir / "w1-03.md"))
-    third = ask.settle_ask("w1", 1000, client=client, zcode=zcode)
+    third = ask.settle_ask("w1", 1000, client=client)
     assert "--- stop:" not in third.output
     assert state.read_failed_streak("w1") == 0
 
 
-def test_bare_pi_model_and_zcode_suffix_and_untracked_tree_clean(tmp_path: Path) -> None:
+def test_bare_pi_model_and_untracked_tree_clean(tmp_path: Path) -> None:
     catalog = "provider model\nprov expensive\n"
     canonical = spawn.require_exact_pi_model("expensive", catalog, "test")
     assert canonical == "prov/expensive"
@@ -205,18 +203,6 @@ def test_bare_pi_model_and_zcode_suffix_and_untracked_tree_clean(tmp_path: Path)
             "",
             ("prov/expensive",),
             normalize=lambda v: spawn._canonical_pi_model(v, catalog),
-        )
-
-    # ZCode literal model suffix is not stripped as thinking (F5)
-    with pytest.raises(HdError, match="disallowed"):
-        config.check_disallowed_model(
-            "config.json",
-            "worker",
-            "worker",
-            "local/llm:high",
-            "local/llm:low",
-            ("local/llm:high",),
-            normalize=spawn._model_normalizer("zcode"),
         )
 
     # Catalog row collision does not mis-canonicalize an exact provider/model (R2-1)
@@ -260,9 +246,7 @@ def test_settle_ask_skips_readonly_scope_when_head_moved_externally(
     state.write_head("rv", start_head)
     state.write_base("rv", start_tree)
 
-    settled = ask.settle_ask(
-        "rv", 1000, client=cast(HerdrClient, _StubClient(session)), zcode=NullZCodeAdapter()
-    )
+    settled = ask.settle_ask("rv", 1000, client=cast(HerdrClient, _StubClient(session)))
     assert "HEAD moved externally" in settled.output
     assert "outside Scope" not in settled.output
     assert state.read_lines("rv", "outside") == []
@@ -300,9 +284,7 @@ def test_settle_ask_skips_worker_outside_autofix_when_head_diverged(
     state.write_base("w", start_tree)
     state.write_scope("w", ["in_scope.txt"])
 
-    settled = ask.settle_ask(
-        "w", 1000, client=cast(HerdrClient, _StubClient(session)), zcode=NullZCodeAdapter()
-    )
+    settled = ask.settle_ask("w", 1000, client=cast(HerdrClient, _StubClient(session)))
     assert "HEAD diverged from ask start" in settled.output
     assert (
         "autofix" not in settled.output.lower()
@@ -331,8 +313,6 @@ def test_settle_ask_hints_elided_git_ref_on_claims_autofix_skip(
     state.write_out("sc", str(out_file))
     state.write_head("sc", _git(repo, "rev-parse", "HEAD"))
 
-    settled = ask.settle_ask(
-        "sc", 1000, client=cast(HerdrClient, _StubClient(session)), zcode=NullZCodeAdapter()
-    )
+    settled = ask.settle_ask("sc", 1000, client=cast(HerdrClient, _StubClient(session)))
     assert "--- autofix skipped:" in settled.output
     assert "found '...' in git ref" in settled.output

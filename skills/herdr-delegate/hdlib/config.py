@@ -11,8 +11,8 @@ from .errors import HdError
 
 LEGACY_VARS = ("HD_HARNESS", "HD_MODEL", "HD_THINKING", "HD_PI_EXTENSIONS")
 BUILTIN_SLOTS = ("sidekick", "worker", "scout", "reviewer", "researcher")
-HARNESSES = ("pi", "codex", "zcode")
-CODEX_ROLES = ("scout", "reviewer", "worker")
+HARNESSES = ("pi",)
+RETIRED_HARNESSES = ("codex", "zcode")
 PI_ONLY_ROLES = ("designer", "ui-critic")
 STRICT_PIN_ROLES = ("designer", "ui-critic")
 EXCLUSIVE_TREE_ROLES = ("worker", "designer")
@@ -176,9 +176,10 @@ def resolve_slot(
     raw_fallback = (
         [] if strict_pin else _first(configured.get("fallback"), defaults.get("fallback"), [])
     )
+    fallback_harness = harness if harness is not None else base_harness
     fallback = [
         FallbackEntry(
-            harness=_string(_first(_object(entry).get("harness"), base_harness)),
+            harness=_string(_first(_object(entry).get("harness"), fallback_harness)),
             model=_string(_first(_object(entry).get("model"), base_model)),
             thinking=_string(_first(_object(entry).get("thinking"), base_thinking)),
         )
@@ -230,19 +231,21 @@ def chain_entries(resolved: ResolvedSlot, slot: str) -> list[str]:
     return entries
 
 
+def retired_harness_error(config: str | Path, slot: str, harness: str) -> HdError:
+    return HdError(
+        f'slot {slot} uses retired harness "{harness}" in {config}:'
+        ' hd workers are pi-only now; change its "harness" to "pi" in that config'
+    )
+
+
 def check_harness(config: str | Path, slot: str, harness: str) -> None:
     if harness in HARNESSES:
         return
     if not harness:
         raise HdError(f"slot {slot} has no harness in {config}")
+    if harness in RETIRED_HARNESSES:
+        raise retired_harness_error(config, slot, harness)
     raise HdError(f"slot {slot} has an unknown harness '{harness}' in {config}")
-
-
-def check_codex_role(config: str | Path, slot: str, role: str, kind: str) -> None:
-    if kind != "codex":
-        return
-    if role not in CODEX_ROLES:
-        raise HdError(f"slot {slot}: codex agents run as scout, reviewer or worker only ({config})")
 
 
 def check_role_harness(config: str | Path, slot: str, role: str, kind: str) -> None:

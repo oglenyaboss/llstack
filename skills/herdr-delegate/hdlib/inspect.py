@@ -8,7 +8,6 @@ from . import env as environment
 from . import herdr, journal, reply, state
 from .errors import HdError
 from .herdr import HerdrClient, json_field
-from .zcode_iface import ZCodeAdapter
 
 
 def _text(value: object) -> str:
@@ -23,12 +22,7 @@ def _agent_read(name: str, lines: int, *, client: HerdrClient) -> subprocess.Com
     return visible if visible.returncode == 0 else primary
 
 
-def screen_tail(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if state.read_kind(name) == "zcode":
-        pane = zcode.pane(name)
-        if pane and client.pane_get(pane).returncode == 0:
-            return client.pane_read(pane, source="visible").stdout
-        return "SCREEN TAIL"
+def screen_tail(name: str, *, client: HerdrClient) -> str:
     return _agent_read(name, 40, client=client).stdout
 
 
@@ -60,28 +54,22 @@ def apply_critic_disposition(name: str, text: str) -> str:
     return f"{rewrite_status_failed(text, status)}\n--- critic: {kind} ({reason})"
 
 
-def print_result(
-    name: str, *, client: HerdrClient, zcode: ZCodeAdapter, show_unsettled: bool = True
-) -> str:
-    kind = state.read_kind(name)
-    if kind == "zcode":
-        text = zcode.reply_text(name)
-    else:
-        session = state.agent_session(name, client)
-        if not session or not Path(session).is_file():
-            raise HdError(f"no session file for {name}")
-        mark = reply.read_mark_file(state.path(name, "mark"))
-        text = reply.reply_text(reply.new_entries(session, mark), kind)
+def print_result(name: str, *, client: HerdrClient, show_unsettled: bool = True) -> str:
+    session = state.agent_session(name, client)
+    if not session or not Path(session).is_file():
+        raise HdError(f"no session file for {name}")
+    mark = reply.read_mark_file(state.path(name, "mark"))
+    text = reply.reply_text(reply.new_entries(session, mark))
     unsettled = (
         show_unsettled and state.exists(name, "ask-start") and not state.exists(name, "ask-end")
     )
     if not text:
-        tail = screen_tail(name, client=client, zcode=zcode)
+        tail = screen_tail(name, client=client)
         result = f"STATUS: no_reply\n--- screen tail:\n{tail}"
         if unsettled:
             result += f"\n[unsettled — run hd wait {name}]"
         return apply_critic_disposition(name, result)
-    ctx = zcode.ctx(name) if kind == "zcode" else state.agent_ctx(name, client)
+    ctx = state.agent_ctx(name, client)
     result = f"{text}\nctx={ctx}"
     if unsettled:
         result += f"\n[unsettled — run hd wait {name}]"

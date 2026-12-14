@@ -11,7 +11,6 @@ from . import config, herdr, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
-from .zcode_iface import ZCodeAdapter
 
 PI_FLAGS = (
     "--no-extensions",
@@ -31,14 +30,6 @@ def fallback_text(fallback: Sequence[config.FallbackEntry]) -> str:
         for entry in fallback
     ]
     return json.dumps(payload, separators=(",", ":"))
-
-
-def zcode_model_valid(model: str) -> bool:
-    if not model:
-        return True
-    if "/" not in model or model.startswith("/") or model.endswith("/"):
-        return False
-    return not model.split("/", 1)[1].startswith("/")
 
 
 def _pi_session_cwd(session: str) -> str | None:
@@ -119,10 +110,6 @@ def place_pane(cwd: str, *, client: HerdrClient) -> str:
     return pane
 
 
-def _model_normalizer(harness: str) -> config.ModelNormalizer:
-    return state.normalize_model if harness == "pi" else lambda value: value.strip()
-
-
 def _canonical_pi_model(model: str, catalog: str) -> str:
     normalized = state.normalize_model(model)
     rows = [line.split() for line in catalog.splitlines()]
@@ -168,21 +155,6 @@ def validate_slot_models(
     entries: list[tuple[str, str, str]],
     extensions: list[str],
 ) -> None:
-    for label, entry_harness, entry_model in entries:
-        if entry_harness == "pi":
-            continue
-        configured = (
-            resolved.configured_model if resolved.configured_harness == entry_harness else ""
-        )
-        config.check_disallowed_model(
-            path,
-            label,
-            resolved.role,
-            entry_model,
-            configured,
-            resolved.disallowed_models,
-            normalize=_model_normalizer(entry_harness),
-        )
     pi_entries = [
         (label, entry_model) for label, harness, entry_model in entries if harness == "pi"
     ]
@@ -229,7 +201,7 @@ def record_spawn(
     state.preserve_pane(name, pane)
     state.write_cwd(name, os.path.realpath(cwd))
     state.write(name, "pane", pane)
-    state.write(name, "target", environment.target(name) if harness != "zcode" else "")
+    state.write(name, "target", environment.target(name))
     state.write(name, "herdr-endpoint", wt.endpoint())
     state.write_role(name, role)
     if not keep_ask_state:
@@ -293,96 +265,11 @@ def _chain(resolved: config.ResolvedSlot, slot: str) -> list[tuple[str, str, str
     return entries
 
 
-def session_meta_id(session: str) -> str:
-    try:
-        text = Path(session).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    for line in text.splitlines():
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict) or record.get("type") != "session_meta":
-            continue
-        payload = record.get("payload")
-        identifier = payload.get("id") if isinstance(payload, dict) else None
-        return identifier if isinstance(identifier, str) else ""
-    return ""
-
-
-def role_context(role: str) -> str:
-    roles = environment.skill_dir() / "roles"
-    return (roles / f"{role}.md").read_text(encoding="utf-8") + (roles / "_envelope.md").read_text(
-        encoding="utf-8"
-    )
-
-
-def spawn_codex(
-    name: str,
-    role: str,
-    cwd: str,
-    model: str,
-    thinking: str,
-    session: str,
-    slot: str,
-    fallback: str,
-    *,
-    keep_ask_state: bool,
-    client: HerdrClient,
-) -> str:
-    sandbox = ["-s", "danger-full-access"]
-    if role != "worker":
-        sandbox = ["-s", "workspace-write", "--add-dir", str(environment.run_dir())]
-    effort_value = "xhigh" if thinking == "max" else thinking
-    effort = ["-c", f'model_reasoning_effort="{effort_value}"'] if effort_value else []
-    arguments: list[str] = ["resume", session_meta_id(session)] if session else []
-    instructions = json.dumps(role_context(role), ensure_ascii=False)
-    arguments += [
-        "-C",
-        cwd,
-        *sandbox,
-        "-a",
-        "never",
-        *effort,
-        "-c",
-        'project_doc_fallback_filenames=["CLAUDE.md"]',
-        "-c",
-        f"developer_instructions={instructions}",
-    ]
-    if model:
-        arguments += ["-m", model]
-    pane = place_pane(cwd, client=client)
-    record_spawn(
-        pane,
-        name=name,
-        role=role,
-        harness="codex",
-        model=model,
-        cwd=cwd,
-        slot=slot,
-        thinking=thinking,
-        fallback=fallback,
-        keep_ask_state=keep_ask_state,
-    )
-    if session:
-        state.write_rollout(name, session)
-    else:
-        state.remove(name, "rollout")
-        state.remove(name, "out")
-    start_agent(name, "codex", pane, arguments, client=client)
-    return (
-        f"spawned {name} role={role}{state.spawn_slot_suffix(slot, role)} agent=codex"
-        f" pane={pane} model={state.read_model(name)} thinking={thinking} cwd={cwd}"
-    )
-
-
 def _cmd_spawn(
     name: str,
     slot: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     agent: str | None = None,
     cwd: str | None = None,
     model: str | None = None,
@@ -400,7 +287,6 @@ def _cmd_spawn(
     for label, entry_harness, entry_model in entries:
         config.check_harness(path, label, entry_harness)
         config.check_role_harness(path, label, resolved.role, entry_harness)
-        config.check_codex_role(path, label, resolved.role, entry_harness)
         if not entry_model:
             raise HdError(f"slot {label} has no model in {path}")
     role_file = environment.skill_dir() / "roles" / f"{resolved.role}.md"
@@ -436,9 +322,6 @@ def _cmd_spawn(
                 )
     extensions = pi_extension_args(resolved)
     validate_slot_models(path, slot, resolved, entries, extensions)
-    for label, entry_harness, entry_model in entries:
-        if entry_harness == "zcode" and not zcode_model_valid(entry_model):
-            raise HdError(f"slot {label}: zcode model must be providerId/modelId ({path})")
     pi_count = sum(1 for _, harness, _ in entries if harness == "pi")
     if resolved.role == "researcher" and pi_count and not resolved.pi_extensions:
         raise HdError(f"slot {slot} runs researcher on pi without pi_extensions in {path}")
@@ -458,37 +341,6 @@ def _cmd_spawn(
                     f" {old_cwd} is not a directory; backup left intact"
                 )
             verify.restore_red(herdr.tree_root(old_cwd), red)
-    if resolved.harness == "zcode":
-
-        def place(target: str) -> str:
-            return place_pane(target, client=client)
-
-        return zcode.spawn(
-            name=name,
-            role=resolved.role,
-            cwd=directory,
-            model=resolved.model,
-            thinking=resolved.thinking,
-            session=session or "",
-            slot=slot,
-            fallback=fallback,
-            keep_ask_state=keep_ask_state,
-            place=place,
-            record=record_spawn,
-        )
-    if resolved.harness == "codex":
-        return spawn_codex(
-            name,
-            resolved.role,
-            directory,
-            resolved.model,
-            resolved.thinking,
-            session or "",
-            slot,
-            fallback,
-            keep_ask_state=keep_ask_state,
-            client=client,
-        )
     session_args = ["--session", session] if session else []
     model_args = ["--model", resolved.model]
     if resolved.thinking:
@@ -537,7 +389,6 @@ def cmd_spawn(
     slot: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     agent: str | None = None,
     cwd: str | None = None,
     model: str | None = None,
@@ -555,7 +406,6 @@ def cmd_spawn(
                 name,
                 slot,
                 client=client,
-                zcode=zcode,
                 agent=agent,
                 cwd=target,
                 model=model,
@@ -571,7 +421,6 @@ def cmd_spawn(
             name,
             slot,
             client=client,
-            zcode=zcode,
             agent=agent,
             cwd=directory,
             model=model,
@@ -586,19 +435,13 @@ def cmd_spawn(
         return run()
 
 
-def agent_pane(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if state.read_kind(name) == "zcode":
-        return zcode.pane(name)
+def agent_pane(name: str, *, client: HerdrClient) -> str:
     pane = json_field(client.agent_get(environment.target(name)), "result", "agent", "pane_id")
     return pane if isinstance(pane, str) else ""
 
 
-def cmd_stop(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    pane = agent_pane(name, client=client, zcode=zcode)
-    if state.read_kind(name) == "zcode":
-        if not pane:
-            raise HdError(f"no pane for {name}")
-        zcode.save_session(name)
+def cmd_stop(name: str, *, client: HerdrClient) -> str:
+    pane = agent_pane(name, client=client)
     if not pane:
         raise HdError(f"no pane for {name}")
     state.write_session(name, state.agent_session(name, client))
@@ -610,47 +453,27 @@ def cmd_stop(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     return f"stopped {name} ({pane}); bring back with: hd resume {name}"
 
 
+def _retired_resume_error(name: str) -> HdError:
+    kind = state.read_kind(name)
+    slot = state.read(name, "slot") or state.read_role(name) or name
+    path = config.config_path()
+    return HdError(
+        f'cannot resume {name}: saved agent "{kind}" for slot {slot} is retired in {path}:'
+        ' hd workers are pi-only now; change its "harness" to "pi" in that config,'
+        f" then spawn a fresh agent instead of resuming {name}; saved state was left unchanged"
+    )
+
+
 def _cmd_resume(
     name: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     cwd: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
 ) -> str:
-    if state.read_kind(name) == "zcode":
-        saved_role = state.read_role(name)
-        if saved_role in config.PI_ONLY_ROLES:
-            saved_slot = state.read(name, "slot", saved_role) or saved_role
-            config.check_role_harness(config.config_path(), saved_slot, saved_role, "zcode")
-        path = config.config_path()
-        if path.is_file():
-            role = state.read_role(name)
-            slot = state.read(name, "slot", role)
-            cfg = config.load_config(path)
-            if not config.slot_known(cfg, slot):
-                slot = role
-            resolved = config.resolve_slot(
-                cfg, slot, harness="zcode", model=model or state.read_model(name)
-            )
-            configured = resolved.configured_model if resolved.configured_harness == "zcode" else ""
-            config.check_disallowed_model(
-                path,
-                slot,
-                resolved.role,
-                resolved.model,
-                configured,
-                resolved.disallowed_models,
-                normalize=_model_normalizer("zcode"),
-            )
-
-        def place(target: str) -> str:
-            return place_pane(target, client=client)
-
-        return zcode.resume(
-            name, cwd=cwd, model=model, thinking=thinking, place=place, record=record_spawn
-        )
+    if state.read_kind(name) in config.RETIRED_HARNESSES:
+        raise _retired_resume_error(name)
     session = state.read_session(name)
     if not session or not Path(session).is_file() or not state.exists(name, "role"):
         raise HdError(f"no stopped session for {name}")
@@ -665,7 +488,7 @@ def _cmd_resume(
         for suffix in ("cwd", "model", "thinking", "agent")
         if state.exists(name, suffix)
     }
-    if saved.get("agent", "pi") == "pi" and cwd is not None:
+    if cwd is not None:
         pinned = _pi_session_cwd(session) or saved.get("cwd")
         if pinned:
             if Path(cwd).resolve() != Path(pinned).resolve():
@@ -676,8 +499,6 @@ def _cmd_resume(
             saved["cwd"] = str(Path(pinned).resolve())
         else:
             saved["cwd"] = cwd
-    elif cwd is not None:
-        saved["cwd"] = cwd
     if model is not None:
         saved["model"] = model
     if thinking is not None:
@@ -687,7 +508,6 @@ def _cmd_resume(
         name,
         slot,
         client=client,
-        zcode=zcode,
         agent=saved.get("agent"),
         cwd=saved.get("cwd"),
         model=saved.get("model"),
@@ -704,11 +524,12 @@ def cmd_resume(
     name: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     cwd: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
 ) -> str:
+    if state.read_kind(name) in config.RETIRED_HARNESSES:
+        raise _retired_resume_error(name)
     directory = environment.run_dir()
     suffixes = (
         "cwd",
@@ -721,29 +542,15 @@ def cmd_resume(
         "model",
         "thinking",
         "fallback",
-        "rollout",
         "out",
         "mark",
         "session",
     )
     paths = [state.path(name, suffix) for suffix in suffixes]
     prior = {p.name: p.read_bytes() for p in paths if p.is_file()}
-    directive = directory / f"{name}.zcode"
-    directive_prior = (
-        {p.name: p.read_bytes() for p in directive.iterdir() if p.is_file()}
-        if directive.is_dir()
-        else {}
-    )
     old_pane = state.read(name, "pane")
     try:
-        if state.read_kind(name) == "zcode":
-            with wt.admission(cwd or state.read_cwd(name)):
-                return _cmd_resume(
-                    name, client=client, zcode=zcode, cwd=cwd, model=model, thinking=thinking
-                )
-        return _cmd_resume(
-            name, client=client, zcode=zcode, cwd=cwd, model=model, thinking=thinking
-        )
+        return _cmd_resume(name, client=client, cwd=cwd, model=model, thinking=thinking)
     except BaseException:
         pane = state.read(name, "pane")
         if pane and pane != old_pane:
@@ -756,10 +563,4 @@ def cmd_resume(
                 p.unlink()
         for filename, content in prior.items():
             (directory / filename).write_bytes(content)
-        if directive.is_dir():
-            for p in directive.iterdir():
-                if p.is_file() and p.name not in directive_prior:
-                    p.unlink()
-            for filename, content in directive_prior.items():
-                (directive / filename).write_bytes(content)
         raise

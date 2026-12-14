@@ -156,7 +156,7 @@ def test_pi_jsonl_preserves_unicode_separator_before_and_after_mark(tmp_path: Pa
     assert reply.reply_text(reply.new_entries(session, reply.read_mark_file(mark))) == "Current"
 
 
-def test_reply_text_pi_and_codex(tmp_path: Path) -> None:
+def test_reply_text_pi(tmp_path: Path) -> None:
     pi = [
         json.dumps(
             {
@@ -187,25 +187,9 @@ def test_reply_text_pi_and_codex(tmp_path: Path) -> None:
         ),
     ]
     assert reply.reply_text(pi) == "line1\nline2"
-    codex = [
-        json.dumps(
-            {
-                "type": "event_msg",
-                "payload": {"type": "task_complete", "last_agent_message": "first"},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "event_msg",
-                "payload": {"type": "task_complete", "last_agent_message": "second"},
-            }
-        ),
-    ]
-    assert reply.reply_text(codex, "codex") == "second"
-    assert reply.reply_text(pi, "zcode", zcode_reply_fn=lambda entries: f"{len(entries)}") == "3"
 
 
-def test_provider_error_pi_and_codex() -> None:
+def test_provider_error_pi() -> None:
     pi = [
         json.dumps(
             {
@@ -223,14 +207,7 @@ def test_provider_error_pi_and_codex() -> None:
         json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "error"}})
     ]
     assert reply.provider_error(without_message) == "unknown error"
-    assert reply.provider_error([pi[0]].copy(), "pi") == "boom"
-    codex = [
-        json.dumps({"type": "event_msg", "payload": {"type": "error", "message": "rate"}}),
-        json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}),
-    ]
-    assert reply.provider_error(codex, "codex") == ""
-    assert reply.provider_error(codex[:1], "codex") == "rate"
-    assert reply.provider_error([], "zcode", zcode_error_fn=lambda entries: "zboom") == "zboom"
+    assert reply.provider_error([pi[0]].copy()) == "boom"
 
 
 def test_provider_errors_collects_recoverable_errors_in_order() -> None:
@@ -251,18 +228,11 @@ def test_provider_errors_collects_recoverable_errors_in_order() -> None:
             },
         },
     ]
-    assert reply.provider_errors(pi, "pi") == ["overloaded"]
-    assert reply.provider_error(pi, "pi") == ""
+    assert reply.provider_errors(pi) == ["overloaded"]
+    assert reply.provider_error(pi) == ""
     without_message = [{"type": "message", "message": {"role": "assistant", "stopReason": "error"}}]
-    assert reply.provider_errors(without_message, "pi") == ["unknown error"]
-    codex = [
-        {"type": "event_msg", "payload": {"type": "error", "message": "rate limit"}},
-        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "ok"}},
-    ]
-    assert reply.provider_errors(codex, "codex") == ["rate limit"]
-    assert reply.provider_error(codex, "codex") == ""
-    assert reply.provider_errors([], "zcode", zcode_error_fn=lambda e: "zboom") == ["zboom"]
-    assert reply.provider_errors([], "zcode") == []
+    assert reply.provider_errors(without_message) == ["unknown error"]
+    assert reply.provider_errors([]) == []
 
 
 def test_sanitize_provider_error_redacts_credentials() -> None:
@@ -315,16 +285,6 @@ def test_reply_ts_reads_session_completion_timestamps() -> None:
         },
     ]
     assert reply.reply_ts(pi) == 106
-    codex = [
-        {
-            "type": "event_msg",
-            "timestamp": "2026-01-01T00:01:47Z",
-            "payload": {"type": "task_complete", "last_agent_message": "done"},
-        }
-    ]
-    assert reply.reply_ts(codex, "codex") == int(
-        datetime(2026, 1, 1, 0, 1, 47, tzinfo=timezone.utc).timestamp()
-    )
     numeric_ms = [
         {
             "type": "message",

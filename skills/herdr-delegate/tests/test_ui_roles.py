@@ -120,7 +120,7 @@ def test_resolve_slot_strict_roles_fallback_and_cli_override(tmp_path: Path) -> 
 
 def test_check_role_harness_pi_only_and_tuples_unchanged() -> None:
     assert config.BUILTIN_SLOTS == ("sidekick", "worker", "scout", "reviewer", "researcher")
-    assert config.CODEX_ROLES == ("scout", "reviewer", "worker")
+    assert config.HARNESSES == ("pi",)
     for role in ("designer", "ui-critic"):
         config.check_role_harness("cfg.json", "slot1", role, "pi")
         for harness in ("codex", "zcode"):
@@ -191,10 +191,11 @@ def test_designer_and_ui_critic_spawn_harness_restrictions(hd_env: HdEnv) -> Non
     for agent in ("zcode", "codex"):
         refused = hd_env.hd("spawn", "d1", "des", "--cwd", str(linked), "--agent", agent)
         assert refused.returncode != 0, refused.output
-        assert "supports harness pi only" in refused.output
+        assert '"pi"' in refused.output
+        assert "pi-only" in refused.output
     refused = hd_env.hd("spawn", "uc", "uc", "--agent", "codex")
     assert refused.returncode != 0
-    assert "supports harness pi only" in refused.output
+    assert '"pi"' in refused.output
 
 
 def test_designer_spawn_requires_non_primary_worktree(hd_env: HdEnv) -> None:
@@ -778,8 +779,9 @@ def test_ui_docs_contracts() -> None:
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     for kind in ("designer_worktree", "designer_brief", "ui_critic_brief"):
         assert kind in skill, f"SKILL.md: missing rejected kind {kind}"
-    assert "ZCode (standard roles" in skill
-    assert "experimental UI roles are pi-only" in skill
+    assert "The only worker executor is `pi`" in skill
+    assert "the experimental UI roles are pi-only" in skill
+    assert "executors/zcode.md" not in skill
     ui = (SKILL / "experimental" / "ui.md").read_text(encoding="utf-8")
     assert "within the calling lead pane's run directory" in ui
 

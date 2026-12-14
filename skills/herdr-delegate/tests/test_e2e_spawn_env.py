@@ -14,7 +14,7 @@ The docstring of each test names the legacy ``run_case`` it replaces:
 The remaining legacy cases live in ``test_skill_contracts.py`` (hygiene and
 skill paths) and ``tests/test_skill_frontmatter.py`` (cross-skill frontmatter).
 The ``test_pyfake_*`` tests at the end pin the fake CLI contract those ports and
-the future ask/gates/zcode ports rely on.
+the future ask/gates ports rely on.
 """
 
 from __future__ import annotations
@@ -94,12 +94,8 @@ def tab_workspaces(env: HdEnv) -> list[str]:
     return workspaces
 
 
-@pytest.mark.parametrize("harness", ["pi", "codex", "zcode"])
-def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv, harness: str) -> None:
-    if harness == "zcode":
-        from test_e2e_zcode import zcode_setup
-
-        zcode_setup(hd_env)
+def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv) -> None:
+    harness = "pi"
     created = hd_env.hd("wt", "create", "feat-a")
     assert created.returncode == 0, created.output
     root = Path(created.output.strip())
@@ -126,32 +122,19 @@ def test_worktree_spawn_tab_and_split_env(hd_env: HdEnv, harness: str) -> None:
     for pane in ("p1", "p2"):
         recorded = json.loads((hd_env.fake / "panes" / pane / "env.json").read_text())
         assert recorded == dict(item.split("=", 1) for item in expected)
-    if harness == "codex":
-        rollout = hd_env.root / "rollout.jsonl"
-        rollout.write_text('{"type":"session_meta","payload":{"id":"test"}}\n')
-        hd_env.run_entry("role").with_name("w1.rollout").write_text(str(rollout))
     assert hd_env.hd("stop", "w1").returncode == 0
     resumed = hd_env.hd("resume", "w1")
     assert resumed.returncode == 0, resumed.output
     assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
     assert hd_env.hd("stop", "w1").returncode == 0
-    if harness == "pi":
-        splits_before = len(hd_env.calls_matching("pane", "split"))
-        refused = hd_env.hd("resume", "w1", "--cwd", str(sub))
-        assert refused.returncode == 1, refused.output
-        assert "pi --session pins the original cwd" in refused.output
-        assert len(hd_env.calls_matching("pane", "split")) == splits_before
-        resumed = hd_env.hd("resume", "w1", "--cwd", str(root))
-        assert resumed.returncode == 0, resumed.output
-        assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
-    else:
-        resumed = hd_env.hd("resume", "w1", "--cwd", str(sub))
-        assert resumed.returncode == 0, resumed.output
-        assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
-        assert hd_env.hd("stop", "w1").returncode == 0
-        resumed = hd_env.hd("resume", "w1", "--cwd", str(hd_env.repo))
-        assert resumed.returncode == 0, resumed.output
-        assert_env(hd_env.calls_matching("pane", "split")[-1], [])
+    splits_before = len(hd_env.calls_matching("pane", "split"))
+    refused = hd_env.hd("resume", "w1", "--cwd", str(sub))
+    assert refused.returncode == 1, refused.output
+    assert "pi --session pins the original cwd" in refused.output
+    assert len(hd_env.calls_matching("pane", "split")) == splits_before
+    resumed = hd_env.hd("resume", "w1", "--cwd", str(root))
+    assert resumed.returncode == 0, resumed.output
+    assert_env(hd_env.calls_matching("pane", "split")[-1], expected)
 
 
 # --- test_env.sh -----------------------------------------------------------
@@ -358,7 +341,7 @@ def test_spawn_slot_model(hd_env: HdEnv) -> None:
     assert "--model prov/m1" in hd_env.start_args("s1")
 
 
-def test_spawn_slot_harness(hd_env: HdEnv) -> None:
+def test_spawn_slot_harness_retired_refused(hd_env: HdEnv) -> None:
     """run_case spawn_slot_harness (test_spawn.sh)."""
     hd_env.write_config(
         {
@@ -367,9 +350,9 @@ def test_spawn_slot_harness(hd_env: HdEnv) -> None:
         }
     )
     result = hd_env.hd("spawn", "w1", "worker")
-    assert result.returncode == 0, result.output
-    assert "--kind codex" in hd_env.start_args("w1")
-    assert "-m gpt-x" in hd_env.start_args("w1")
+    assert result.returncode == 1, result.output
+    assert '"pi"' in result.output
+    assert hd_env.pane_calls() == 0
 
 
 def test_spawn_custom_slot(hd_env: HdEnv) -> None:
@@ -421,34 +404,6 @@ def test_spawn_slot_default_role(hd_env: HdEnv) -> None:
     scout = hd_env.hd("spawn", "s", "scout")
     assert scout.returncode == 0, scout.output
     assert f"--append-system-prompt {SKILL / 'roles' / 'scout.md'}" in hd_env.start_args("s")
-
-
-def test_spawn_codex_role_refused(hd_env: HdEnv) -> None:
-    """run_case spawn_codex_role_refused (test_spawn.sh)."""
-    hd_env.write_config(
-        {
-            "default": {"harness": "pi", "model": "prov/m1"},
-            "slots": {"sk": {"role": "sidekick", "harness": "codex", "model": "gpt-x"}},
-        }
-    )
-    result = hd_env.hd("spawn", "x", "sk")
-    assert result.returncode == 1
-    assert "scout, reviewer or worker" in result.output
-    assert_no_pane_calls(hd_env)
-
-
-def test_spawn_fallback_codex_role_refused(hd_env: HdEnv) -> None:
-    """run_case spawn_fallback_codex_role_refused (test_spawn.sh)."""
-    hd_env.write_config(
-        {
-            "default": {"harness": "pi", "model": "prov/m1"},
-            "slots": {"sidekick": {"fallback": [{"harness": "codex"}]}},
-        }
-    )
-    result = hd_env.hd("spawn", "x", "sidekick")
-    assert result.returncode == 1
-    assert "scout, reviewer or worker" in result.output
-    assert_no_pane_calls(hd_env)
 
 
 def test_spawn_fallback_model_refused(hd_env: HdEnv) -> None:
@@ -537,26 +492,6 @@ def test_spawn_tilde_extension(hd_env: HdEnv) -> None:
     result = hd_env.hd("spawn", "w1", "worker")
     assert result.returncode == 0, result.output
     assert f"-e {hd_env.home}/x.ts" in hd_env.start_args("w1")
-
-
-def test_spawn_codex_thinking_max(hd_env: HdEnv) -> None:
-    """run_case spawn_codex_thinking_max (test_spawn.sh)."""
-    hd_env.write_config({"default": {"harness": "codex", "model": "gpt-x", "thinking": "max"}})
-    result = hd_env.hd("spawn", "w1", "worker")
-    assert result.returncode == 0, result.output
-    assert 'model_reasoning_effort="xhigh"' in hd_env.start_args("w1")
-
-
-def test_spawn_codex_thinking_default(hd_env: HdEnv) -> None:
-    """run_case spawn_codex_thinking_default (test_spawn.sh)."""
-    hd_env.write_config({"default": {"harness": "codex", "model": "gpt-x", "thinking": "low"}})
-    first = hd_env.hd("spawn", "w1", "worker")
-    assert first.returncode == 0, first.output
-    assert 'model_reasoning_effort="low"' in hd_env.start_args("w1")
-    hd_env.write_config({"default": {"harness": "codex", "model": "gpt-x"}})
-    second = hd_env.hd("spawn", "w2", "worker")
-    assert second.returncode == 0, second.output
-    assert "model_reasoning_effort" not in hd_env.start_args("w2")
 
 
 def test_spawn_records(hd_env: HdEnv) -> None:
@@ -697,13 +632,6 @@ def test_spawn_advisor_pi_without_extensions(hd_env: HdEnv) -> None:
     assert "-e /" not in args
 
 
-def test_spawn_advisor_codex_refused(hd_env: HdEnv) -> None:
-    configure_advisor(hd_env)
-    refused = hd_env.hd("spawn", "adv", "advisor", "--agent", "codex", "--model", "gpt-x")
-    assert refused.returncode == 1
-    assert "scout, reviewer or worker only" in refused.output
-
-
 def test_spawn_missing_cwd(hd_env: HdEnv) -> None:
     """run_case spawn_missing_cwd (test_spawn.sh)."""
     missing = hd_env.repo / "missing"
@@ -731,42 +659,6 @@ def test_spawn_md5_fallback(hd_env: HdEnv) -> None:
     assert result.returncode == 0, result.output
     assert (hd_env.fake / "agents" / "w1-379c").is_dir()
     assert (hd_env.fake / "agents" / target("w1")).is_dir()
-
-
-def test_spawn_codex_roles(hd_env: HdEnv) -> None:
-    """run_case spawn_codex_roles (test_spawn.sh)."""
-    scout = hd_env.hd(
-        "spawn", "sc", "scout", "--agent", "codex", "--model", "gpt-x", "--thinking", "low"
-    )
-    assert scout.returncode == 0, scout.output
-    scout_args = hd_env.start_args("sc")
-    assert "--kind codex" in scout_args
-    assert "-s workspace-write" in scout_args
-    assert 'model_reasoning_effort="low"' in scout_args
-
-    worker = hd_env.hd("spawn", "w1", "worker", "--agent", "codex", "--model", "gpt-x")
-    assert worker.returncode == 0, worker.output
-    worker_args = hd_env.start_args("w1")
-    assert "-s danger-full-access" in worker_args
-    assert "workspace-write" not in worker_args
-    assert "# Role: worker" in worker_args
-
-    refused = hd_env.hd("spawn", "sk", "sidekick", "--agent", "codex")
-    assert refused.returncode == 1
-    assert "scout, reviewer or worker only" in refused.output
-
-
-def test_spawn_codex_reviewer(hd_env: HdEnv) -> None:
-    """run_case spawn_codex_reviewer (test_spawn.sh)."""
-    reviewer = hd_env.hd("spawn", "rv", "reviewer", "--agent", "codex", "--model", "gpt-x")
-    assert reviewer.returncode == 0, reviewer.output
-    reviewer_args = hd_env.start_args("rv")
-    assert "--kind codex" in reviewer_args
-    assert "-s workspace-write" in reviewer_args
-
-    refused = hd_env.hd("spawn", "sk", "sidekick", "--agent", "codex", "--model", "gpt-x")
-    assert refused.returncode == 1
-    assert "scout, reviewer or worker only" in refused.output
 
 
 def test_spawn_slot_suffix_in_spawn_and_ls(hd_env: HdEnv) -> None:
@@ -1446,3 +1338,120 @@ def test_run_output_is_merged(hd_env: HdEnv) -> None:
     assert run.returncode == 1
     assert run.output.startswith("hd: ")
     assert "Traceback" not in run.output
+
+
+def test_spawn_pi_slot_with_unused_retired_slot(hd_env: HdEnv) -> None:
+    hd_env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {"old": {"harness": "zcode", "model": "prov/m9"}},
+        }
+    )
+    result = hd_env.hd("spawn", "w1", "worker")
+    assert result.returncode == 0, result.output
+    assert "--kind pi" in hd_env.start_args("w1")
+
+
+def test_spawn_agent_pi_overrides_retired_default(hd_env: HdEnv) -> None:
+    write_pi_models(hd_env, "prov m1\nprov m2\n")
+    hd_env.write_config(
+        {
+            "default": {
+                "harness": "codex",
+                "model": "gpt-x",
+                "fallback": [{"model": "prov/m2"}],
+            }
+        }
+    )
+    result = hd_env.hd("spawn", "w1", "worker", "--agent", "pi", "--model", "prov/m1")
+    assert result.returncode == 0, result.output
+    assert "--kind pi" in hd_env.start_args("w1")
+    assert "--model prov/m1" in hd_env.start_args("w1")
+
+
+@pytest.mark.parametrize("agent", ["codex", "zcode"])
+def test_spawn_retired_agent_refused_without_state(hd_env: HdEnv, agent: str) -> None:
+    result = hd_env.hd("spawn", "w1", "worker", "--agent", agent, "--model", "prov/m1")
+    assert result.returncode == 1, result.output
+    assert '"pi"' in result.output
+    assert "pi-only" in result.output
+    assert hd_env.pane_calls() == 0
+    assert list(hd_env.run_dir.glob("w1.*")) == []
+
+
+def test_spawn_retired_slot_and_fallback_refused_without_state(hd_env: HdEnv) -> None:
+    hd_env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {"worker": {"harness": "zcode", "model": "prov/m2"}},
+        }
+    )
+    refused = hd_env.hd("spawn", "w1", "worker")
+    assert refused.returncode == 1, refused.output
+    assert '"pi"' in refused.output
+    assert hd_env.pane_calls() == 0
+    assert list(hd_env.run_dir.glob("w1.*")) == []
+
+    hd_env.write_config(
+        {
+            "default": {
+                "harness": "pi",
+                "model": "prov/m1",
+                "fallback": [{"harness": "codex", "model": "gpt-x"}],
+            }
+        }
+    )
+    refused = hd_env.hd("spawn", "w2", "worker")
+    assert refused.returncode == 1, refused.output
+    assert '"pi"' in refused.output
+    assert hd_env.pane_calls() == 0
+    assert list(hd_env.run_dir.glob("w2.*")) == []
+
+
+@pytest.mark.parametrize(("name", "agent"), [("old1", "codex"), ("old2", "zcode")])
+def test_resume_retired_agent_refused_state_unchanged(hd_env: HdEnv, name: str, agent: str) -> None:
+    spawned = hd_env.hd("spawn", name, "worker")
+    assert spawned.returncode == 0, spawned.output
+    assert hd_env.hd("stop", name).returncode == 0
+    agent_file = hd_env.run_dir / f"{name}.agent"
+    agent_file.write_text(agent + "\n", encoding="utf-8")
+    before = {
+        path.name: path.read_bytes()
+        for path in sorted(hd_env.run_dir.glob(f"{name}.*"))
+        if path.is_file()
+    }
+    assert before[f"{name}.agent"] == (agent + "\n").encode()
+    refused = hd_env.hd("resume", name)
+    assert refused.returncode == 1, refused.output
+    assert '"pi"' in refused.output
+    after = {
+        path.name: path.read_bytes()
+        for path in sorted(hd_env.run_dir.glob(f"{name}.*"))
+        if path.is_file()
+    }
+    assert after == before
+
+
+def test_spawn_designer_linked_worktree_and_pi_fallback_chain(hd_env: HdEnv) -> None:
+    write_pi_models(hd_env, "prov m1\nprov m2\nprov strong\n")
+    hd_env.write_config(
+        {
+            "default": {
+                "harness": "pi",
+                "model": "prov/m1",
+                "fallback": [{"model": "prov/m2"}],
+            },
+            "slots": {
+                "des": {"role": "designer", "harness": "pi", "model": "prov/strong"},
+            },
+        }
+    )
+    created = hd_env.hd("wt", "create", "ui-wt")
+    assert created.returncode == 0, created.output
+    designer = hd_env.hd("spawn", "d1", "des", "--wt", "ui-wt")
+    assert designer.returncode == 0, designer.output
+    assert "--kind pi" in hd_env.start_args("d1")
+    worker = hd_env.hd("spawn", "w2", "worker")
+    assert worker.returncode == 0, worker.output
+    assert "--kind pi" in hd_env.start_args("w2")
+    assert "--model prov/m1" in hd_env.start_args("w2")

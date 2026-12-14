@@ -6,7 +6,6 @@ import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import hdlib.reply as reply
 import pytest
@@ -125,7 +124,7 @@ def test_compact_hook_is_silent_without_a_roster(tmp_path: Path, shell: str, bod
     assert result.stderr == ""
 
 
-@pytest.mark.parametrize("name", ["hd", "zcode-hook", "zcode-launch"])
+@pytest.mark.parametrize("name", ["hd"])
 def test_entrypoints_are_executable_python_shims(name: str) -> None:
     path = SKILL / name
     assert path.read_text(encoding="utf-8").splitlines()[0] == "#!/usr/bin/env python3"
@@ -194,41 +193,6 @@ def test_a_copied_skill_uses_its_own_hdlib_and_roles(tmp_path: Path, mode: str) 
     assert f"no role file: {copy / 'roles' / 'nosuchrole.md'}" in spawn.stderr
     assert "Traceback" not in spawn.stderr
 
-    launch = _run([str(entry / "zcode-launch")], cwd=work)
-    assert launch.returncode == 1
-    assert "zcode-launch: missing state directory" in launch.stderr
-    assert "Traceback" not in launch.stderr
-
-
-def test_zcode_hook_runs_from_a_copied_skill(tmp_path: Path) -> None:
-    copy = _copied_skill(tmp_path)
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    (state_dir / "context.md").write_text("PRIVATE CONTEXT\n", encoding="utf-8")
-    result = _run(
-        [str(copy / "zcode-hook"), str(state_dir)],
-        cwd=tmp_path,
-        input_text=json.dumps({"hookEventName": "SessionStart", "sessionId": "s1"}),
-    )
-    assert result.returncode == 0
-    payload: Any = json.loads(result.stdout)
-    assert "PRIVATE CONTEXT" in payload["hookSpecificOutput"]["additionalContext"]
-    assert "s1" in (state_dir / "events.jsonl").read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("name", "message"),
-    [
-        ("zcode-hook", "zcode-hook: invalid hook input"),
-        ("zcode-launch", "zcode-launch: missing state directory"),
-    ],
-)
-def test_zcode_entrypoints_return_failure_status(tmp_path: Path, name: str, message: str) -> None:
-    result = _run([str(SKILL / name)], cwd=tmp_path)
-    assert result.returncode == 1
-    assert message in result.stderr
-    assert "Traceback" not in result.stderr
-
 
 PI_MESSAGE = {
     "type": "message",
@@ -237,11 +201,6 @@ PI_MESSAGE = {
         "content": [{"type": "text", "text": "done"}],
         "stopReason": "stop",
     },
-}
-
-CODEX_MESSAGE = {
-    "type": "event_msg",
-    "payload": {"type": "task_complete", "last_agent_message": "done"},
 }
 
 
@@ -255,18 +214,13 @@ def test_reply_ignores_valid_non_object_session_entries() -> None:
         "true",
         "",
     ]
-    assert reply.reply_text(entries, "pi") == "done"
-    assert reply.provider_error(entries, "pi") == ""
-    codex = [json.dumps(CODEX_MESSAGE), "null", "[]", '"note"', "42", "true"]
-    assert reply.reply_text(codex, "codex") == "done"
-    assert reply.provider_error(codex, "codex") == ""
+    assert reply.reply_text(entries) == "done"
+    assert reply.provider_error(entries) == ""
 
 
 def test_reply_rejects_malformed_session_entries() -> None:
     for entries in (['{"broken"'], [json.dumps(PI_MESSAGE), "{broken"]):
         with pytest.raises(HdError, match="invalid session entry"):
-            reply.reply_text(entries, "pi")
+            reply.reply_text(entries)
         with pytest.raises(HdError, match="invalid session entry"):
-            reply.provider_error(entries, "pi")
-    with pytest.raises(HdError, match="invalid session entry"):
-        reply.reply_text(["not json"], "codex")
+            reply.provider_error(entries)

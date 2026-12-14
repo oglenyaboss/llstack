@@ -29,7 +29,6 @@ import pytest
 from conftest import pid_alive
 from hdlib.errors import HdError
 from hdlib.herdr import AgentWaitHandle, HerdrClient
-from hdlib.zcode_iface import NullZCodeAdapter, ZCodeAdapter
 
 VALID_BRIEF = """\
 Goal: add two observable behaviors.
@@ -406,11 +405,11 @@ def setup_agent(
 
 
 def make_ask_call(paths: Paths, fake: FakeHerdr, *arguments: str) -> str:
-    return ask.cmd_ask(arguments, client_of(fake), NullZCodeAdapter())
+    return ask.cmd_ask(arguments, client_of(fake))
 
 
 def finish_agent(paths: Paths, fake: FakeHerdr, name: str = "w1") -> str:
-    return ask.finish(name, 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    return ask.finish(name, 600000, client=client_of(fake))
 
 
 def journal_events(paths: Paths) -> list[dict[str, Any]]:
@@ -1047,65 +1046,6 @@ def test_cmd_ask_dispatch_stderr_denied_closes_the_ask(paths: Paths, fake: FakeH
     assert state.exists("w1", "ask-end")
 
 
-class DispatchZCode:
-    def __init__(self, verdict: str = "", error: str = "") -> None:
-        self.verdict = verdict
-        self.error = error
-        self.dispatches: list[tuple[str, str, int, str, bool]] = []
-        self.waits: list[tuple[str, int]] = []
-
-    def in_flight(self, name: str) -> bool:
-        return False
-
-    def dispatch_prompt(
-        self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
-    ) -> str:
-        self.dispatches.append((name, message, timeout_ms, tag, no_wait))
-        if self.error:
-            raise HdError(self.error)
-        return self.verdict
-
-    def wait_turn(self, name: str, timeout_ms: int) -> str:
-        self.waits.append((name, timeout_ms))
-        return "completed"
-
-    def ctx(self, name: str) -> str:
-        return ""
-
-
-def setup_zcode_agent(paths: Paths, fake: FakeHerdr, name: str = "z1") -> Path:
-    session = setup_agent(paths, fake, name)
-    state.write_kind(name, "zcode")
-    zdir = paths.run_dir / f"{name}.zcode"
-    zdir.mkdir(parents=True, exist_ok=True)
-    (zdir / "pane").write_text("p1\n", encoding="utf-8")
-    fake.agents["p1"] = Agent(status="idle", pane="p1", session=session)
-    return session
-
-
-def test_cmd_ask_zcode_returns_dispatch_verdict_without_a_second_wait(
-    paths: Paths, fake: FakeHerdr
-) -> None:
-    setup_zcode_agent(paths, fake)
-    zcode = DispatchZCode(verdict="timeout")
-    output = ask.cmd_ask(["z1", "Q", "--timeout", "5"], client_of(fake), cast(ZCodeAdapter, zcode))
-    assert len(zcode.dispatches) == 1
-    assert zcode.dispatches[0][2] == 5
-    assert zcode.waits == []
-    assert "STATUS: still_working" in output
-    assert state.exists("z1", "ask-start")
-    assert not state.exists("z1", "ask-end")
-
-
-def test_cmd_ask_zcode_dispatch_error_closes_the_ask(paths: Paths, fake: FakeHerdr) -> None:
-    setup_zcode_agent(paths, fake)
-    zcode = DispatchZCode(error="dispatch denied")
-    with pytest.raises(HdError, match="dispatch denied"):
-        ask.cmd_ask(["z1", "Q"], client_of(fake), cast(ZCodeAdapter, zcode))
-    assert len(zcode.dispatches) == 1
-    assert state.exists("z1", "ask-end")
-
-
 def test_finish_retries_once_then_switches_to_the_fallback_model(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1174,100 +1114,6 @@ def test_finish_retries_once_then_switches_to_the_fallback_model(
     assert events[-1]["provider_errors"] == ["earlier 503", "overloaded"]
 
 
-def _fallback_zcode_state(paths: Paths) -> tuple[Path, Path]:
-    paths.run_dir.mkdir(parents=True, exist_ok=True)
-    state.write_role("z1", "worker")
-    state.write_slot("z1", "worker")
-    state.write_kind("z1", "zcode")
-    state.write_model("z1", "prov/m1")
-    state.write_cwd("z1", str(paths.repo))
-    state.write_raw(
-        "z1",
-        "fallback",
-        '[{"harness":"zcode","model":"prov/m2","thinking":""}]\n',
-    )
-    out = paths.run_dir / "z1-01.md"
-    out.write_text("partial\n", encoding="utf-8")
-    state.write_out("z1", str(out))
-    state.write_mark("z1", "/sessions/z1.jsonl", 0)
-    log_dir = paths.run_dir / "z1.zcode" / "log"
-    log_dir.mkdir(parents=True)
-    (log_dir / "entry.log").write_text("old log\n", encoding="utf-8")
-    return out, log_dir
-
-
-def test_fallback_switch_moves_the_adapter_log_dir_and_rewrites_the_error(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    out, log_dir = _fallback_zcode_state(paths)
-    zcode = FakeZCode()
-    zcode.panes["z1"] = "p9"
-    zcode.log_dirs["z1"] = str(log_dir)
-    spawned: list[tuple[str, str, dict[str, Any]]] = []
-
-    def fake_spawn(name: str, slot: str, **kwargs: Any) -> str:
-        spawned.append((name, slot, kwargs))
-        return "spawned"
-
-    monkeypatch.setattr(spawn, "cmd_spawn", fake_spawn)
-    line = ask._fallback_switch(
-        "z1",
-        f"provider failed in {log_dir}",
-        client=client_of(fake),
-        zcode=cast(ZCodeAdapter, zcode),
-    )
-    moved = paths.run_dir / "z1.zcode-log-1"
-    assert not log_dir.exists()
-    assert (moved / "entry.log").read_text(encoding="utf-8") == "old log\n"
-    assert str(moved) in line
-    assert str(log_dir) not in line
-    assert state.read_tried("z1") == ["prov/m1"]
-    assert state.read_tried_errors("z1") == [f"provider failed in {moved}"]
-    assert json.loads(state.read_fallback("z1")) == []
-    assert state.read_out("z1") == str(out)
-    assert not state.exists("z1", "mark")
-    assert spawned[0][0:2] == ("z1", "worker")
-    assert spawned[0][2]["keep_ask_state"] is True
-    assert spawned[0][2]["model"] == "prov/m2"
-
-
-def test_fallback_switch_keeps_state_when_pane_close_fails(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    out, log_dir = _fallback_zcode_state(paths)
-    fake.pane_close_rc = 1
-    zcode = FakeZCode()
-    zcode.panes["z1"] = "p9"
-    zcode.log_dirs["z1"] = str(log_dir)
-    before = {
-        "fallback": state.read_fallback("z1"),
-        "out": state.read_out("z1"),
-        "mark": state.read_mark("z1"),
-    }
-    spawned: list[str] = []
-
-    def fake_spawn(name: str, slot: str, **kwargs: Any) -> str:
-        spawned.append(name)
-        return "spawned"
-
-    monkeypatch.setattr(spawn, "cmd_spawn", fake_spawn)
-    with pytest.raises(HdError, match="pane close failed"):
-        ask._fallback_switch(
-            "z1",
-            f"provider failed in {log_dir}",
-            client=client_of(fake),
-            zcode=cast(ZCodeAdapter, zcode),
-        )
-    assert state.read_tried("z1") == []
-    assert state.read_tried_errors("z1") == []
-    assert state.read_fallback("z1") == before["fallback"]
-    assert state.read_out("z1") == before["out"]
-    assert state.read_mark("z1") == before["mark"]
-    assert (log_dir / "entry.log").read_text(encoding="utf-8") == "old log\n"
-    assert not (paths.run_dir / "z1.zcode-log-1").exists()
-    assert spawned == []
-
-
 def _claims_output(missing: int, wrong: int, found: int) -> str:
     lines: list[str] = []
     for index in range(missing):
@@ -1325,75 +1171,6 @@ def test_claims_autofix_skip_boundary(
         assert "--- autofix 2/2" not in output
 
 
-class FakeZCode:
-    def __init__(self) -> None:
-        self.settled: dict[str, str] = {}
-        self.exits: dict[str, str] = {}
-        self.replies: dict[str, str] = {}
-        self.panes: dict[str, str] = {}
-        self.log_dirs: dict[str, str] = {}
-
-    def settled_state(self, name: str) -> str:
-        return self.settled.get(name, "")
-
-    def exit_marker(self, name: str) -> str:
-        return self.exits.get(name, "")
-
-    def print_exit(self, name: str) -> str:
-        return "STATUS: tui_exited"
-
-    def reply_text(self, name: str) -> str:
-        return self.replies.get(name, "")
-
-    def provider_error(self, name: str) -> str:
-        return ""
-
-    def ctx(self, name: str) -> str:
-        return "7k"
-
-    def pane(self, name: str) -> str:
-        return self.panes.get(name, "")
-
-    def log_dir(self, name: str) -> str:
-        return self.log_dirs.get(name, "")
-
-
-class RetryingZCode(FakeZCode):
-    def __init__(self) -> None:
-        super().__init__()
-        self.tags: list[str] = []
-
-    def provider_error(self, name: str) -> str:
-        return "z-overloaded" if self.settled.get(name) == "failed" else ""
-
-    def dispatch_prompt(
-        self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
-    ) -> str:
-        self.tags.append(tag)
-        self.settled[name] = "completed"
-        self.replies[name] = "STATUS: done"
-        return "completed"
-
-
-def test_settle_ask_preserves_zcode_error_across_retry(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    setup_zcode_agent(paths, fake, "z1")
-    state.write_ask_start("z1", 100)
-    state.write_submit_ts("z1", 100)
-    state.write_turn_start("z1", 100)
-    zcode = RetryingZCode()
-    zcode.settled["z1"] = "failed"
-    adapter = cast(ZCodeAdapter, zcode)
-    monkeypatch.setattr(ask, "time", Clock(105))
-    output = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert "STATUS: done" in output
-    assert zcode.tags == ["retry"]
-    event = journal_events(paths)[-1]
-    assert event["provider_errors"] == ["z-overloaded"]
-    assert state.read_archived_provider_errors("z1") == ["z-overloaded"]
-
-
 def test_settle_ask_retries_an_empty_reply(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1404,10 +1181,10 @@ def test_settle_ask_retries_an_empty_reply(
     monkeypatch.setattr(ask, "REPLY_SETTLE_DELAYS_S", (0.0, 0.0))
     monkeypatch.setattr(time, "sleep", lambda seconds: slept.append(seconds))
     monkeypatch.setattr(
-        ask, "_reply_text", lambda name, client, zcode: next(replies, "done\nSTATUS: done")
+        ask, "_reply_text", lambda name, client: next(replies, "done\nSTATUS: done")
     )
-    monkeypatch.setattr(ask, "_provider_error", lambda name, client, zcode: "")
-    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    monkeypatch.setattr(ask, "_provider_error", lambda name, client: "")
+    result = ask.settle_ask("w1", 600000, client=client_of(fake))
     assert slept == [0.0]
     assert result.settled
     assert result.output.startswith("done\nSTATUS: done\nctx=")
@@ -1432,7 +1209,7 @@ def test_settle_ask_readonly_dirty_tree_checks_against_current_head(
     state.write_head("sc", start_head)
     state.write_base("sc", start_tree)
     state.write_scope("sc", ["src/a.txt"])
-    settled = ask.settle_ask("sc", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    settled = ask.settle_ask("sc", 600000, client=client_of(fake))
     assert state.read_lines("sc", "changed") == ["scratch.txt"]
     assert state.read_lines("sc", "outside") == ["scratch.txt"]
     assert "checked uncommitted files against current HEAD" in settled.output
@@ -1448,7 +1225,7 @@ def test_settle_ask_records_recovered_errors_and_timing(
     state.write_submit_ts("w1", 1700000000)
     state.write_turn_start("w1", 1700000000)
     monkeypatch.setattr(ask, "time", Clock(1700000060))
-    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    result = ask.settle_ask("w1", 600000, client=client_of(fake))
     assert result.settled
     assert "--- timing: model=60s gates=0s provider_errors=1" in result.output
     assert state.read_reply_ts("w1") == 1700000060
@@ -1632,7 +1409,7 @@ def test_settle_ask_model_time_is_idempotent_after_interrupted_gates(
 
     monkeypatch.setattr(verify, "run_check", interrupted_once)
     with pytest.raises(KeyboardInterrupt):
-        ask.finish("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+        ask.finish("w1", 600000, client=client_of(fake))
     result = finish_agent(paths, fake)
     assert "--- timing: model=5s gates=0s" in result
     assert state.read_model_s("w1") == 5
@@ -1654,7 +1431,7 @@ def test_settle_ask_does_not_duplicate_archived_errors_when_fallback_brief_missi
     state.write_out("w1", str(out_file))
     write_session(session, pi_error("first"), pi_error("second"))
     with pytest.raises(HdError, match="cannot read"):
-        ask.finish("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+        ask.finish("w1", 600000, client=client_of(fake))
     assert state.read_archived_provider_errors("w1") == []
 
     brief_file.write_text("do it\n", encoding="utf-8")
@@ -1679,34 +1456,6 @@ def test_settle_ask_does_not_duplicate_archived_errors_when_fallback_brief_missi
     assert journal_events(paths)[-1]["provider_errors"] == ["first", "second"]
 
 
-def test_settle_ask_uses_zcode_stop_timestamp_on_late_wait(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from hdlib.zcode import ZCodeExecutor
-
-    setup_zcode_agent(paths, fake, "z1")
-    zdir = paths.run_dir / "z1.zcode"
-    zdir.mkdir(parents=True, exist_ok=True)
-    (zdir / "settled").write_text("completed\n", encoding="utf-8")
-    (zdir / "turn").write_text("s1 t1\n", encoding="utf-8")
-    stop_event = {
-        "hookEventName": "Stop",
-        "sessionId": "s1",
-        "turnId": "t1",
-        "responseText": "STATUS: done",
-        "timestamp": iso_ts(105),
-    }
-    (zdir / "events.jsonl").write_text(json.dumps(stop_event) + "\n", encoding="utf-8")
-    state.write_ask_start("z1", 100)
-    state.write_submit_ts("z1", 100)
-    state.write_turn_start("z1", 100)
-    monkeypatch.setattr(ask, "time", Clock(160))
-    executor = ZCodeExecutor(client=client_of(fake))
-    result = ask.finish("z1", 600000, client=client_of(fake), zcode=executor)
-    assert "--- timing: model=5s gates=0s" in result
-    assert journal_events(paths)[-1]["reply_ts"] == 105
-
-
 def test_settle_ask_leaves_no_reply_unstamped(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1720,35 +1469,6 @@ def test_settle_ask_leaves_no_reply_unstamped(
     assert "--- timing:" not in result
     assert state.read_reply_ts("w1") is None
     assert journal_events(paths)[-1]["reply_ts"] is None
-
-
-def test_settle_ask_handles_zcode_terminal_states(paths: Paths, fake: FakeHerdr) -> None:
-    zcode = FakeZCode()
-    adapter = cast(ZCodeAdapter, zcode)
-    paths.run_dir.mkdir(parents=True, exist_ok=True)
-    state.write_role("z1", "worker")
-    state.write_slot("z1", "worker")
-    state.write_kind("z1", "zcode")
-    state.write_cwd("z1", str(paths.repo))
-    state.write_raw("z1", "fallback", "[]\n")
-    zcode.settled["z1"] = "cancelled"
-    cancelled = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert cancelled.startswith("STATUS: cancelled")
-    state.remove("z1", "ask-end")
-    marker = paths.run_dir / "z1.exit"
-    marker.write_text("1\n", encoding="utf-8")
-    zcode.settled["z1"] = "running"
-    zcode.exits["z1"] = str(marker)
-    exited = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert exited == "STATUS: tui_exited"
-    state.remove("z1", "ask-end")
-    zcode.settled["z1"] = "completed"
-    zcode.exits.pop("z1")
-    zcode.replies["z1"] = "done\nSTATUS: done"
-    completed = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert "done" in completed
-    assert "ctx=7k" in completed
-    assert state.exists("z1", "ask-end")
 
 
 def test_needs_decision_claims_sends_one_autofix_round(paths: Paths, fake: FakeHerdr) -> None:
@@ -1843,7 +1563,7 @@ def test_settle_ask_does_not_journal_after_cancellation_during_gates(
     monkeypatch.setattr(gates, "run_concurrent", cancel)
     try:
         with pytest.raises(SystemExit) as raised:
-            ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+            ask.settle_ask("w1", 600000, client=client_of(fake))
         assert raised.value.code == 130
     finally:
         verify.end_cancellation()
@@ -1917,7 +1637,6 @@ def test_cmd_wait_runs_the_batch_concurrently_and_settles_in_order(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
         handles: Any = None,
         cancelled: Any = None,
     ) -> str:
@@ -1927,7 +1646,7 @@ def test_cmd_wait_runs_the_batch_concurrently_and_settles_in_order(
         return "timeout"
 
     monkeypatch.setattr(wait, "_wait_state", blocked)
-    output = wait.cmd_wait(["a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["a", "b"], client_of(fake))
     assert sorted(seen) == ["a", "b"]
     assert output.index("=== a ===") < output.index("=== b ===")
     assert output.count("STATUS: still_working") == 2
@@ -1970,7 +1689,6 @@ def test_cmd_wait_any_settles_the_first_finish_and_cancels_pending(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
         handles: Any,
         cancelled: threading.Event,
     ) -> str:
@@ -1984,7 +1702,7 @@ def test_cmd_wait_any_settles_the_first_finish_and_cancels_pending(
         return "ready"
 
     monkeypatch.setattr(wait, "_wait_state", wait_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert output.startswith("=== b ===\n")
     assert "ready b\nSTATUS: done" in output
     assert output.endswith("--- still_working: a")
@@ -2030,7 +1748,6 @@ def test_cmd_wait_any_ignores_a_timeout_while_another_agent_runs(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
         handles: Any,
         cancelled: threading.Event,
     ) -> str:
@@ -2044,7 +1761,7 @@ def test_cmd_wait_any_ignores_a_timeout_while_another_agent_runs(
         return "ready"
 
     monkeypatch.setattr(wait, "_wait_state", wait_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert cancelled_names == []
     assert output.startswith("=== b ===\n")
     assert output.endswith("--- still_working: a")
@@ -2061,14 +1778,13 @@ def test_cmd_wait_any_falls_back_to_the_batch_verdict(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
         handles: Any,
         cancelled: threading.Event,
     ) -> str:
         return "timeout"
 
     monkeypatch.setattr(wait, "_wait_state", timeout_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert output.count("=== a ===") == 1
     assert output.count("=== b ===") == 1
     assert output.count("STATUS: still_working") == 2
@@ -2085,15 +1801,13 @@ def test_cmd_wait_any_with_one_name_delegates_to_wait_one(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
     ) -> str:
         seen.append((name, timeout))
         return f"single {name}"
 
     monkeypatch.setattr(wait, "wait_one", fake_wait_one)
     client = cast(HerdrClient, object())
-    zcode = NullZCodeAdapter()
-    assert wait.cmd_wait(["--any", "a", "--timeout", "1000"], client, zcode) == "single a"
+    assert wait.cmd_wait(["--any", "a", "--timeout", "1000"], client) == "single a"
     assert seen == [("a", 1000)]
 
 
@@ -2111,7 +1825,6 @@ def test_cmd_wait_any_preserves_a_ready_race_during_cancellation(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
         handles: Any,
         cancelled: threading.Event,
     ) -> str:
@@ -2123,7 +1836,7 @@ def test_cmd_wait_any_preserves_a_ready_race_during_cancellation(
         return "ready"
 
     monkeypatch.setattr(wait, "_wait_state", wait_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert "=== a ===" in output
     assert "=== b ===" in output
     assert "--- still_working:" not in output
@@ -2142,7 +1855,6 @@ def test_cmd_wait_any_keeps_an_autofix_timeout_winner_in_still_working_footer(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
         handles: Any,
         cancelled: threading.Event,
         stop: dict[str, int],
@@ -2155,13 +1867,12 @@ def test_cmd_wait_any_keeps_an_autofix_timeout_winner_in_still_working_footer(
         timeout: int,
         *,
         client: HerdrClient,
-        zcode: Any,
     ) -> str:
         return "STATUS: still_working\nctx=10k elapsed=1s\na was sent an autofix round"
 
     monkeypatch.setattr(wait, "_wait_phase", wait_phase)
     monkeypatch.setattr(wait, "finish", fake_finish)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert "=== a ===" in output
     assert output.endswith("--- still_working: a b")
 
@@ -2174,7 +1885,7 @@ def test_cmd_wait_isolates_a_broken_agent_and_returns_one(
     broken.unlink()
     write_session(healthy, pi_reply("healthy b\nSTATUS: done"))
     with pytest.raises(SystemExit) as raised:
-        wait.cmd_wait(["a", "b"], client_of(fake), NullZCodeAdapter())
+        wait.cmd_wait(["a", "b"], client_of(fake))
     assert raised.value.code == 1
     captured = capsys.readouterr()
     assert "=== a ===" in captured.out
@@ -2194,7 +1905,7 @@ def test_cmd_wait_isolates_a_non_hd_error_and_settles_the_next_agent(
     state.write_cwd("a", str(paths.tmp / "deleted-cwd"))
     state.write_check("a", "true")
     with pytest.raises(SystemExit) as raised:
-        wait.cmd_wait(["a", "b"], client_of(fake), NullZCodeAdapter())
+        wait.cmd_wait(["a", "b"], client_of(fake))
     assert raised.value.code == 1
     captured = capsys.readouterr()
     assert "=== a ===" in captured.out
@@ -2209,7 +1920,7 @@ def test_cmd_wait_isolates_a_non_hd_error_and_settles_the_next_agent(
 
 def test_cmd_wait_rejects_duplicate_agent_names(paths: Paths, fake: FakeHerdr) -> None:
     with pytest.raises(HdError, match="duplicate agent name in wait: a"):
-        wait.cmd_wait(["a", "a"], client_of(fake), NullZCodeAdapter())
+        wait.cmd_wait(["a", "a"], client_of(fake))
 
 
 SIGNAL_HERDR = """#!/usr/bin/env bash
@@ -2234,18 +1945,16 @@ WAIT_HELPER = """
 import sys
 from hdlib.herdr import SubprocessHerdr
 from hdlib.wait import cmd_wait
-from hdlib.zcode_iface import NullZCodeAdapter
 
-cmd_wait(sys.argv[1:], SubprocessHerdr(), NullZCodeAdapter())
+cmd_wait(sys.argv[1:], SubprocessHerdr())
 """
 
 SINGLE_WAIT_HELPER = """
 import sys
 from hdlib.herdr import SubprocessHerdr
 from hdlib.wait import cmd_wait
-from hdlib.zcode_iface import NullZCodeAdapter
 
-cmd_wait([sys.argv[1], "--timeout", "60000"], SubprocessHerdr(), NullZCodeAdapter())
+cmd_wait([sys.argv[1], "--timeout", "60000"], SubprocessHerdr())
 """
 
 
@@ -2363,25 +2072,6 @@ finally:
     wait._restore_handlers(previous)
 """
 
-ZCANCEL_HELPER = """
-import os
-import time
-from hdlib.herdr import SubprocessHerdr
-from hdlib.wait import cmd_wait
-
-class ZCode:
-    def has_pending_request(self, name):
-        return True
-
-    def wait_turn(self, name, timeout_ms):
-        with open(os.environ["ZCODE_MARKER"], "w") as handle:
-            handle.write("started")
-        time.sleep(timeout_ms / 1000.0)
-        return "timeout"
-
-cmd_wait(["z1", "a", "--timeout", "30000"], SubprocessHerdr(), ZCode())
-"""
-
 
 def test_signal_handler_does_not_acquire_the_handle_lock(paths: Paths) -> None:
     environment = dict(os.environ)
@@ -2398,59 +2088,6 @@ def test_signal_handler_does_not_acquire_the_handle_lock(paths: Paths) -> None:
         pytest.fail("signal handler blocked on the handle registry lock")
     assert completed_process.returncode == 0, completed_process.stderr
     assert completed_process.stdout.strip() == "143"
-
-
-def test_sigterm_stops_a_parallel_zcode_waiter_and_a_herdr_child(
-    paths: Paths,
-) -> None:
-    paths.run_dir.mkdir(parents=True, exist_ok=True)
-    state.write_kind("z1", "zcode")
-    bin_dir = paths.tmp / "zcancel-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "herdr"
-    executable.write_text(SIGNAL_HERDR, encoding="utf-8")
-    executable.chmod(0o755)
-    pid_dir = paths.tmp / "zcancel-pids"
-    pid_dir.mkdir()
-    marker = paths.tmp / "zcode.started"
-    environment = dict(os.environ)
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + (
-        os.pathsep + existing if existing else ""
-    )
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
-    environment["PID_DIR"] = str(pid_dir)
-    environment["ZCODE_MARKER"] = str(marker)
-    process = subprocess.Popen(
-        [sys.executable, "-c", ZCANCEL_HELPER],
-        env=environment,
-        cwd=str(paths.repo),
-    )
-    try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if marker.exists() and any(pid_dir.iterdir()):
-                break
-            if process.poll() is not None:
-                pytest.fail(f"zcode wait helper exited early: {process.returncode}")
-            time.sleep(0.01)
-        assert marker.exists()
-        assert any(pid_dir.iterdir())
-        started = time.monotonic()
-        process.send_signal(signal.SIGTERM)
-        code = process.wait(timeout=3)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-    elapsed = time.monotonic() - started
-    assert code == 143
-    assert elapsed < 1.0
-    pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
-    deadline = time.monotonic() + 2
-    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert [pid for pid in pids if pid_alive(pid)] == []
 
 
 SETTLE_HERDR = """#!/usr/bin/env bash
@@ -2472,13 +2109,12 @@ import os
 import signal
 from hdlib.herdr import SubprocessHerdr
 from hdlib.wait import cmd_wait
-from hdlib.zcode_iface import NullZCodeAdapter
 
 code = 0
 signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 expected = {signum: signal.getsignal(signum) for signum in signals}
 try:
-    cmd_wait(["a", "b", "--timeout", "60000"], SubprocessHerdr(), NullZCodeAdapter())
+    cmd_wait(["a", "b", "--timeout", "60000"], SubprocessHerdr())
 except SystemExit as error:
     code = error.code if isinstance(error.code, int) else 1
 finally:
@@ -2668,11 +2304,10 @@ def test_cli_dispatches_ask_and_wait_to_the_default_implementations(
     cli.main(
         ["ask", "w1", "hi", "--no-wait"],
         client=client_of(fake),
-        zcode=NullZCodeAdapter(),
     )
     assert capsys.readouterr().out == "asked w1\n"
     assert state.exists("w1", "ask-start")
-    cli.main(["wait", "w1"], client=client_of(fake), zcode=NullZCodeAdapter())
+    cli.main(["wait", "w1"], client=client_of(fake))
     captured = capsys.readouterr()
     assert "done" in captured.out
     assert "ctx=" in captured.out

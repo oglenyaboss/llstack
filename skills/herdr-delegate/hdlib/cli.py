@@ -12,13 +12,11 @@ from . import inspect as inspector
 from . import spawn, wt
 from .errors import HdError
 from .herdr import HerdrClient, SubprocessHerdr
-from .zcode import ZCodeExecutor
-from .zcode_iface import ZCodeAdapter
 
 USAGE = (
     "\n".join(
         [
-            "hd spawn <name> <slot> [--agent pi|codex|zcode] [--cwd DIR | --wt NAME] [--model M]"
+            "hd spawn <name> <slot> [--agent pi] [--cwd DIR | --wt NAME] [--model M]"
             " [--thinking T] [--session FILE]",
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
             "hd wait [--any] <name...> [--timeout MS]",
@@ -43,7 +41,7 @@ USAGE = (
     + "\n"
 )
 
-CommandHandler = Callable[[Sequence[str], HerdrClient, ZCodeAdapter], str]
+CommandHandler = Callable[[Sequence[str], HerdrClient], str]
 
 SPAWN_FLAGS = ("--agent", "--cwd", "--wt", "--model", "--thinking", "--session")
 RESUME_FLAGS = ("--cwd", "--model", "--thinking")
@@ -72,7 +70,7 @@ def _flags(arguments: Sequence[str], allowed: Sequence[str]) -> dict[str, str]:
     return values
 
 
-def _spawn(arguments: Sequence[str], *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+def _spawn(arguments: Sequence[str], *, client: HerdrClient) -> str:
     if len(arguments) < 2 or not arguments[0] or not arguments[1]:
         usage()
     options = _flags(arguments[2:], SPAWN_FLAGS)
@@ -80,7 +78,6 @@ def _spawn(arguments: Sequence[str], *, client: HerdrClient, zcode: ZCodeAdapter
         arguments[0],
         arguments[1],
         client=client,
-        zcode=zcode,
         agent=options.get("agent"),
         cwd=options.get("cwd"),
         worktree=options.get("wt"),
@@ -90,14 +87,13 @@ def _spawn(arguments: Sequence[str], *, client: HerdrClient, zcode: ZCodeAdapter
     )
 
 
-def _resume(arguments: Sequence[str], *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
+def _resume(arguments: Sequence[str], *, client: HerdrClient) -> str:
     if not arguments or not arguments[0]:
         usage()
     options = _flags(arguments[1:], RESUME_FLAGS)
     return spawn.cmd_resume(
         arguments[0],
         client=client,
-        zcode=zcode,
         cwd=options.get("cwd"),
         model=options.get("model"),
         thinking=options.get("thinking"),
@@ -132,7 +128,6 @@ def dispatch(
     argv: Sequence[str],
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     ask: CommandHandler,
     wait: CommandHandler,
 ) -> str | subprocess.CompletedProcess[bytes]:
@@ -179,13 +174,13 @@ def dispatch(
             )
         usage()
     if command == "spawn":
-        return _spawn(arguments, client=client, zcode=zcode)
+        return _spawn(arguments, client=client)
     if command == "ask":
-        return ask(arguments, client, zcode)
+        return ask(arguments, client)
     if command == "wait":
-        return wait(arguments, client, zcode)
+        return wait(arguments, client)
     if command == "result":
-        return inspector.print_result(_one(arguments), client=client, zcode=zcode)
+        return inspector.print_result(_one(arguments), client=client)
     if command == "diff":
         if not arguments or not arguments[0]:
             usage()
@@ -195,9 +190,9 @@ def dispatch(
     if command == "ls":
         return inspector.cmd_ls(client=client)
     if command == "stop":
-        return spawn.cmd_stop(_one(arguments), client=client, zcode=zcode)
+        return spawn.cmd_stop(_one(arguments), client=client)
     if command == "resume":
-        return _resume(arguments, client=client, zcode=zcode)
+        return _resume(arguments, client=client)
     if command == "note":
         if len(arguments) < 2 or not arguments[0] or not arguments[1]:
             usage()
@@ -213,7 +208,6 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     client: HerdrClient | None = None,
-    zcode: ZCodeAdapter | None = None,
     ask: CommandHandler | None = None,
     wait: CommandHandler | None = None,
 ) -> None:
@@ -231,7 +225,6 @@ def main(
             if wait is None:
                 wait = wait_module.cmd_wait
         active_client = SubprocessHerdr() if client is None else client
-        active_zcode = ZCodeExecutor(client=active_client) if zcode is None else zcode
         if client is None:
             hd_env.require_herdr_env()
             pane = hd_env.pane_id()
@@ -243,7 +236,6 @@ def main(
         output = dispatch(
             arguments,
             client=active_client,
-            zcode=active_zcode,
             ask=ask,
             wait=wait,
         )

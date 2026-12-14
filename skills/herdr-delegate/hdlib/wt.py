@@ -599,7 +599,7 @@ def _probe(directory: Path, name: str, client: HerdrClient) -> str:
     saved = _read(directory / f"{name}.herdr-endpoint")
     if saved != endpoint():
         return "unknown"
-    pane = _read(directory / f"{name}.pane") or _read(directory / f"{name}.zcode" / "pane")
+    pane = _read(directory / f"{name}.pane")
     target = _read(directory / f"{name}.target")
     if not pane and not target:
         return "unknown"

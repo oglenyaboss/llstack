@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
@@ -231,10 +230,6 @@ def read_session(name: str) -> str:
     return read(name, "session")
 
 
-def read_rollout(name: str) -> str:
-    return read(name, "rollout")
-
-
 def read_concurrent(name: str) -> list[str]:
     return read_lines(name, "concurrent")
 
@@ -444,10 +439,6 @@ def write_session(name: str, session: str) -> None:
     write(name, "session", session)
 
 
-def write_rollout(name: str, rollout: str) -> None:
-    write(name, "rollout", rollout)
-
-
 def write_concurrent(name: str, names: Sequence[str]) -> None:
     if names:
         write_lines(name, "concurrent", names)
@@ -512,8 +503,6 @@ def tried_text(name: str) -> str:
 
 
 def agent_target(name: str) -> str:
-    if read_kind(name) == "zcode":
-        return read(name, "zcode/pane")
     return environment.target(name)
 
 
@@ -573,86 +562,19 @@ def _usage_digits(usage: Any, keys: Sequence[str]) -> int:
     return total
 
 
-def codex_session(name: str) -> str:
-    rollout = read_rollout(name)
-    if rollout and Path(rollout).is_file():
-        return rollout
-    out_file = path(name, "out")
-    agent_file = path(name, "agent")
-    if not out_file.is_file() or not agent_file.is_file():
-        return rollout
-    sessions = environment.home() / ".codex" / "sessions"
-    if not sessions.is_dir():
-        return rollout
-    threshold = agent_file.stat().st_mtime
-    needle = read_out(name)
-    for candidate in sorted(sessions.rglob("rollout-*.jsonl")):
-        try:
-            if candidate.stat().st_mtime <= threshold:
-                continue
-            content = candidate.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if not needle or needle in content:
-            write_rollout(name, str(candidate))
-            return str(candidate)
-    return rollout
-
-
 def agent_session(name: str, client: HerdrClient) -> str:
-    kind = read_kind(name)
-    if kind == "codex":
-        return codex_session(name)
-    if kind == "zcode":
-        return str(path(name, "zcode/events.jsonl"))
     value = json_field(
         client.agent_get(agent_target(name)), "result", "agent", "agent_session", "value"
     )
     return value if isinstance(value, str) else ""
 
 
-def _zcode_ctx(name: str) -> str:
-    database = path(name, "zcode/db/db.sqlite")
-    if not database.is_file():
-        return ""
-    try:
-        connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
-    except (OSError, sqlite3.Error):
-        return ""
-    try:
-        row = connection.execute(
-            "SELECT input_tokens / 1000 FROM model_usage"
-            " WHERE input_tokens > 0 ORDER BY started_at DESC, rowid DESC LIMIT 1"
-        ).fetchone()
-    except sqlite3.Error:
-        return ""
-    finally:
-        connection.close()
-    if row is None or not isinstance(row[0], int):
-        return ""
-    return f"{row[0]}k"
-
-
 def agent_ctx(name: str, client: HerdrClient) -> str:
-    kind = read_kind(name)
-    if kind == "zcode":
-        return _zcode_ctx(name)
     session = agent_session(name, client)
     if not session:
         return ""
     records = _json_lines(Path(session))
     for record in reversed(records):
-        if kind == "codex":
-            payload = record.get("payload")
-            if record.get("type") != "event_msg" or not isinstance(payload, dict):
-                continue
-            if payload.get("type") != "token_count":
-                continue
-            info = payload.get("info")
-            usage = info.get("last_token_usage") if isinstance(info, dict) else None
-            if usage is None:
-                continue
-            return f"{_usage_digits(usage, ('input_tokens',)) // 1000}k"
         message = record.get("message")
         if record.get("type") != "message" or not isinstance(message, dict):
             continue
