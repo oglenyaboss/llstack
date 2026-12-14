@@ -6,7 +6,8 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any, NoReturn
 from . import brief as briefs
 from . import config, gates, herdr, inspect, journal, locks, reply, spawn, state, verify, wt
 from . import env as environment
+from . import notify as notify_module
 from .errors import HdError
 from .herdr import HerdrClient, json_field
 from .locks import settle_lock
@@ -93,6 +95,244 @@ def _log_rejected(
             f"hd: warning: failed to record rejection in journal: {error}",
             file=sys.stderr,
         )
+
+
+NOTIFY_ASK_ID = "notify-ask-id"
+NOTIFY_GENERATION = "notify-generation"
+
+
+@dataclass(frozen=True)
+class NotifyIdentity:
+    ask_id: str
+    generation: int | None
+    pane: str = ""
+
+
+def _safe_notify_id(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._:-]", "-", value)[:128].strip("-._:")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"ask-{cleaned}"
+    return cleaned[:128]
+
+
+def _notify_session() -> str:
+    return environment.pane_id()
+
+
+def _generation_of(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
+def _notify_generation(session: str, *, bootstrap: bool) -> int | None:
+    try:
+        snapshot = notify_module.status(session)
+        generation = _generation_of(
+            snapshot.get("generation") if isinstance(snapshot, dict) else None
+        )
+        if generation is not None:
+            return generation
+        if not bootstrap:
+            return None
+        started = notify_module.start(session, expected_generation=0)
+        if started.get("accepted") is True:
+            return _generation_of(started.get("generation"))
+        snapshot = notify_module.status(session)
+        return _generation_of(snapshot.get("generation") if isinstance(snapshot, dict) else None)
+    except Exception:
+        return None
+
+
+def _notify_emit(event: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        result = notify_module.emit(event, delivery=False)
+    except Exception:
+        return None
+    if not isinstance(result, dict):
+        return None
+    if (
+        result.get("accepted") is True
+        and event.get("source") == "lead"
+        and event.get("kind") in ("progress", "close")
+    ):
+        snapshot = result.get("snapshot")
+        if isinstance(snapshot, Mapping):
+            try:
+                from . import delivery as delivery_module
+
+                adapter = delivery_module.create_delivery_adapter()
+                if adapter.enabled:
+                    handle = adapter.publish_progress(snapshot)
+                    handle.wait(10.0)
+            except Exception:
+                pass
+    return result
+
+
+def _notify_stored_generation(name: str) -> int | None:
+    value = state.read(name, NOTIFY_GENERATION)
+    return int(value) if value.strip().isdigit() and int(value) >= 1 else None
+
+
+def _notify_origin_generation(session: str, ask_id: str) -> int | None:
+    try:
+        snapshot = notify_module.status(session)
+    except Exception:
+        return None
+    asks = snapshot.get("asks") if isinstance(snapshot, dict) else None
+    if not isinstance(asks, list):
+        return None
+    for ask in asks:
+        if isinstance(ask, dict) and str(ask.get("ask_id") or "") == ask_id:
+            origin = ask.get("origin_generation")
+            if isinstance(origin, int) and not isinstance(origin, bool) and origin >= 1:
+                return origin
+    return None
+
+
+def notify_role_phase(name: str) -> str:
+    return "reviewing" if state.read_role(name) == "reviewer" else "working"
+
+
+def notify_wait_phase(name: str) -> str:
+    return "reviewing" if state.read_role(name) == "reviewer" else "waiting"
+
+
+def _notify_pane(name: str, client: HerdrClient | None, zcode: ZCodeAdapter | None) -> str:
+    pane = state.read(name, "pane")
+    if pane:
+        return _safe_notify_id(pane)
+    if client is None or zcode is None:
+        return ""
+    try:
+        return _safe_notify_id(_agent_pane(name, client, zcode))
+    except Exception:
+        return ""
+
+
+def _notify_target(name: str) -> str:
+    target = environment.target(name)
+    return _safe_notify_id(target) if target else ""
+
+
+def _notify_event(session: str, generation: int, kind: str, **extra: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "v": 1,
+        "session": session,
+        "generation": generation,
+        "id": uuid.uuid4().hex,
+        "source": "lead",
+        "kind": kind,
+    }
+    event.update(extra)
+    return event
+
+
+def capture_notify_identity(
+    name: str,
+    *,
+    client: HerdrClient | None = None,
+    zcode: ZCodeAdapter | None = None,
+) -> NotifyIdentity | None:
+    ask_id = state.read(name, NOTIFY_ASK_ID)
+    if not ask_id:
+        return None
+    return NotifyIdentity(
+        ask_id=ask_id,
+        generation=_notify_stored_generation(name),
+        pane=_notify_pane(name, client, zcode),
+    )
+
+
+def publish_notify_progress(
+    name: str,
+    phase: str | None = None,
+    *,
+    client: HerdrClient | None = None,
+    zcode: ZCodeAdapter | None = None,
+    notify_identity: NotifyIdentity | None = None,
+    rework_round: int | None = None,
+    rework_limit: int | None = None,
+) -> None:
+    session = _notify_session()
+    identity = notify_identity or capture_notify_identity(name, client=client, zcode=zcode)
+    if not session or identity is None:
+        return
+    for _attempt in range(2):
+        generation = _notify_generation(session, bootstrap=False)
+        if generation is None:
+            return
+        extra: dict[str, Any] = {
+            "ask_id": identity.ask_id,
+            "phase": phase or notify_role_phase(name),
+        }
+        pane = identity.pane or _notify_pane(name, client, zcode)
+        if pane:
+            extra["pane"] = pane
+        target = _notify_target(name)
+        if target:
+            extra["target"] = target
+        if rework_round is not None and rework_limit is not None:
+            extra["rework_round"] = rework_round
+            extra["rework_limit"] = rework_limit
+        result = _notify_emit(_notify_event(session, generation, "progress", **extra))
+        if (
+            result is None
+            or result.get("accepted") is True
+            or result.get("reason") != "stale_generation"
+        ):
+            return
+
+
+def publish_notify_close(
+    name: str,
+    *,
+    client: HerdrClient | None = None,
+    zcode: ZCodeAdapter | None = None,
+    notify_identity: NotifyIdentity | None,
+) -> None:
+    _ = client, zcode
+    session = _notify_session()
+    identity = notify_identity
+    if not session or identity is None:
+        return
+    for _attempt in range(2):
+        generation = (
+            _notify_origin_generation(session, identity.ask_id)
+            or identity.generation
+            or _notify_generation(session, bootstrap=False)
+        )
+        if generation is None:
+            return
+        result = _notify_emit(_notify_event(session, generation, "close", ask_id=identity.ask_id))
+        if (
+            result is None
+            or result.get("accepted") is True
+            or result.get("reason") != "stale_generation"
+        ):
+            return
+
+
+def begin_notify_ask(
+    name: str,
+    *,
+    client: HerdrClient,
+    zcode: ZCodeAdapter,
+) -> None:
+    session = _notify_session()
+    if not session:
+        return
+    ask_id = _safe_notify_id(f"ask-{uuid.uuid4().hex}-{name}")
+    state.write(name, NOTIFY_ASK_ID, ask_id)
+    generation = _notify_generation(session, bootstrap=True)
+    state.write(name, NOTIFY_GENERATION, str(generation or 0))
+    identity = NotifyIdentity(
+        ask_id=ask_id,
+        generation=generation,
+        pane=_notify_pane(name, client, zcode),
+    )
+    publish_notify_progress(name, client=client, zcode=zcode, notify_identity=identity)
 
 
 def _kind(name: str) -> str:
@@ -207,7 +447,15 @@ def still_working(
     *,
     client: HerdrClient,
     zcode: ZCodeAdapter,
+    notify_identity: NotifyIdentity | None = None,
 ) -> str:
+    publish_notify_progress(
+        name,
+        notify_wait_phase(name),
+        client=client,
+        zcode=zcode,
+        notify_identity=notify_identity,
+    )
     lines = [
         "STATUS: still_working",
         f"ctx={_ctx(name, client, zcode)} elapsed={_elapsed(name)}",
@@ -232,6 +480,12 @@ def _git(cwd: str | Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def _close_failed_dispatch(name: str, notify_identity: NotifyIdentity | None) -> None:
+    if notify_identity is None or state.read(name, NOTIFY_ASK_ID) == notify_identity.ask_id:
+        state.close_ask(name)
+    publish_notify_close(name, notify_identity=notify_identity)
+
+
 def _dispatch_prompt(
     name: str,
     message: str,
@@ -241,14 +495,16 @@ def _dispatch_prompt(
     *,
     client: HerdrClient,
     zcode: ZCodeAdapter,
+    notify_identity: NotifyIdentity | None = None,
 ) -> tuple[int, str]:
     if _kind(name) == "zcode":
+        identity = notify_identity or capture_notify_identity(name, client=client, zcode=zcode)
         try:
             return 0, zcode.dispatch_prompt(
                 name, message, timeout_ms=timeout, tag=tag, no_wait=no_wait
             )
         except HdError:
-            state.close_ask(name)
+            _close_failed_dispatch(name, identity)
             raise
     if no_wait:
         response = client.agent_prompt(
@@ -268,8 +524,10 @@ def _dispatch_prompt(
     return response.returncode, response.stdout + response.stderr
 
 
-def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
-    state.close_ask(name)
+def _dispatch_error(
+    name: str, output: str, code: int, notify_identity: NotifyIdentity | None = None
+) -> NoReturn:
+    _close_failed_dispatch(name, notify_identity)
     raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
 
 
@@ -571,6 +829,8 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     submitted = int(time.time())
     state.write_submit_ts(name, submitted)
     state.write_turn_start(name, submitted)
+    begin_notify_ask(name, client=client, zcode=zcode)
+    identity = capture_notify_identity(name, client=client, zcode=zcode)
     message = _ask_message(brief, str(out))
     code, result = _dispatch_prompt(
         name,
@@ -580,20 +840,46 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         no_wait,
         client=client,
         zcode=zcode,
+        notify_identity=identity,
     )
     if code != 0:
         if no_wait:
             if "timeout" in result or "agent_prompt_stalled" in result:
+                publish_notify_progress(
+                    name,
+                    notify_wait_phase(name),
+                    client=client,
+                    zcode=zcode,
+                    notify_identity=identity,
+                )
                 raise HdError(result.strip() or f"could not confirm start for {name} (exit {code})")
-            _dispatch_error(name, result, code)
+            _dispatch_error(name, result, code, notify_identity=identity)
         if "timeout" in result:
             return "\n".join(
-                [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
+                [
+                    *prefix,
+                    still_working(
+                        name,
+                        "has not finished",
+                        client=client,
+                        zcode=zcode,
+                        notify_identity=identity,
+                    ),
+                ]
             )
-        _dispatch_error(name, result, code)
+        _dispatch_error(name, result, code, notify_identity=identity)
     if _kind(name) == "zcode" and result == "timeout":
         return "\n".join(
-            [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
+            [
+                *prefix,
+                still_working(
+                    name,
+                    "has not finished",
+                    client=client,
+                    zcode=zcode,
+                    notify_identity=identity,
+                ),
+            ]
         )
     if no_wait:
         return "\n".join([*prefix, f"asked {name}"])
@@ -769,19 +1055,29 @@ def _answer_turn(
     *,
     client: HerdrClient,
     zcode: ZCodeAdapter,
+    notify_identity: NotifyIdentity | None = None,
 ) -> Settlement:
-    code, result = _dispatch_prompt(name, message, timeout, tag, False, client=client, zcode=zcode)
+    identity = notify_identity or capture_notify_identity(name, client=client, zcode=zcode)
+    code, result = _dispatch_prompt(
+        name, message, timeout, tag, False, client=client, zcode=zcode, notify_identity=identity
+    )
     if _kind(name) == "zcode":
         marker = zcode.exit_marker(name)
         if marker and Path(marker).is_file():
             return Settlement(zcode.print_exit(name), True)
         if code != 0 or result == "timeout":
-            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
+            return Settlement(
+                still_working(name, note, client=client, zcode=zcode, notify_identity=identity),
+                False,
+            )
     elif code != 0:
         if "timeout" in result:
-            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
-        _dispatch_error(name, result, code)
-    return settle_ask(name, timeout, client=client, zcode=zcode)
+            return Settlement(
+                still_working(name, note, client=client, zcode=zcode, notify_identity=identity),
+                False,
+            )
+        _dispatch_error(name, result, code, notify_identity=identity)
+    return settle_ask(name, timeout, client=client, zcode=zcode, notify_identity=identity)
 
 
 def _claims_block(claims: verify.Claims) -> str:
@@ -893,14 +1189,19 @@ def settle_ask(
     *,
     client: HerdrClient,
     zcode: ZCodeAdapter,
+    notify_identity: NotifyIdentity | None = None,
 ) -> Settlement:
     verify.raise_if_cancelled()
+    identity = notify_identity or capture_notify_identity(name, client=client, zcode=zcode)
     directory = environment.run_dir()
     kind = _kind(name)
     state_value = ""
     if kind == "zcode":
         state_value = zcode.settled_state(name)
         if state_value == "cancelled":
+            publish_notify_progress(
+                name, "working", client=client, zcode=zcode, notify_identity=identity
+            )
             return Settlement(
                 "STATUS: cancelled\n--- screen tail:\n" + _screen_tail(name, client, zcode),
                 True,
@@ -910,6 +1211,9 @@ def settle_ask(
             return Settlement(zcode.print_exit(name), True)
     status = "" if kind == "zcode" and state_value == "completed" else _agent_status(name, client)
     if status == "blocked":
+        publish_notify_progress(
+            name, "blocked", client=client, zcode=zcode, notify_identity=identity
+        )
         return Settlement(
             "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, client, zcode),
             True,
@@ -946,6 +1250,15 @@ def settle_ask(
                     state.append_archived_provider_errors(name, archived_errors)
                     _close_turn_model_time(name, failed_at)
                     state.write_turn_start(name, int(time.time()))
+                    if identity is not None:
+                        identity = NotifyIdentity(
+                            ask_id=identity.ask_id,
+                            generation=identity.generation,
+                            pane=_notify_pane(name, client, zcode),
+                        )
+                    publish_notify_progress(
+                        name, client=client, zcode=zcode, notify_identity=identity
+                    )
                     result = _answer_turn(
                         name,
                         message,
@@ -954,6 +1267,7 @@ def settle_ask(
                         "moved to a fallback model",
                         client=client,
                         zcode=zcode,
+                        notify_identity=identity,
                     )
                     return Settlement("\n".join([line, result.output]), result.settled)
             lines = [
@@ -1062,12 +1376,18 @@ def settle_ask(
                         else "STATUS: provider_error"
                     ),
                 )
+            publish_notify_progress(
+                name, "working", client=client, zcode=zcode, notify_identity=identity
+            )
             return Settlement("\n".join(lines), True)
         state.touch_retried(name)
         _close_turn_model_time(name, _error_ts(name, client, zcode))
         if kind == "zcode":
             state.append_archived_provider_errors(name, [reply.sanitize_provider_error(error)])
         state.write_turn_start(name, int(time.time()))
+        publish_notify_progress(
+            name, "reworking", client=client, zcode=zcode, notify_identity=identity
+        )
         return _answer_turn(
             name,
             "Previous turn died on a provider error"
@@ -1078,6 +1398,7 @@ def settle_ask(
             "was retried after a provider error",
             client=client,
             zcode=zcode,
+            notify_identity=identity,
         )
     archived_errors = state.read_archived_provider_errors(name)
     if text:
@@ -1103,6 +1424,7 @@ def settle_ask(
         if key != "HD_MAIN_ROOT" and not key.startswith("HD_WORKTREE_")
     }
     check_env.update(wt.worktree_env(cwd))
+    publish_notify_progress(name, "verifying", client=client, zcode=zcode, notify_identity=identity)
     gate_start = int(time.time())
     if check and role != "ui-critic":
         check_rc_value, check_out = verify.run_check(
@@ -1401,6 +1723,15 @@ def settle_ask(
         verify.raise_if_cancelled()
         rounds += 1
         state.write_autofix(name, rounds)
+        publish_notify_progress(
+            name,
+            "reworking",
+            client=client,
+            zcode=zcode,
+            notify_identity=identity,
+            rework_round=rounds,
+            rework_limit=AUTOFIX_LIMIT,
+        )
         claim_reasons: list[str] = []
         if bad and claims_autofix:
             claim_reasons.append(f"{bad} not found")
@@ -1441,7 +1772,14 @@ def settle_ask(
         state.remove(name, "reply-ts")
         state.write_turn_start(name, int(time.time()))
         code, dispatch_output = _dispatch_prompt(
-            name, message, timeout, "autofix", False, client=client, zcode=zcode
+            name,
+            message,
+            timeout,
+            "autofix",
+            False,
+            client=client,
+            zcode=zcode,
+            notify_identity=identity,
         )
         if kind == "zcode":
             marker = zcode.exit_marker(name)
@@ -1457,6 +1795,7 @@ def settle_ask(
                                 "was sent an autofix round",
                                 client=client,
                                 zcode=zcode,
+                                notify_identity=identity,
                             ),
                         ]
                     ),
@@ -1465,7 +1804,7 @@ def settle_ask(
             if code != 0:
                 sys.stdout.write(output + "\n")
                 sys.stdout.flush()
-                _dispatch_error(name, dispatch_output, code)
+                _dispatch_error(name, dispatch_output, code, notify_identity=identity)
         elif code != 0:
             if "timeout" in dispatch_output:
                 return Settlement(
@@ -1477,6 +1816,7 @@ def settle_ask(
                                 "was sent an autofix round",
                                 client=client,
                                 zcode=zcode,
+                                notify_identity=identity,
                             ),
                         ]
                     ),
@@ -1484,8 +1824,8 @@ def settle_ask(
                 )
             sys.stdout.write(output + "\n")
             sys.stdout.flush()
-            _dispatch_error(name, dispatch_output, code)
-        settled = settle_ask(name, timeout, client=client, zcode=zcode)
+            _dispatch_error(name, dispatch_output, code, notify_identity=identity)
+        settled = settle_ask(name, timeout, client=client, zcode=zcode, notify_identity=identity)
         return Settlement("\n".join([output, settled.output]), settled.settled)
 
     parts: list[str] = []
@@ -1550,6 +1890,13 @@ def settle_ask(
         if block:
             parts.append(block)
     verify.raise_if_cancelled()
+    publish_notify_progress(
+        name,
+        "needs_decision" if reply.reply_needs_decision(text) else "working",
+        client=client,
+        zcode=zcode,
+        notify_identity=identity,
+    )
     journal.journal_ask(
         name,
         claims,
@@ -1592,17 +1939,27 @@ def finish(
 ) -> str:
     directory = environment.run_dir()
     verify.raise_if_cancelled()
+    identity = capture_notify_identity(name, client=client, zcode=zcode)
     if in_finish:
-        return settle_ask(name, timeout, client=client, zcode=zcode).output
+        settled = settle_ask(name, timeout, client=client, zcode=zcode, notify_identity=identity)
+        verify.raise_if_cancelled()
+        if settled.settled and _agent_status(name, client) != "blocked":
+            publish_notify_close(name, client=client, zcode=zcode, notify_identity=identity)
+        return settled.output
     with settle_lock(directory, name):
         verify.raise_if_cancelled()
         if state.exists(name, "ask-end"):
             return inspect.print_result(name, client=client, zcode=zcode)
-        result = settle_ask(name, timeout, client=client, zcode=zcode)
+        result = settle_ask(name, timeout, client=client, zcode=zcode, notify_identity=identity)
         verify.raise_if_cancelled()
         if not result.settled:
             return result.output
         _write_review_done(name, client=client, zcode=zcode)
         if _agent_status(name, client) != "blocked":
             state.write_ask_end(name, int(time.time()))
+            publish_notify_close(name, client=client, zcode=zcode, notify_identity=identity)
+        else:
+            publish_notify_progress(
+                name, "blocked", client=client, zcode=zcode, notify_identity=identity
+            )
         return result.output

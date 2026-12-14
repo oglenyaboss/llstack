@@ -38,6 +38,7 @@ Link the chosen extensions from `<llstack dir>/harnesses/pi/extensions/` into `$
 | `astra-guidance.ts` | GPT-6.2 Astra only: colleague-style writing, removes pi's `Be concise` line, raises Codex `text.verbosity` from `low` to `medium` |
 | `sol-guidance.ts` | GPT Sol prompt rules: removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`, suppresses unsolicited "what I didn't touch" disclaimers and invented blockers while keeping real obstacle disclosure |
 | `herdr-on-compact.ts` | In Herdr lead sessions, re-injects the delegation protocol (`SKILL.md`) and the live `hd ls` roster after native or draft compactions; no-op in worker panes and outside `HERDR_ENV=1` |
+| `lead-notify.ts` | In interactive lead sessions, records handback (`done` / `needs_decision` / `blocked`) through `hd notify` and tracks attention/unread state; no-op in worker panes and non-tui modes. See step 6 |
 
 If a file with the same name already exists in `${PI_DIR}/extensions/`, show what it is and ask whether to move it to `${PI_DIR}/llstack-backup/` before linking.
 
@@ -63,3 +64,37 @@ Done when every touched JSON file parses with `python3 -m json.tool` and reads b
 
 - Global rules from [../../rules/AGENTS.md](../../rules/AGENTS.md) go into `${PI_DIR}/AGENTS.md` (handled by step 6 of the root `INSTALL.md`).
 - Provider credentials stay outside llstack: remind the user to run `pi auth login <provider>` or configure providers in `${PI_DIR}/models.json` if this is a fresh machine.
+
+## 6. Lead notifications (`lead-notify.ts` + `hd notify`)
+
+Link `lead-notify.ts` as in step 3. In an interactive pi lead session the extension itself sends the `start` event on `session_start` — never synthesize a `start` event for a live pane by hand. The extension resolves `hd` from `PATH`, then from the installed `herdr-delegate` skill directory. A lead session binds to its pane: the `session` of every event must equal `HERDR_PANE_ID`. The lead can call the `lead_handback` tool with `kind` `needs_decision` or `blocked` at the end of a turn instead of relying on prose. Worker panes (`HD_WORKER=1`) and print/rpc/json modes are gated out: the extension stays inactive there and `hd` rejects lead events from worker panes.
+
+Read-only diagnostic (this proves `hd` records sessions; it does not prove the extension was discovered or loaded):
+
+```sh
+export PATH="${HD_SKILL_DIR:-$HOME/.agents/skills/herdr-delegate}:$PATH"
+hd status --all --json
+```
+
+Done when it exits 0 and parses as a JSON list; sessions recorded by a running lead appear with `generation`, `phase`, `active_asks`, `attention_id`, `unread`, `visited` and `delivery_attempts`.
+
+Standalone: copying only `lead-notify.ts` into `${PI_DIR}/extensions/` needs no `hd` for its state tracking and handback classification. This build supplies no standalone launcher, so standalone mode sends no notification; with `hd` resolvable the extension records through `hd notify` instead (event kinds `done`, `needs_decision`, `blocked`, `visit`, `wake`, `reply`, `progress`, each with the current `generation` and a unique `id`). Delegate notify events recorded by `hd` for registered asks never alert.
+
+Delivery state of this build: the production adapter factory returns a **disabled** adapter and no environment variable enables it, so `hd notify` records the snapshot (attention, unread, active asks) but sends no platform notification and `delivery_attempts` stays `0`. The automation verifies this seam end to end with a fake final platform only; it does not certify native desktop suppression, and there is no real platform delivery in this build.
+
+Native notification prerequisites (for a build that enables delivery): Linux, plus `command -v notify-send herdr sheprd` succeeding — `notify-send` is the OS route, `herdr notification show` the sheprd route, and the focus probe reads `herdr pane list` / `herdr workspace list` / `sheprd window list` / `sheprd worktree status --json`.
+
+Mute: `HD_NOTIFY=off` (also `0` / `false`) silences delivery claims and the standalone fallback while snapshot tracking continues; unset it to restore.
+
+Compatibility: Linux is the verified platform in automation (fake platform, no live desktop call). macOS is not live-verified: the adapter reports `unsupported_platform` and the standalone path returns without launching on darwin.
+
+Troubleshooting:
+
+| Symptom | Check |
+| --- | --- |
+| No session in `hd status --all --json` | The lead extension has not run a session yet (status alone does not prove discovery); extension `session` must equal `HERDR_PANE_ID` inside Herdr |
+| `stale_generation` rejection | Restart the lead session (`session_start` sends a fresh `start`) and use the new generation |
+| `focus_probe_failed` / ambiguous probe | Herdr/sheprd probes unavailable or timing out; delivery fails closed with no second route — fix the probe, do not retry blindly |
+| Nothing delivered while state advances | `HD_NOTIFY` muted, or this build's disabled factory (expected, see above) |
+| Question stays pending after a visit | By design: `visit` records the visit but does not clear attention; the owner's `reply` clears it |
+| Duplicate handback ignored | Receipt/attention dedup until a reply clears the question |
