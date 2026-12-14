@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CUSTOM_TYPE = "herdr-on-compact";
-const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status pane):";
+const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):";
 const IDLE_HEADER = "herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:";
 const SKILL_USER_BLOCK = /^<skill name="herdr-delegate"(?:\s|>)/;
 const SKILL_READ_PATH = /(?:^|[/\\])herdr-delegate[/\\]SKILL\.md$/;
@@ -463,6 +463,10 @@ function isHerdrContextMessage(value: unknown): boolean {
 	);
 }
 
+function isHerdrSession(env: Record<string, string | undefined>): boolean {
+	return Boolean(env.HC_TERMINAL_ID) || env.HERDR_ENV === "1" || Boolean(env.HD_SESSION);
+}
+
 export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 	return (pi: ExtensionAPI): void => {
 		const boundaryContent = new Map<string, string | null>();
@@ -471,7 +475,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 		const buildContent = (ctx: ExtensionContext): string | null => {
 			try {
 				const env = deps.env ?? process.env;
-				if (env.HERDR_ENV !== "1") return null;
+				if (!isHerdrSession(env)) return null;
 				const skillDir = deps.skillDir !== undefined ? deps.skillDir : findSkillDir();
 				if (!skillDir || skillDir.trim() === "") return null;
 				const roster = safely(() => (deps.runHdLs ?? defaultRunHdLs)(skillDir), "").trim();
@@ -521,7 +525,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 		pi.on("context", (event, ctx) => {
 			try {
 				const env = deps.env ?? process.env;
-				if (env.HERDR_ENV !== "1") return;
+				if (!isHerdrSession(env)) return;
 				const messages = Array.isArray(event.messages) ? event.messages : [];
 				let compIdx = -1;
 				for (let i = messages.length - 1; i >= 0; i--) {

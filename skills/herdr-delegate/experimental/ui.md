@@ -16,7 +16,7 @@ For a new or redesigned screen where layout and interaction are not settled, spa
 
 Send a **Design Brief** containing:
 
-Worktree exclusivity is enforced within the calling lead pane's run directory.
+Worktree exclusivity is enforced within the calling lead's session-scoped run directory.
 
 - the operator story and the primary decision the screen supports;
 - real, sanitized fixtures (representative records, longest names, empty/error states);

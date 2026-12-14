@@ -291,33 +291,56 @@ def shell_run(
     )
 
 
+SESSION_SCRUB: dict[str, str | None] = {
+    "HC_TERMINAL_ID": None,
+    "HERDR_ENV": None,
+    "HD_SESSION": None,
+}
+COMPACT_TRIGGERS: tuple[dict[str, str | None], ...] = (
+    {**SESSION_SCRUB, "HERDR_ENV": "1"},
+    {**SESSION_SCRUB, "HERDR_PANE_ID": None, "HC_TERMINAL_ID": "t2"},
+    {**SESSION_SCRUB, "HERDR_PANE_ID": None, "HD_SESSION": "s1"},
+)
+
+
 @pytest.mark.parametrize("shell", SHELLS)
-def test_compact_hook_is_silent_outside_herdr(hd_env: HdEnv, shell: str) -> None:
-    """on-compact.sh runtime contract: nothing to print without HERDR_ENV=1."""
+@pytest.mark.parametrize(
+    "scrubbed", [SESSION_SCRUB, {"HC_TERMINAL_ID": "", "HERDR_ENV": "", "HD_SESSION": ""}]
+)
+def test_compact_hook_is_silent_outside_herdr(
+    hd_env: HdEnv, shell: str, scrubbed: dict[str, str | None]
+) -> None:
+    """on-compact.sh runtime contract: nothing to print when no session var is set."""
     copy = copied_skill(hd_env.root / "compact-outside")
-    result = shell_run(copy / "on-compact.sh", shell, hd_env, {"HERDR_ENV": None})
+    result = shell_run(copy / "on-compact.sh", shell, hd_env, scrubbed)
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert result.stderr == ""
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_compact_hook_is_silent_without_a_roster(hd_env: HdEnv, shell: str) -> None:
+@pytest.mark.parametrize("trigger", COMPACT_TRIGGERS, ids=["herdr1", "herdr2", "explicit"])
+def test_compact_hook_is_silent_without_a_roster(
+    hd_env: HdEnv, shell: str, trigger: dict[str, str | None]
+) -> None:
     """on-compact.sh runtime contract: an empty hd ls prints nothing."""
     copy = copied_skill(hd_env.root / "compact-empty")
-    result = shell_run(copy / "on-compact.sh", shell, hd_env, {"HERDR_ENV": "1"})
+    result = shell_run(copy / "on-compact.sh", shell, hd_env, trigger)
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert result.stderr == ""
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_compact_hook_prints_roster_then_skill(hd_env: HdEnv, shell: str) -> None:
+@pytest.mark.parametrize("trigger", COMPACT_TRIGGERS, ids=["herdr1", "herdr2", "explicit"])
+def test_compact_hook_prints_roster_then_skill(
+    hd_env: HdEnv, shell: str, trigger: dict[str, str | None]
+) -> None:
     """on-compact.sh runtime contract: banner, roster, then this skill's SKILL.md."""
     copy = copied_skill(hd_env.root / "compact-roster")
-    spawned = hd_env.hd("spawn", "w1", "worker", executable=copy / "hd")
+    spawned = hd_env.hd("spawn", "w1", "worker", executable=copy / "hd", env=trigger)
     assert spawned.returncode == 0, spawned.output
-    result = shell_run(copy / "on-compact.sh", shell, hd_env, {"HERDR_ENV": "1"})
+    result = shell_run(copy / "on-compact.sh", shell, hd_env, trigger)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     roster = "w1 worker idle ctx= model=prov/m1"

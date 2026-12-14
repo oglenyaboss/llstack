@@ -10,7 +10,7 @@ Collect, read-only:
 - Tools: `bash --version` (the `bash` on PATH; used for each brief's `Check:`, `red`, and Scope matching), `python3 --version` (3.9+), `git --version` (2.31+), `jq --version` (optional, only for `retro`), `node --version`, and `gh auth status` (no other `gh` calls).
 - Harnesses: which of `pi`, `claude`, `codex` are on PATH. Config directories: pi `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`, Claude Code `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` plus every other `$HOME/.claude*` directory with a `settings.json` (each is a profile), Codex `~/.codex`. For each, note which of `skills/`, `extensions/`, `settings.json`, `CLAUDE.md` or `AGENTS.md` are symlinks and where they point.
 - Skill directories: `~/.agents/skills` (pi and Codex both read it), each Claude Code `<config dir>/skills`, and the older `<pi dir>/skills` and `~/.codex/skills`. List the skills in each and where each one points.
-- Herdr: `herdr --version`, `herdr integration status`, and whether this session runs inside Herdr (`HERDR_ENV=1`).
+- Herdr: `herdr --version`, `herdr integration status`, and whether this session runs inside Herdr 1 (`HERDR_ENV=1`), Herdr 2 (`HC_TERMINAL_ID`), or carries an explicit `HD_SESSION`.
 
 Done when every line has a value or "absent". Show the table.
 
@@ -26,7 +26,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
 | `retro` skill | conducts session retrospectives, tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl` | jq |
-| `herdr-delegate` skill | the lead briefs and verifies, workers run in Herdr panes, `hd` runs each worker brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash` (for each worker brief's `Check:`, `red`, and Scope matching), `git` 2.31+, and the pi executor configured with a provider. |
+| `herdr-delegate` skill | the lead briefs and verifies, workers run as headless `pi --mode rpc` workers, `hd` runs each worker brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash` (for each worker brief's `Check:`, `red`, and Scope matching), `git` 2.31+, and the pi executor configured with a provider. |
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |
 | rules | the working rules in `rules/AGENTS.md`, for the user's global agent instructions | nothing |
@@ -60,10 +60,10 @@ Done when each chosen harness guide finishes its checks.
 Only when `herdr-delegate` was chosen.
 
 1. The worker executor is pi for every role (the experimental UI roles are pi-only). Require pi to be configured with a provider. When it is not configured, stop and show what is missing.
-2. Install the Herdr integration for pi: when `herdr integration status` shows the pi integration missing, propose `herdr integration install pi`.
+2. When running inside Herdr, install the Herdr integration for pi if needed: when `herdr integration status` shows the pi integration missing, propose `herdr integration install pi`. Outside Herdr, skip this step and set an explicit `HD_SESSION=<id>` per lead shell.
 3. Ask which harness, model and thinking level the agents should use, which roles differ from that, and which models to fall back to when a provider fails. Write the answers to `${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json` in the format of the skill's [Configuration](skills/herdr-delegate/SKILL.md#configuration) section: `default` for every role, `slots` for the roles that differ (`researcher`, `reviewer`, `review-a`, `review-b`, `skeptic`, the optional experimental `advisor`, and the optional experimental pi-only `designer` and `ui-critic`), `fallback` for replacement models, `providers` for the pi extension each pi provider needs. pi model names stay as `pi --list-models` prints them. Credentials stay in pi's provider config. A researcher on pi needs a web-search extension in its slot's `pi_extensions` (for example `~/.pi/agent/npm/node_modules/pi-web-access/index.ts`); without one it does not spawn. When a lead's environment still sets the `HD_*` variables that carried harness, model, thinking or pi extensions before the config file (for Claude Code, the `env` object in each profile's `settings.json`), show where and propose removing them: `hd` refuses to spawn while they are set.
 
-Done when `python3 -m json.tool "${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json" >/dev/null` exits 0, no lead's environment sets an `HD_*` variable from step 3, and the Herdr integration state reads back.
+Done when `python3 -m json.tool "${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json" >/dev/null` exits 0, no lead's environment sets an `HD_*` variable from step 3, and either the Herdr integration state reads back (when using Herdr) or `HD_SESSION` is configured for standalone shells.
 
 ## 6. Rules
 
@@ -124,5 +124,5 @@ Then tell the user what went where, the backup paths, any pi packages newly inst
 
 ## Update and remove
 
-- Update: let every `hd` command on the lead side finish first, including an `hd ask`, `hd wait` or Check that is already waiting. `hd stop <name>` closes an agent's pane but does not stop a command waiting on it. Then `hd stop <name>` each running pi agent, `git -C <dir> pull`, and `hd resume <name>` to bring pi agents back. Retired Codex/ZCode sessions cannot be resumed: preserve any needed context, update `config.json` to `"pi"`, and spawn fresh pi agents instead. The links pick up the changes (`pi update` for pi packages). If an older install linked `<dir>/pi/extensions/astra-guidance.ts`, repoint that symlink to `<dir>/harnesses/pi/extensions/astra-guidance.ts`.
+- Update: let every `hd` command on the lead side finish first, including an `hd ask`, `hd wait` or Check that is already waiting. `hd stop <name>` stops an agent's worker but does not stop a command waiting on it. Then `hd stop <name>` each running pi agent, `git -C <dir> pull`, and `hd resume <name>` to bring pi agents back. Retired Codex sessions cannot be resumed: preserve any needed context, update `config.json` to `"pi"`, and spawn fresh pi agents instead. The links pick up the changes (`pi update` for pi packages). If an older install linked `<dir>/pi/extensions/astra-guidance.ts`, repoint that symlink to `<dir>/harnesses/pi/extensions/astra-guidance.ts`.
 - Remove: run `pi remove <source>` for each pi package installed during setup, delete the links and the clone, move items back from `llstack-backup/`, restore `*.bak-llstack` config files (and delete newly created config files that had no backup), and remove the rules sections you appended.

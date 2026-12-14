@@ -17,7 +17,9 @@ BANNER = (
 )
 SHELLS = ("sh", "bash")
 SCRUBBED = (
+    "HC_TERMINAL_ID",
     "HERDR_ENV",
+    "HD_SESSION",
     "HERDR_PANE_ID",
     "HD_CONFIG",
     "HD_HARNESS",
@@ -70,14 +72,27 @@ def _copied_skill(tmp_path: Path) -> Path:
     return copy
 
 
+COMPACT_TRIGGERS: tuple[dict[str, str], ...] = (
+    {"HERDR_ENV": "1"},
+    {"HC_TERMINAL_ID": "t2"},
+    {"HD_SESSION": "s1"},
+)
+
+
 @pytest.mark.parametrize("shell", SHELLS)
-@pytest.mark.parametrize("herdr_env", [None, "0"])
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"HERDR_ENV": "0"},
+        {"HC_TERMINAL_ID": "", "HERDR_ENV": "", "HD_SESSION": ""},
+    ],
+)
 def test_compact_hook_is_silent_outside_herdr(
-    tmp_path: Path, shell: str, herdr_env: str | None
+    tmp_path: Path, shell: str, env: dict[str, str]
 ) -> None:
     marker = tmp_path / "called"
     root = _compact_tree(tmp_path, f"printf 'w1 worker idle p1\\n'\n: > '{marker}'\n")
-    env = {} if herdr_env is None else {"HERDR_ENV": herdr_env}
     result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env=env)
     assert result.returncode == 0
     assert result.stdout == ""
@@ -85,13 +100,16 @@ def test_compact_hook_is_silent_outside_herdr(
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_compact_hook_prints_roster_then_skill(tmp_path: Path, shell: str) -> None:
+@pytest.mark.parametrize("trigger", COMPACT_TRIGGERS, ids=["herdr1", "herdr2", "explicit"])
+def test_compact_hook_prints_roster_then_skill(
+    tmp_path: Path, shell: str, trigger: dict[str, str]
+) -> None:
     roster = "w1 worker idle ctx= model=prov/m1"
     root = _compact_tree(tmp_path, f"printf '%s\\n' '{roster}'\n")
     decoy = tmp_path / "decoy"
     decoy.mkdir()
     _write_script(decoy / "hd", "printf 'decoy\\n'\n")
-    env = {"HERDR_ENV": "1", "PATH": f"{decoy}:{os.environ['PATH']}"}
+    env = {**trigger, "PATH": f"{decoy}:{os.environ['PATH']}"}
     result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env=env)
     assert result.returncode == 0
     assert result.stderr == ""
@@ -101,9 +119,12 @@ def test_compact_hook_prints_roster_then_skill(tmp_path: Path, shell: str) -> No
 
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("body", ["", "exit 1\n"])
-def test_compact_hook_is_silent_without_a_roster(tmp_path: Path, shell: str, body: str) -> None:
+@pytest.mark.parametrize("trigger", COMPACT_TRIGGERS, ids=["herdr1", "herdr2", "explicit"])
+def test_compact_hook_is_silent_without_a_roster(
+    tmp_path: Path, shell: str, body: str, trigger: dict[str, str]
+) -> None:
     root = _compact_tree(tmp_path, body)
-    result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env={"HERDR_ENV": "1"})
+    result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env=trigger)
     assert result.returncode == 0
     assert result.stdout == ""
     assert result.stderr == ""

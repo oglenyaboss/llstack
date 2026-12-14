@@ -1,7 +1,15 @@
-# pi launch and wait
+# Pi launch and wait
 
-`hd` controls agents in Herdr panes. In interactive pi, an ordinary foreground `hd ask` returns its result directly; `pi-bg-bash` returns a task handle only when a command continues in the background. In non-interactive `pi -p`, run `hd ask` in the foreground so the result returns before the turn ends.
+`hd` runs every worker headless as `pi --mode rpc`; no worker occupies a Herdr pane. Worker progress reaches the Herdr 2 sidebar through `sheprd progress`, and `hd ls` lists the calling session's agents pane-free, without needing a pane. State is scoped to the calling lead: `HC_TERMINAL_ID` (Herdr 2), `HERDR_PANE_ID` (Herdr 1), or an explicit `HD_SESSION` outside Herdr.
 
-In interactive pi with `pi-bg-bash`, run `hd ask` in the foreground when you have no independent work. When you do have independent work, pass `background: true` without `hold: true`, so the tool returns the handle while the command keeps running. Handle its completion message right away if it arrives while you work. End the turn only while the task is still running so the completion message wakes you. Do not poll with `pgrep`/`pidwait`, and do not use `sleep` loops. If `pi-bg-bash` reports `no active completion host`, run `hd ask`/`hd wait` in the foreground instead.
+In interactive pi, run `hd ask` and `hd wait --any` synchronously through foreground `bash` with outer `timeout: 660`, paired with `hd`'s end-to-end monotonic `--timeout 540000`. The 9-minute `hd` budget covers the whole command — the turn, `Check`/`Red`, and autofix rounds — so `hd` always prints `STATUS: still_working` cleanly before the 660s shell limit instead of being killed mid-envelope, and the wait can be resumed idempotently with `hd wait` (never re-submit the brief). Do not end the turn while a launched command is still running: nothing wakes you when it finishes.
 
-In non-interactive `pi -p`, keep `hd ask` in the foreground: ending the turn exits the process and kills pending background tasks. Once the command returns, handle the envelope using the main Loop. For `STATUS: still_working`, continue with `hd wait <name>` under the same foreground rule.
+```text
+# foreground bash, timeout: 660
+hd ask <name> @brief.md --timeout 540000
+hd wait --any <name1> <name2> ... --timeout 540000
+```
+
+For a parallel fan-out, submit each brief synchronously with `hd ask <name> @brief.md --no-wait --timeout 540000` (so brief and gate rejections surface immediately), then wait on the group in one foreground `hd wait --any ... --timeout 540000` call. On `STATUS: still_working`, give the user one line on who is still running and what is done, then resume with `hd wait` under the same recipe. On `STATUS: worker_exited`, inspect the diagnostics and diff, then use `hd resume` if the task should continue. On `STATUS: blocked_ui`, ask the user before answering the dialog. Otherwise handle the envelope using the main Loop.
+
+In non-interactive `pi -p` acting as lead, keep the same foreground rule: ending the turn exits the process, so `hd ask`/`hd wait` must return before the turn ends.

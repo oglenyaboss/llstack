@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-[ "${HERDR_ENV:-}" = 1 ] || exit 0
+[ -n "${HC_TERMINAL_ID:-}" ] || [ "${HERDR_ENV:-}" = 1 ] || [ -n "${HD_SESSION:-}" ] || exit 0
 dir="$(cd "$(dirname "$0")" && pwd)"
 agents="$("$dir/hd" ls 2>/dev/null)" || exit 0
 [ -n "$agents" ] || exit 0

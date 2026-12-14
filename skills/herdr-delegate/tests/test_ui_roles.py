@@ -782,7 +782,8 @@ def test_ui_docs_contracts() -> None:
     assert "the experimental UI roles are pi-only" in skill
     assert "executors/zcode.md" not in skill
     ui = (SKILL / "experimental" / "ui.md").read_text(encoding="utf-8")
-    assert "within the calling lead pane's run directory" in ui
+    assert "within the calling lead's session-scoped run directory" in ui
+    assert "calling lead pane's run directory" not in ui
 
 
 def add_submodule_kit(hd_env: HdEnv) -> None:
@@ -1000,6 +1001,8 @@ def test_newline_path_preserved_in_state_and_journal(
     hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(hd_env.cache))
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    monkeypatch.delenv("HD_SESSION", raising=False)
     monkeypatch.setenv("HERDR_PANE_ID", "test:p0")
     spawn_ok(hd_env, "w1", "worker")
     done_turn(
