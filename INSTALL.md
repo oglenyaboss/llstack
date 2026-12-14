@@ -60,10 +60,10 @@ Done when each chosen harness guide finishes its checks.
 Only when `herdr-delegate` was chosen.
 
 1. The worker executor is pi for every role (the experimental UI roles are pi-only). Require pi to be configured with a provider. When it is not configured, stop and show what is missing.
-2. Install the Herdr integration for pi: when `herdr integration status` shows the pi integration missing, propose `herdr integration install pi`.
+2. When running inside Herdr, install the Herdr integration for pi if needed: when `herdr integration status` shows the pi integration missing, propose `herdr integration install pi`. Outside Herdr, skip this step and set an explicit `HD_SESSION=<id>` per lead shell.
 3. Ask which harness, model and thinking level the agents should use, which roles differ from that, and which models to fall back to when a provider fails. Write the answers to `${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json` in the format of the skill's [Configuration](skills/herdr-delegate/SKILL.md#configuration) section: `default` for every role, `slots` for the roles that differ (`researcher`, `reviewer`, `review-a`, `review-b`, `skeptic`, the optional experimental `advisor`, and the optional experimental pi-only `designer` and `ui-critic`), `fallback` for replacement models, `providers` for the pi extension each pi provider needs. pi model names stay as `pi --list-models` prints them. Credentials stay in pi's provider config. A researcher on pi needs a web-search extension in its slot's `pi_extensions` (for example `~/.pi/agent/npm/node_modules/pi-web-access/index.ts`); without one it does not spawn. When a lead's environment still sets the `HD_*` variables that carried harness, model, thinking or pi extensions before the config file (for Claude Code, the `env` object in each profile's `settings.json`), show where and propose removing them: `hd` refuses to spawn while they are set.
 
-Done when `python3 -m json.tool "${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json" >/dev/null` exits 0, no lead's environment sets an `HD_*` variable from step 3, and the Herdr integration state reads back.
+Done when `python3 -m json.tool "${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json" >/dev/null` exits 0, no lead's environment sets an `HD_*` variable from step 3, and either the Herdr integration state reads back (when using Herdr) or `HD_SESSION` is configured for standalone shells.
 
 ## 6. Rules
 

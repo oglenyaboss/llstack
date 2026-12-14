@@ -9,7 +9,7 @@ type Ctx = Record<string, unknown>;
 type Handler = (event: Event, ctx: Ctx) => unknown;
 
 const SKILL = "# Herdr delegate\nUse hd to brief workers.";
-const ROSTER = "w1 worker busy w1:p2";
+const ROSTER = "w1 worker working ctx=12k model=prov/m1";
 
 function createApi() {
 	const handlers = new Map<string, Handler[]>();
@@ -92,7 +92,7 @@ describe("herdr-on-compact", () => {
 		expect(api.sent[0]?.message).toEqual({
 			customType: "herdr-on-compact",
 			display: false,
-			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`,
 		});
 	});
 
@@ -134,7 +134,7 @@ describe("herdr-on-compact", () => {
 		expect(api.sent[0]?.message).toEqual({
 			customType: "herdr-on-compact",
 			display: false,
-			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`,
 		});
 	});
 
@@ -170,7 +170,7 @@ describe("herdr-on-compact", () => {
 			type: "custom_message",
 			customType: "herdr-on-compact",
 			display: false,
-			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`,
 		});
 	});
 

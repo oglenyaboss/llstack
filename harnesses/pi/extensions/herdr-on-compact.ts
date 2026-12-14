@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CUSTOM_TYPE = "herdr-on-compact";
-const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status pane):";
+const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):";
 const IDLE_HEADER = "herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:";
 const SKILL_USER_BLOCK = /^<skill name="herdr-delegate"(?:\s|>)/;
 const SKILL_READ_PATH = /(?:^|[/\\])herdr-delegate[/\\]SKILL\.md$/;

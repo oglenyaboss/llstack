@@ -11,7 +11,7 @@
 
 This started from a budget and rate-limit problem. I work on several projects at once and burn a lot of tokens, so running a frontier model on every edit eats through subscription limits fast. Sending implementation work to cheap models keeps the strong model for planning, review and hard calls. That exposed the real problem: cheap models guess, skip edge cases, and report "done" when tests do not even exercise the change. Everything here grew out of catching those failures automatically while keeping control in my hands.
 
-This is a personal shelf of practices, not a hands-off "software factory" or a product. Each part works on its own: only `herdr-delegate` needs [Herdr](https://herdr.dev), and the rest works in pi, Claude Code or Codex as is. Take all of it, or steal one idea.
+This is a personal shelf of practices, not a hands-off "software factory" or a product. Each part works on its own: `herdr-delegate` works in [Herdr](https://herdr.dev) (v1 or v2) or standalone with an explicit `HD_SESSION`, and the rest works in pi, Claude Code or Codex as is. Take all of it, or steal one idea.
 
 ## The idea
 
@@ -153,7 +153,7 @@ Only the last one closes an issue. Anything redone after merge gets a `rework` l
 |---|---|---|
 | [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, skeptic review on request, epic graphs and the execution loop | any agent, `gh` |
 | [brief](skills/brief/SKILL.md) | A standalone task for an executor, and how to verify the result against it | any agent |
-| [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: headless pi agents, gates, journal, worktrees | [Herdr](https://herdr.dev) |
+| [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: headless pi agents, gates, journal, worktrees | pi (`HC_TERMINAL_ID` / `HERDR_ENV=1` in [Herdr](https://herdr.dev), or explicit `HD_SESSION`) |
 | [pr-risk](skills/pr-risk/SKILL.md) | Risk tier from the diff, review depth and merge gates, review packs | any agent |
 | [retro](skills/retro/SKILL.md) | Session retrospectives with a persistent outcome log | any agent |
 | [unslop](skills/unslop/SKILL.md) | Removes AI writing tells from outward-facing prose | any agent |
