@@ -11,8 +11,7 @@ each test names the legacy ``run_case`` it replaces:
 * ``test_errors.sh``: 19 cases, names preserved
 * ``test_wait_batch.sh``: 8 cases, names preserved
 
-``test_e2e_zcode.py`` carries the 41 ZCode cases; the cross-skill
-``issue-ready`` template case lives in ``tests/test_cross_skill.py``.
+The cross-skill ``issue-ready`` template case lives in ``tests/test_cross_skill.py``.
 """
 
 from __future__ import annotations
@@ -203,38 +202,6 @@ def assert_after_line(text: str, first: str, second: str, label: str) -> None:
 
 
 # --- test_ask.sh -----------------------------------------------------------
-
-
-def test_ask_codex_hook_review(hd_env: HdEnv) -> None:
-    """run_case ask_codex_hook_review (test_ask.sh)."""
-    result = hd_env.hd("spawn", "sc", "scout", "--agent", "codex")
-    assert result.returncode == 0, result.output
-    pane = hd_env.fake / "panes" / "p1"
-    pane.mkdir(parents=True, exist_ok=True)
-    (pane / "screen").write_text(
-        "⚠ 1 hook needs review before it can run.\n  t trust all · enter review · esc close\n",
-        encoding="utf-8",
-    )
-    reviewed = hd_env.hd("ask", "sc", "Read the code.")
-    assert reviewed.returncode == 0, reviewed.output
-    assert "STATUS: blocked_ui" in reviewed.output
-    assert "hook needs review" in reviewed.output
-    assert "t trust all · enter review · esc close" in reviewed.output
-    assert hd_env.prompt_calls() == 0
-    assert not (hd_env.run_root / "journal.jsonl").exists()
-
-
-def test_ask_codex_folder_trust(hd_env: HdEnv) -> None:
-    """run_case ask_codex_folder_trust (test_ask.sh)."""
-    result = hd_env.hd("spawn", "sc", "scout", "--agent", "codex")
-    assert result.returncode == 0, result.output
-    pane = hd_env.fake / "panes" / "p1"
-    pane.mkdir(parents=True, exist_ok=True)
-    (pane / "screen").write_text("Trust this folder?\n", encoding="utf-8")
-    blocked = hd_env.hd("ask", "sc", "Read the code.")
-    assert "STATUS: blocked_ui" in blocked.output
-    assert "Trust this folder?" in blocked.output
-    assert hd_env.prompt_calls() == 0
 
 
 def test_ask_pi_ignores_folder_trust(hd_env: HdEnv) -> None:
@@ -2937,7 +2904,6 @@ def test_errors_fallback_switch(hd_env: HdEnv) -> None:
     assert "OUTPUT_FILE:" in prompt
     assert "A previous attempt at this brief ended on a provider error" in prompt
     assert hd_env.prompt_calls() == 3
-    assert list(hd_env.run_dir.glob("w1.zcode-log-*")) == []
 
 
 def test_errors_fallback_ls_and_journal(hd_env: HdEnv) -> None:

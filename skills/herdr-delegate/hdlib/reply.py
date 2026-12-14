@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Union
@@ -10,8 +10,6 @@ from typing import Any, Union
 from .errors import HdError
 
 Entry = Union[str, Mapping[str, Any]]
-ZcodeReply = Callable[[Sequence[Entry]], str]
-ZcodeError = Callable[[Sequence[Entry]], str]
 
 STATUS_LINE = re.compile(r"^\s*(STATUS|СТАТУС)\s*:")
 STATUS_ANY = re.compile(r"STATUS|СТАТУС")
@@ -83,28 +81,8 @@ def _entries(values: Sequence[Entry]) -> list[dict[str, Any]]:
     return [_entry(value) for value in values]
 
 
-def reply_text(
-    entries: Sequence[Entry],
-    kind: str = "pi",
-    *,
-    zcode_reply_fn: ZcodeReply | None = None,
-) -> str:
-    if kind == "zcode":
-        return zcode_reply_fn(entries) if zcode_reply_fn is not None else ""
+def reply_text(entries: Sequence[Entry]) -> str:
     message = ""
-    if kind == "codex":
-        found = False
-        for record in _entries(entries):
-            if record.get("type") != "event_msg":
-                continue
-            payload = record.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != "task_complete":
-                continue
-            value = payload.get("last_agent_message")
-            if isinstance(value, str):
-                message = value
-                found = True
-        return message if found else ""
     for record in _entries(entries):
         if record.get("type") != "message":
             continue
@@ -152,28 +130,7 @@ def reply_failed(text: str) -> bool:
     )
 
 
-def provider_error(
-    entries: Sequence[Entry],
-    kind: str = "pi",
-    *,
-    zcode_error_fn: ZcodeError | None = None,
-) -> str:
-    if kind == "zcode":
-        return zcode_error_fn(entries) if zcode_error_fn is not None else ""
-    if kind == "codex":
-        payload: dict[str, Any] | None = None
-        for record in _entries(entries):
-            if record.get("type") != "event_msg":
-                continue
-            candidate = record.get("payload")
-            if not isinstance(candidate, dict):
-                continue
-            if candidate.get("type") in ("error", "task_complete"):
-                payload = candidate
-        if payload is None or payload.get("type") != "error":
-            return ""
-        text = payload.get("message")
-        return text if isinstance(text, str) else "unknown error"
+def provider_error(entries: Sequence[Entry]) -> str:
     body: dict[str, Any] | None = None
     for record in _entries(entries):
         if record.get("type") != "message":
@@ -187,26 +144,9 @@ def provider_error(
     return error if isinstance(error, str) else "unknown error"
 
 
-def provider_errors(
-    entries: Sequence[Entry],
-    kind: str = "pi",
-    *,
-    zcode_error_fn: ZcodeError | None = None,
-) -> list[str]:
-    if kind == "zcode":
-        error = zcode_error_fn(entries) if zcode_error_fn is not None else ""
-        return [error] if error else []
+def provider_errors(entries: Sequence[Entry]) -> list[str]:
     errors: list[str] = []
     for record in _entries(entries):
-        if kind == "codex":
-            if record.get("type") != "event_msg":
-                continue
-            payload = record.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != "error":
-                continue
-            message = payload.get("message")
-            errors.append(message if isinstance(message, str) else "unknown error")
-            continue
         if record.get("type") != "message":
             continue
         body = record.get("message")
@@ -241,17 +181,8 @@ def parse_timestamp(value: Any) -> int | None:
     return None
 
 
-def error_ts(entries: Sequence[Entry], kind: str = "pi") -> int | None:
-    if kind == "zcode":
-        return None
+def error_ts(entries: Sequence[Entry]) -> int | None:
     for record in reversed(_entries(entries)):
-        if kind == "codex":
-            if record.get("type") != "event_msg":
-                continue
-            payload = record.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != "error":
-                continue
-            return parse_timestamp(record.get("timestamp"))
         if record.get("type") != "message":
             continue
         body = record.get("message")
@@ -266,19 +197,8 @@ def error_ts(entries: Sequence[Entry], kind: str = "pi") -> int | None:
     return None
 
 
-def reply_ts(entries: Sequence[Entry], kind: str = "pi") -> int | None:
-    if kind == "zcode":
-        return None
+def reply_ts(entries: Sequence[Entry]) -> int | None:
     for record in reversed(_entries(entries)):
-        if kind == "codex":
-            if record.get("type") != "event_msg":
-                continue
-            payload = record.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != "task_complete":
-                continue
-            if not isinstance(payload.get("last_agent_message"), str):
-                continue
-            return parse_timestamp(record.get("timestamp"))
         if record.get("type") != "message":
             continue
         body = record.get("message")

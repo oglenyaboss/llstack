@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -18,11 +17,9 @@ from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
 from .locks import settle_lock
-from .zcode_iface import ZCodeAdapter
 
 DEFAULT_TIMEOUT_MS = 600000
 AUTOFIX_LIMIT = 2
-CODEX_DIALOG = re.compile(r"hooks? needs? review|trust this folder\?", re.IGNORECASE)
 READONLY_ROLES = ("reviewer", "scout", "advisor")
 REPLY_SETTLE_DELAYS_S: tuple[float, ...] = (0.05, 0.1, 0.15, 0.2)
 
@@ -127,49 +124,34 @@ def _session_entries(name: str, client: HerdrClient) -> list[str]:
     return reply.new_entries(session, mark)
 
 
-def _reply_text(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.reply_text(name)
-    return reply.reply_text(_session_entries(name, client), _kind(name))
+def _reply_text(name: str, client: HerdrClient) -> str:
+    return reply.reply_text(_session_entries(name, client))
 
 
-def _provider_error(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.provider_error(name)
-    return reply.provider_error(_session_entries(name, client), _kind(name))
+def _provider_error(name: str, client: HerdrClient) -> str:
+    return reply.provider_error(_session_entries(name, client))
 
 
-def _provider_errors(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> list[str]:
-    kind = _kind(name)
-    if kind == "zcode":
-        return []
+def _provider_errors(name: str, client: HerdrClient) -> list[str]:
     session = state.agent_session(name, client)
     if not session or not Path(session).is_file():
         return []
-    return reply.provider_errors(_session_entries(name, client), kind)
+    return reply.provider_errors(_session_entries(name, client))
 
 
-def _reply_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
-    kind = _kind(name)
-    if kind == "zcode":
-        reader = getattr(zcode, "reply_ts", None)
-        replied = reader(name) if callable(reader) else None
-        return replied if isinstance(replied, int) else int(time.time())
+def _reply_ts(name: str, client: HerdrClient) -> int:
     session = state.agent_session(name, client)
     if not session or not Path(session).is_file():
         return int(time.time())
-    replied = reply.reply_ts(_session_entries(name, client), kind)
+    replied = reply.reply_ts(_session_entries(name, client))
     return replied if replied is not None else int(time.time())
 
 
-def _error_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
-    kind = _kind(name)
-    if kind == "zcode":
-        return int(time.time())
+def _error_ts(name: str, client: HerdrClient) -> int:
     session = state.agent_session(name, client)
     if not session or not Path(session).is_file():
         return int(time.time())
-    failed = reply.error_ts(_session_entries(name, client), kind)
+    failed = reply.error_ts(_session_entries(name, client))
     return failed if failed is not None else int(time.time())
 
 
@@ -181,14 +163,12 @@ def _close_turn_model_time(name: str, ended: int) -> None:
     state.remove(name, "turn-start")
 
 
-def _ctx(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.ctx(name)
+def _ctx(name: str, client: HerdrClient) -> str:
     return state.agent_ctx(name, client)
 
 
-def _screen_tail(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    return inspect.screen_tail(name, client=client, zcode=zcode)
+def _screen_tail(name: str, client: HerdrClient) -> str:
+    return inspect.screen_tail(name, client=client)
 
 
 def _elapsed(name: str) -> str:
@@ -206,11 +186,10 @@ def still_working(
     note: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> str:
     lines = [
         "STATUS: still_working",
-        f"ctx={_ctx(name, client, zcode)} elapsed={_elapsed(name)}",
+        f"ctx={_ctx(name, client)} elapsed={_elapsed(name)}",
     ]
     if note:
         lines.append(f"{name} {note}; continue with: hd wait {name}")
@@ -240,16 +219,7 @@ def _dispatch_prompt(
     no_wait: bool,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> tuple[int, str]:
-    if _kind(name) == "zcode":
-        try:
-            return 0, zcode.dispatch_prompt(
-                name, message, timeout_ms=timeout, tag=tag, no_wait=no_wait
-            )
-        except HdError:
-            state.close_ask(name)
-            raise
     if no_wait:
         response = client.agent_prompt(
             state.agent_target(name),
@@ -332,7 +302,7 @@ def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]
     return name, brief, timeout, no_wait
 
 
-def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) -> str:
+def cmd_ask(arguments: Sequence[str], client: HerdrClient) -> str:
     name, brief, timeout, no_wait = _parse_ask_arguments(arguments)
     directory = environment.run_dir()
     prefix: list[str] = []
@@ -343,7 +313,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     red_field = briefs.extract_red(brief)
     role = state.read_role(name) or "unknown"
     if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
-        prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
+        prefix.append(spawn.cmd_spawn(name, "sidekick", client=client))
         role = state.read_role(name) or "unknown"
     try:
         briefs.validate_readonly_brief(role, brief)
@@ -404,23 +374,6 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     status = _agent_status(name, client)
     if status not in ("idle", "done"):
         raise HdError(f"{name} is {status}, not ready for input")
-
-    if _kind(name) == "codex":
-        pane = json_field(client.agent_get(state.agent_target(name)), "result", "agent", "pane_id")
-        if isinstance(pane, str) and pane:
-            screen = client.pane_read(pane, source="visible")
-            if screen.returncode == 0 and CODEX_DIALOG.search(screen.stdout):
-                kept = [line for line in screen.stdout.splitlines() if line.strip()]
-                blocked = [
-                    "STATUS: blocked_ui",
-                    f"codex shows a startup dialog in pane {pane}; answer it there once the"
-                    " user agrees, then hd ask again",
-                    *kept[-15:],
-                ]
-                return "\n".join([*prefix, *blocked])
-
-    if _kind(name) == "zcode" and zcode.in_flight(name):
-        raise HdError(f"{name} has an ask in flight; continue with: hd wait {name}")
 
     cwd = state.read_cwd(name)
     prefix.extend(_restore_interrupted_red(name, cwd))
@@ -579,7 +532,6 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         out.name,
         no_wait,
         client=client,
-        zcode=zcode,
     )
     if code != 0:
         if no_wait:
@@ -587,17 +539,11 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                 raise HdError(result.strip() or f"could not confirm start for {name} (exit {code})")
             _dispatch_error(name, result, code)
         if "timeout" in result:
-            return "\n".join(
-                [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
-            )
+            return "\n".join([*prefix, still_working(name, "has not finished", client=client)])
         _dispatch_error(name, result, code)
-    if _kind(name) == "zcode" and result == "timeout":
-        return "\n".join(
-            [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
-        )
     if no_wait:
         return "\n".join([*prefix, f"asked {name}"])
-    return "\n".join([*prefix, finish(name, timeout, client=client, zcode=zcode)])
+    return "\n".join([*prefix, finish(name, timeout, client=client)])
 
 
 def _fallback_ready(name: str) -> bool:
@@ -609,6 +555,21 @@ def _fallback_ready(name: str) -> bool:
     except json.JSONDecodeError:
         return False
     return isinstance(entries, list) and len(entries) > 0
+
+
+def _check_effective_chain_harnesses(slot: str, harness: str, model: str, thinking: str) -> None:
+    path = config.config_path()
+    if not path.is_file():
+        return
+    cfg = config.load_config(path)
+    if not config.slot_known(cfg, slot):
+        return
+    resolved = config.resolve_slot(
+        cfg, slot, harness=harness or None, model=model or None, thinking=thinking or None
+    )
+    config.check_harness(path, slot, resolved.harness)
+    for entry in resolved.fallback:
+        config.check_harness(path, f"{slot} fallback", entry.harness)
 
 
 def _fallback_refusal(name: str) -> str:
@@ -631,6 +592,21 @@ def _fallback_refusal(name: str) -> str:
         except json.JSONDecodeError:
             entries = []
         if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                item_harness = str(item.get("harness") or "")
+                if not item_harness:
+                    continue
+                try:
+                    config.check_harness(path, slot, item_harness)
+                except HdError:
+                    if item_harness in config.RETIRED_HARNESSES:
+                        return (
+                            f'fallback skipped: saved fallback harness "{item_harness}" is retired;'
+                            ' hd workers are pi-only now; use "pi"'
+                        )
+                    return f"fallback skipped: saved fallback harness '{item_harness}' is not valid"
             next_harness = str(entries[0].get("harness") or "")
             next_model = str(entries[0].get("model") or "")
             next_thinking = str(entries[0].get("thinking") or "")
@@ -642,6 +618,7 @@ def _fallback_refusal(name: str) -> str:
                     model=next_model or None,
                     thinking=next_thinking or None,
                 )
+                _check_effective_chain_harnesses(slot, next_harness, next_model, next_thinking)
                 if resolved.disallowed_models:
                     chain_entries: list[tuple[str, str, str]] = []
                     for idx, item in enumerate(entries):
@@ -664,9 +641,7 @@ def _fallback_refusal(name: str) -> str:
     return f"fallback skipped: slot {slot} no longer resolves to role {role} in {path}"
 
 
-def _agent_pane(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.pane(name)
+def _agent_pane(name: str, client: HerdrClient) -> str:
     value = json_field(client.agent_get(state.agent_target(name)), "result", "agent", "pane_id")
     return value if isinstance(value, str) else ""
 
@@ -676,9 +651,7 @@ def _fallback_switch_inner(
     error: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> str:
-    directory = environment.run_dir()
     try:
         entries = json.loads(state.read_fallback(name))
     except json.JSONDecodeError:
@@ -690,28 +663,24 @@ def _fallback_switch_inner(
     harness = str(entry.get("harness") or "")
     model = str(entry.get("model") or "")
     thinking = str(entry.get("thinking") or "")
+    slot = state.read(name, "slot") or state.read_role(name)
+    if harness:
+        config.check_harness(config.config_path(), slot, harness)
+    _check_effective_chain_harnesses(slot, harness, model, thinking)
     old = state.read_model(name)
     out = state.read_out(name)
-    pane = _agent_pane(name, client, zcode)
+    pane = _agent_pane(name, client)
     if pane:
         closed = client.pane_close(pane)
         if closed.returncode != 0:
             raise HdError(closed.stderr.strip() or f"could not close pane {pane} for {name}")
     state.append_tried(name, old)
-    count = len(state.read_tried(name))
-    if _kind(name) == "zcode":
-        log_dir = Path(zcode.log_dir(name))
-        if log_dir.is_dir():
-            moved = directory / f"{name}.zcode-log-{count}"
-            log_dir.rename(moved)
-            error = error.replace(str(log_dir), str(moved))
     line = f"--- fallback: {old} → {model}: {error}"
     state.write_tried_errors(name, [*state.read_tried_errors(name), error.replace("\n", " ")])
     spawn.cmd_spawn(
         name,
         state.read(name, "slot") or state.read_role(name),
         client=client,
-        zcode=zcode,
         cwd=state.read_cwd(name),
         agent=harness or None,
         model=model or None,
@@ -735,12 +704,11 @@ def _fallback_switch(
     error: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> str:
     from . import wt
 
     with wt.admission(state.read_cwd(name)):
-        return _fallback_switch_inner(name, error, client=client, zcode=zcode)
+        return _fallback_switch_inner(name, error, client=client)
 
 
 def _fallback_message(name: str) -> str:
@@ -768,20 +736,13 @@ def _answer_turn(
     note: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> Settlement:
-    code, result = _dispatch_prompt(name, message, timeout, tag, False, client=client, zcode=zcode)
-    if _kind(name) == "zcode":
-        marker = zcode.exit_marker(name)
-        if marker and Path(marker).is_file():
-            return Settlement(zcode.print_exit(name), True)
-        if code != 0 or result == "timeout":
-            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
-    elif code != 0:
+    code, result = _dispatch_prompt(name, message, timeout, tag, False, client=client)
+    if code != 0:
         if "timeout" in result:
-            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
+            return Settlement(still_working(name, note, client=client), False)
         _dispatch_error(name, result, code)
-    return settle_ask(name, timeout, client=client, zcode=zcode)
+    return settle_ask(name, timeout, client=client)
 
 
 def _claims_block(claims: verify.Claims) -> str:
@@ -892,35 +853,23 @@ def settle_ask(
     timeout: int,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> Settlement:
     verify.raise_if_cancelled()
     directory = environment.run_dir()
     kind = _kind(name)
-    state_value = ""
-    if kind == "zcode":
-        state_value = zcode.settled_state(name)
-        if state_value == "cancelled":
-            return Settlement(
-                "STATUS: cancelled\n--- screen tail:\n" + _screen_tail(name, client, zcode),
-                True,
-            )
-        marker = zcode.exit_marker(name)
-        if state_value != "completed" and marker and Path(marker).is_file():
-            return Settlement(zcode.print_exit(name), True)
-    status = "" if kind == "zcode" and state_value == "completed" else _agent_status(name, client)
+    status = _agent_status(name, client)
     if status == "blocked":
         return Settlement(
-            "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, client, zcode),
+            "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, client),
             True,
         )
-    text = _reply_text(name, client, zcode)
-    error = _provider_error(name, client, zcode)
-    if kind != "zcode" and not text and not error:
+    text = _reply_text(name, client)
+    error = _provider_error(name, client)
+    if not text and not error:
         for delay in REPLY_SETTLE_DELAYS_S:
             time.sleep(delay)
-            text = _reply_text(name, client, zcode)
-            error = _provider_error(name, client, zcode)
+            text = _reply_text(name, client)
+            error = _provider_error(name, client)
             if text or error:
                 break
     if error:
@@ -930,19 +879,12 @@ def settle_ask(
                 skip = _fallback_refusal(name)
                 if not skip:
                     message = _fallback_message(name)
-                    if kind == "zcode":
-                        archived_errors = [reply.sanitize_provider_error(error)]
-                    else:
-                        archived_errors = [
-                            reply.sanitize_provider_error(item)
-                            for item in _provider_errors(name, client, zcode)
-                        ]
-                    failed_at = _error_ts(name, client, zcode)
-                    line = _fallback_switch(name, error, client=client, zcode=zcode)
-                    if kind == "zcode":
-                        tried_errors = state.read_tried_errors(name)
-                        if tried_errors:
-                            archived_errors = [reply.sanitize_provider_error(tried_errors[-1])]
+                    archived_errors = [
+                        reply.sanitize_provider_error(item)
+                        for item in _provider_errors(name, client)
+                    ]
+                    failed_at = _error_ts(name, client)
+                    line = _fallback_switch(name, error, client=client)
                     state.append_archived_provider_errors(name, archived_errors)
                     _close_turn_model_time(name, failed_at)
                     state.write_turn_start(name, int(time.time()))
@@ -953,7 +895,6 @@ def settle_ask(
                         "fallback",
                         "moved to a fallback model",
                         client=client,
-                        zcode=zcode,
                     )
                     return Settlement("\n".join([line, result.output]), result.settled)
             lines = [
@@ -1041,7 +982,7 @@ def settle_ask(
                 else:
                     state.write_critic_disposition(name, "provider_error", error)
                 archived_p = state.read_archived_provider_errors(name)
-                session_p = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+                session_p = _provider_errors(name, client)
                 state.write_provider_errors(
                     name,
                     [
@@ -1055,7 +996,7 @@ def settle_ask(
                     run_dir=directory,
                     run_root=environment.run_root(),
                     reply=text,
-                    ctx=_ctx(name, client, zcode),
+                    ctx=_ctx(name, client),
                     status_override=(
                         f"STATUS: {critic_kind_p}"
                         if critic_kind_p is not None
@@ -1064,9 +1005,7 @@ def settle_ask(
                 )
             return Settlement("\n".join(lines), True)
         state.touch_retried(name)
-        _close_turn_model_time(name, _error_ts(name, client, zcode))
-        if kind == "zcode":
-            state.append_archived_provider_errors(name, [reply.sanitize_provider_error(error)])
+        _close_turn_model_time(name, _error_ts(name, client))
         state.write_turn_start(name, int(time.time()))
         return _answer_turn(
             name,
@@ -1077,14 +1016,13 @@ def settle_ask(
             "retry",
             "was retried after a provider error",
             client=client,
-            zcode=zcode,
         )
     archived_errors = state.read_archived_provider_errors(name)
     if text:
-        replied = _reply_ts(name, client, zcode)
+        replied = _reply_ts(name, client)
         state.write_reply_ts(name, replied)
         _close_turn_model_time(name, replied)
-    session_errors = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+    session_errors = _provider_errors(name, client)
     state.write_provider_errors(
         name,
         [*archived_errors, *[reply.sanitize_provider_error(item) for item in session_errors]],
@@ -1441,32 +1379,9 @@ def settle_ask(
         state.remove(name, "reply-ts")
         state.write_turn_start(name, int(time.time()))
         code, dispatch_output = _dispatch_prompt(
-            name, message, timeout, "autofix", False, client=client, zcode=zcode
+            name, message, timeout, "autofix", False, client=client
         )
-        if kind == "zcode":
-            marker = zcode.exit_marker(name)
-            if marker and Path(marker).is_file():
-                return Settlement("\n".join([output, zcode.print_exit(name)]), True)
-            if dispatch_output == "timeout":
-                return Settlement(
-                    "\n".join(
-                        [
-                            output,
-                            still_working(
-                                name,
-                                "was sent an autofix round",
-                                client=client,
-                                zcode=zcode,
-                            ),
-                        ]
-                    ),
-                    False,
-                )
-            if code != 0:
-                sys.stdout.write(output + "\n")
-                sys.stdout.flush()
-                _dispatch_error(name, dispatch_output, code)
-        elif code != 0:
+        if code != 0:
             if "timeout" in dispatch_output:
                 return Settlement(
                     "\n".join(
@@ -1476,7 +1391,6 @@ def settle_ask(
                                 name,
                                 "was sent an autofix round",
                                 client=client,
-                                zcode=zcode,
                             ),
                         ]
                     ),
@@ -1485,7 +1399,7 @@ def settle_ask(
             sys.stdout.write(output + "\n")
             sys.stdout.flush()
             _dispatch_error(name, dispatch_output, code)
-        settled = settle_ask(name, timeout, client=client, zcode=zcode)
+        settled = settle_ask(name, timeout, client=client)
         return Settlement("\n".join([output, settled.output]), settled.settled)
 
     parts: list[str] = []
@@ -1523,7 +1437,7 @@ def settle_ask(
                 f"--- stop: {failed_streak} consecutive STATUS: failed;"
                 " switch method or escalate to owner instead of retrying this agent"
             )
-    result_text = inspect.print_result(name, client=client, zcode=zcode, show_unsettled=False)
+    result_text = inspect.print_result(name, client=client, show_unsettled=False)
     if critic_kind is not None:
         critic_block = ""
     parts.append(result_text)
@@ -1556,7 +1470,7 @@ def settle_ask(
         run_dir=directory,
         run_root=environment.run_root(),
         reply=text,
-        ctx=_ctx(name, client, zcode),
+        ctx=_ctx(name, client),
         now=datetime.fromtimestamp(gate_end).astimezone(),
         status_override=f"STATUS: {critic_kind}" if critic_kind is not None else None,
     )
@@ -1567,7 +1481,6 @@ def _write_review_done(
     name: str,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> None:
     review_id = state.read_review_id(name)
     out_file = state.read_out(name)
@@ -1575,9 +1488,9 @@ def _write_review_done(
         return
     if Path(out_file).stat().st_size == 0:
         return
-    if not reply.reply_done(_reply_text(name, client, zcode)):
+    if not reply.reply_done(_reply_text(name, client)):
         return
-    if _provider_error(name, client, zcode):
+    if _provider_error(name, client):
         return
     gates.record_review_done(review_id, state.read_model(name), run_root=environment.run_root())
 
@@ -1587,22 +1500,21 @@ def finish(
     timeout: int,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     in_finish: bool = False,
 ) -> str:
     directory = environment.run_dir()
     verify.raise_if_cancelled()
     if in_finish:
-        return settle_ask(name, timeout, client=client, zcode=zcode).output
+        return settle_ask(name, timeout, client=client).output
     with settle_lock(directory, name):
         verify.raise_if_cancelled()
         if state.exists(name, "ask-end"):
-            return inspect.print_result(name, client=client, zcode=zcode)
-        result = settle_ask(name, timeout, client=client, zcode=zcode)
+            return inspect.print_result(name, client=client)
+        result = settle_ask(name, timeout, client=client)
         verify.raise_if_cancelled()
         if not result.settled:
             return result.output
-        _write_review_done(name, client=client, zcode=zcode)
+        _write_review_done(name, client=client)
         if _agent_status(name, client) != "blocked":
             state.write_ask_end(name, int(time.time()))
         return result.output

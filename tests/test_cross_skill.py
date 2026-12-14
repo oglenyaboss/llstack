@@ -274,7 +274,11 @@ def test_install_md_scopes_check_to_worker_briefs() -> None:
     assert "worker brief's Check" in rows[0]
 
 
-def test_install_md_zcode_pi_only_wording() -> None:
+def test_install_md_pi_only_wording() -> None:
     install = (ROOT / "INSTALL.md").read_text(encoding="utf-8")
-    assert "ZCode (standard roles" in install
-    assert "experimental UI roles are pi-only" in install
+    assert "The worker executor is pi for every role" in install
+    assert "the experimental UI roles are pi-only" in install
+    assert "executors/zcode.md" not in install
+    assert "`hd resume <name>` to bring pi agents back" in install
+    assert "Retired Codex/ZCode sessions cannot be resumed" in install
+    assert "spawn fresh pi agents" in install

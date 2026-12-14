@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -341,7 +340,7 @@ def test_config_slot_known() -> None:
 
 def test_config_advisor_slot_is_not_builtin(tmp_path: Path) -> None:
     assert config.BUILTIN_SLOTS == ("sidekick", "worker", "scout", "reviewer", "researcher")
-    assert config.CODEX_ROLES == ("scout", "reviewer", "worker")
+    assert config.HARNESSES == ("pi",)
     assert not config.slot_known({"slots": {}}, "advisor")
     configured = {"slots": {"advisor": {"role": "advisor"}}}
     assert config.slot_known(configured, "advisor")
@@ -392,9 +391,9 @@ def test_config_resolve_slot_applies_cli_overrides(tmp_path: Path) -> None:
         "slots": {"worker": {"fallback": [{"model": "q/m2"}]}},
     }
     resolved = config.resolve_slot(
-        cfg, "worker", harness="codex", model="p/m9", thinking="max", env={"HOME": str(tmp_path)}
+        cfg, "worker", harness="pi", model="p/m9", thinking="max", env={"HOME": str(tmp_path)}
     )
-    assert resolved.harness == "codex"
+    assert resolved.harness == "pi"
     assert resolved.model == "p/m9"
     assert resolved.thinking == "max"
     assert resolved.fallback == [config.FallbackEntry(harness="pi", model="q/m2", thinking="low")]
@@ -410,39 +409,27 @@ def test_config_resolve_slot_custom_slot_role(tmp_path: Path) -> None:
 def test_config_chain_entries(tmp_path: Path) -> None:
     cfg = {
         "default": {"harness": "pi", "model": "p/m1"},
-        "slots": {
-            "worker": {"fallback": [{"model": "q/m2"}, {"harness": "codex", "model": "x/y"}]}
-        },
+        "slots": {"worker": {"fallback": [{"model": "q/m2"}, {"harness": "pi", "model": "x/y"}]}},
     }
     resolved = config.resolve_slot(cfg, "worker", env={"HOME": str(tmp_path)})
     assert config.chain_entries(resolved, "worker") == [
         "worker|pi|p/m1",
         "worker fallback[0]|pi|q/m2",
-        "worker fallback[1]|codex|x/y",
+        "worker fallback[1]|pi|x/y",
     ]
 
 
 def test_config_check_harness() -> None:
-    for harness in ("pi", "codex", "zcode"):
-        config.check_harness("cfg.json", "w", harness)
+    config.check_harness("cfg.json", "w", "pi")
+    for retired in ("codex", "zcode"):
+        with pytest.raises(HdError, match="pi-only") as raised:
+            config.check_harness("cfg.json", "w", retired)
+        assert '"pi"' in str(raised.value)
+        assert "config" in str(raised.value)
     with pytest.raises(HdError, match="slot w has no harness in cfg.json"):
         config.check_harness("cfg.json", "w", "")
     with pytest.raises(HdError, match="slot w has an unknown harness 'go' in cfg.json"):
         config.check_harness("cfg.json", "w", "go")
-
-
-def test_config_check_codex_role_rejects_researcher() -> None:
-    with pytest.raises(HdError, match="codex agents run as scout, reviewer or worker only"):
-        config.check_codex_role("cfg.json", "res", "researcher", "codex")
-    config.check_codex_role("cfg.json", "res", "researcher", "pi")
-    config.check_codex_role("cfg.json", "w", "worker", "codex")
-
-
-def test_config_check_codex_role_rejects_advisor() -> None:
-    with pytest.raises(HdError, match="codex agents run as scout, reviewer or worker only"):
-        config.check_codex_role("cfg.json", "adv", "advisor", "codex")
-    config.check_codex_role("cfg.json", "adv", "advisor", "pi")
-    config.check_codex_role("cfg.json", "adv", "advisor", "zcode")
 
 
 @pytest.mark.parametrize(
@@ -487,13 +474,13 @@ def test_state_defaults(hd_paths: HdPaths) -> None:
 
 
 def test_state_model_removal_restores_default(hd_paths: HdPaths) -> None:
-    state.write_kind("w1", "codex")
+    state.write_kind("w1", "pi")
     state.write_model("w1", "p/m")
     assert state.read_model("w1") == "p/m"
     state.write_model("w1", None)
-    assert state.read_model("w1") == "codex default"
+    assert state.read_model("w1") == "pi default"
     state.write_model("w1", "")
-    assert state.read_model("w1") == "codex default"
+    assert state.read_model("w1") == "pi default"
 
 
 def test_state_files_round_trip(hd_paths: HdPaths) -> None:
@@ -510,7 +497,6 @@ def test_state_files_round_trip(hd_paths: HdPaths) -> None:
     state.write_autofix("w1", 2)
     state.write_review_id("w1", "r7")
     state.write_session("w1", "/sessions/s.jsonl")
-    state.write_rollout("w1", "/sessions/rollout.jsonl")
     state.write_claims("w1", "1 0 0 0\nsrc/a.py:3 cited\n")
     state.write_concurrent("w1", ["w2", "w3"])
     assert state.read_role("w1") == "worker"
@@ -526,7 +512,6 @@ def test_state_files_round_trip(hd_paths: HdPaths) -> None:
     assert state.read_autofix("w1") == 2
     assert state.read_review_id("w1") == "r7"
     assert state.read_session("w1") == "/sessions/s.jsonl"
-    assert state.read_rollout("w1") == "/sessions/rollout.jsonl"
     assert state.read_claims("w1") == "1 0 0 0\nsrc/a.py:3 cited"
     assert state.read_concurrent("w1") == ["w2", "w3"]
 
@@ -720,11 +705,6 @@ def test_state_spawn_slot_suffix() -> None:
 
 def test_state_agent_target(hd_paths: HdPaths) -> None:
     assert state.agent_target("w1") == "w1-379c"
-    state.write_kind("w1", "zcode")
-    zcode_dir = hd_paths.run_dir / "w1.zcode"
-    zcode_dir.mkdir()
-    (zcode_dir / "pane").write_text("p1\n", encoding="utf-8")
-    assert state.agent_target("w1") == "p1"
 
 
 def test_state_agent_session_reads_herdr_session(
@@ -736,39 +716,7 @@ def test_state_agent_session_reads_herdr_session(
     assert state.agent_session("w1", herdr.SubprocessHerdr()) == ""
 
 
-def test_state_agent_session_zcode_events(hd_paths: HdPaths) -> None:
-    state.write_kind("w1", "zcode")
-    assert state.agent_session("w1", herdr.SubprocessHerdr()) == str(
-        hd_paths.run_dir / "w1.zcode" / "events.jsonl"
-    )
-
-
-def test_state_agent_session_codex_uses_saved_rollout(hd_paths: HdPaths) -> None:
-    rollout = hd_paths.tmp / "rollout-1.jsonl"
-    rollout.write_text("{}\n", encoding="utf-8")
-    state.write_kind("w1", "codex")
-    state.write_rollout("w1", str(rollout))
-    assert state.agent_session("w1", herdr.SubprocessHerdr()) == str(rollout)
-
-
-def test_state_codex_session_finds_newer_rollout(hd_paths: HdPaths) -> None:
-    out = hd_paths.tmp / "w1-01.md"
-    out.write_text("SESSION-NEEDLE\n", encoding="utf-8")
-    state.write_kind("w1", "codex")
-    state.write_out("w1", str(out))
-    os.utime(state.path("w1", "agent"), (1000, 1000))
-    sessions = hd_paths.home / ".codex" / "sessions"
-    sessions.mkdir(parents=True)
-    stale = sessions / "rollout-0.jsonl"
-    stale.write_text(f"x {out} y\n", encoding="utf-8")
-    os.utime(stale, (1000, 1000))
-    fresh = sessions / "rollout-1.jsonl"
-    fresh.write_text(f"x {out} y\n", encoding="utf-8")
-    assert state.codex_session("w1") == str(fresh)
-    assert state.read_rollout("w1") == str(fresh)
-
-
-def test_state_agent_ctx_pi_and_codex(
+def test_state_agent_ctx_pi(
     hd_paths: HdPaths, fake_herdr: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = hd_paths.tmp / "pi.jsonl"
@@ -794,57 +742,6 @@ def test_state_agent_ctx_pi_and_codex(
     monkeypatch.setenv("FAKE_SESSION", str(session))
     client = herdr.SubprocessHerdr()
     assert state.agent_ctx("w1", client) == "3k"
-    codex = hd_paths.tmp / "codex.jsonl"
-    codex.write_text(
-        json.dumps(
-            {
-                "type": "event_msg",
-                "payload": {
-                    "type": "token_count",
-                    "info": {"last_token_usage": {"input_tokens": 12000}},
-                },
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    state.write_kind("w1", "codex")
-    state.write_rollout("w1", str(codex))
-    assert state.agent_ctx("w1", client) == "12k"
-    state.write_rollout("w1", str(hd_paths.tmp / "absent.jsonl"))
-    assert state.agent_ctx("w1", client) == ""
-
-
-def test_state_agent_ctx_zcode(hd_paths: HdPaths) -> None:
-    database = hd_paths.run_dir / "w1.zcode" / "db" / "db.sqlite"
-    database.parent.mkdir(parents=True)
-    connection = sqlite3.connect(database)
-    connection.execute("CREATE TABLE model_usage (input_tokens INTEGER, started_at TEXT)")
-    connection.execute("INSERT INTO model_usage VALUES (12000, '2024-01-01')")
-    connection.execute("INSERT INTO model_usage VALUES (0, '2024-01-02')")
-    connection.commit()
-    connection.close()
-    state.write_kind("w1", "zcode")
-    assert state.agent_ctx("w1", herdr.SubprocessHerdr()) == "12k"
-
-
-def test_state_agent_ctx_zcode_survives_hash_and_query_in_the_cache_path(
-    hd_paths: HdPaths, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cache = hd_paths.tmp / "cache#frag?query=1"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
-    state.write_kind("w1", "zcode")
-    database = hd_env.run_dir() / "w1.zcode" / "db" / "db.sqlite"
-    database.parent.mkdir(parents=True)
-    connection = sqlite3.connect(database)
-    connection.execute("CREATE TABLE model_usage (input_tokens INTEGER, started_at INTEGER)")
-    connection.execute("INSERT INTO model_usage VALUES (408000, 100)")
-    connection.commit()
-    connection.close()
-    assert state.agent_ctx("w1", herdr.SubprocessHerdr()) == "408k"
-    database.unlink()
-    assert state.agent_ctx("w1", herdr.SubprocessHerdr()) == ""
-    assert not database.exists()
 
 
 def test_state_agent_workspace_uses_matching_worktree(

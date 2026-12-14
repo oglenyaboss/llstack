@@ -13,16 +13,9 @@ from . import state, verify
 from .ask import DEFAULT_TIMEOUT_MS, finish, still_working
 from .errors import HdError
 from .herdr import AgentWaitHandle, HerdrClient
-from .zcode_iface import ZCodeAdapter
 
 CANCEL_GRACE_S = 0.2
 POLL_INTERVAL_S = 0.05
-# ponytail: 50 ms slices starve any real `herdr agent get` slower than the slice, so a 50-400 ms
-# probe never reports `blocked` and `hd wait` burns the whole deadline; 400 ms lets a typical
-# slow probe report blocked while a signal still cleans up under 1 s. Remaining ceiling: a
-# probe slower than 400 ms still starves. Upgrade path: make the probe a cancellable process
-# handle instead of slicing.
-ZCODE_SLICE_MS = 400
 SIGNAL_CODES: dict[int, int] = {
     signal.SIGTERM: 143,
     signal.SIGINT: 130,
@@ -75,37 +68,14 @@ class _Handles:
             handle.kill()
 
 
-def _wait_zcode(
-    name: str,
-    timeout: int,
-    zcode: ZCodeAdapter,
-    cancelled: threading.Event,
-) -> str:
-    deadline = time.monotonic() + timeout / 1000.0
-    while True:
-        if cancelled.is_set():
-            return "timeout"
-        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        result = zcode.wait_turn(name, min(ZCODE_SLICE_MS, remaining_ms))
-        if result != "timeout":
-            return "ready"
-        if cancelled.is_set() or time.monotonic() >= deadline:
-            return "timeout"
-
-
 def _wait_state(
     name: str,
     timeout: int,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     handles: _Handles,
     cancelled: threading.Event,
 ) -> str:
-    if state.read_kind(name) == "zcode":
-        if not zcode.has_pending_request(name):
-            return f"err:no pending request for {name}"
-        return _wait_zcode(name, timeout, zcode, cancelled)
     handle = client.agent_wait_handle(state.agent_target(name), timeout_ms=timeout)
     handles.add(name, handle)
     try:
@@ -130,7 +100,6 @@ def _wait_phase(
     timeout: int,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
     handles: _Handles,
     cancelled: threading.Event,
     stop: dict[str, int],
@@ -145,7 +114,6 @@ def _wait_phase(
                 name,
                 timeout,
                 client=client,
-                zcode=zcode,
                 handles=handles,
                 cancelled=cancelled,
             ): name
@@ -203,7 +171,6 @@ def wait_one(
     timeout: int,
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> str:
     handles = _Handles()
     cancelled = threading.Event()
@@ -215,7 +182,6 @@ def wait_one(
             [name],
             timeout,
             client=client,
-            zcode=zcode,
             handles=handles,
             cancelled=cancelled,
             stop=stop,
@@ -227,9 +193,9 @@ def wait_one(
         if result.startswith("err:"):
             raise HdError(result[len("err:") :])
         if result == "timeout":
-            return still_working(name, "", client=client, zcode=zcode)
+            return still_working(name, "", client=client)
         verify.raise_if_cancelled()
-        output = finish(name, timeout, client=client, zcode=zcode)
+        output = finish(name, timeout, client=client)
         verify.raise_if_cancelled()
         return output
     finally:
@@ -301,7 +267,6 @@ def _settle_finished(
     results: dict[str, str],
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> tuple[list[str], int, set[str]]:
     parts: list[str] = []
     overall_rc = 0
@@ -312,13 +277,13 @@ def _settle_finished(
         try:
             value = results.get(name, "err:wait failed")
             if value == "timeout":
-                parts.append(still_working(name, "", client=client, zcode=zcode))
+                parts.append(still_working(name, "", client=client))
                 still_open.add(name)
             elif value.startswith("err:"):
                 print(f"hd: {value[len('err:') :]}", file=sys.stderr)
                 overall_rc = 1
             else:
-                settled = finish(name, timeout, client=client, zcode=zcode)
+                settled = finish(name, timeout, client=client)
                 parts.append(settled)
                 if not state.exists(name, "ask-end") and "STATUS: still_working" in settled:
                     still_open.add(name)
@@ -346,11 +311,8 @@ def _settle_batch(
     results: dict[str, str],
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> str:
-    parts, overall_rc, _still_open = _settle_finished(
-        names, timeout, results, client=client, zcode=zcode
-    )
+    parts, overall_rc, _still_open = _settle_finished(names, timeout, results, client=client)
     return _emit(parts, overall_rc)
 
 
@@ -360,7 +322,6 @@ def _settle_any(
     results: dict[str, str],
     *,
     client: HerdrClient,
-    zcode: ZCodeAdapter,
 ) -> str:
     finished = [
         name
@@ -369,20 +330,18 @@ def _settle_any(
     ]
     pending = {name for name in names if name not in finished}
     if not finished:
-        return _settle_batch(names, timeout, results, client=client, zcode=zcode)
-    parts, overall_rc, still_open = _settle_finished(
-        finished, timeout, results, client=client, zcode=zcode
-    )
+        return _settle_batch(names, timeout, results, client=client)
+    parts, overall_rc, still_open = _settle_finished(finished, timeout, results, client=client)
     remaining = [name for name in names if name in pending or name in still_open]
     if remaining:
         parts.append(f"--- still_working: {' '.join(remaining)}")
     return _emit(parts, overall_rc)
 
 
-def cmd_wait(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) -> str:
+def cmd_wait(arguments: Sequence[str], client: HerdrClient) -> str:
     names, timeout, wait_any = _parse(arguments)
     if len(names) == 1:
-        return wait_one(names[0], timeout, client=client, zcode=zcode)
+        return wait_one(names[0], timeout, client=client)
     handles = _Handles()
     cancelled = threading.Event()
     stop = {"code": 0}
@@ -393,7 +352,6 @@ def cmd_wait(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter)
             names,
             timeout,
             client=client,
-            zcode=zcode,
             handles=handles,
             cancelled=cancelled,
             stop=stop,
@@ -403,8 +361,8 @@ def cmd_wait(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter)
         if stop["code"]:
             raise SystemExit(stop["code"])
         if wait_any:
-            return _settle_any(names, timeout, results, client=client, zcode=zcode)
-        return _settle_batch(names, timeout, results, client=client, zcode=zcode)
+            return _settle_any(names, timeout, results, client=client)
+        return _settle_batch(names, timeout, results, client=client)
     finally:
         handles.kill_all()
         verify.end_cancellation()

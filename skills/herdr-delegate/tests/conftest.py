@@ -23,7 +23,7 @@ WORKSPACE_ID = "w1"
 PROC = Path("/proc")
 DEAD_PROCESS_STATES = frozenset({"Z", "X", "x"})
 DEFAULT_CONFIG: dict[str, object] = {"default": {"harness": "pi", "model": "prov/m1"}}
-REMOVED_PREFIXES = ("HD_", "HERDR_", "ZCODE_")
+REMOVED_PREFIXES = ("HD_", "HERDR_")
 REMOVED_NAMES = (
     "FAKE_DIR",
     "FAKE_SHELL_PID",
@@ -94,42 +94,6 @@ def write_payload(name: str, text: str = "payload\n") -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
-
-
-def zstate(name: str = "w1") -> Path:
-    return state_file(f"{name}.zcode")
-
-
-def event(state: Path, record: dict) -> None:
-    with open(Path(state) / "events.jsonl", "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record) + "\n")
-
-
-def log(state: Path, record: dict) -> None:
-    directory = Path(state) / "log"
-    directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / "zcode-test.jsonl", "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record) + "\n")
-
-
-def report(pane: str, pane_state: str) -> None:
-    subprocess.run(
-        [
-            "herdr",
-            "pane",
-            "report-agent",
-            "--source",
-            "llstack:zcode",
-            "--agent",
-            "zcode",
-            "--state",
-            pane_state,
-            pane,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
 
 
 def counter(name: str) -> int:

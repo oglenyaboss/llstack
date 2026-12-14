@@ -111,7 +111,7 @@ Three extensions of this skill live beside it, off by default and outside the re
 
 These are documented limits, not security boundaries. Hand a brief to an agent only when you would run its Check yourself.
 
-- **Read-only roles are an instruction, not a sandbox.** A scout, advisor or reviewer has `write` so it can produce its payload, and a Codex scout or reviewer runs with `-s workspace-write` (Codex does not run `advisor`). A Codex worker runs with `-s danger-full-access`, because the workspace-write sandbox blocks the network and the build caches outside the repo that its tests need. A misbehaving scout, advisor or reviewer can change the working tree; `hd diff` and `git status` are how you find out.
+- **Read-only roles are an instruction, not a sandbox.** A scout, advisor or reviewer has `write` so it can produce its payload. A misbehaving scout, advisor or reviewer can change the working tree; `hd diff` and `git status` are how you find out.
 - **Agents belong to the pane that spawned them.** `hd` refuses to run when the pane in `HERDR_PANE_ID` is not an ancestor of the calling process, so one lead cannot drive another lead's agents by setting its environment. A lead restarted in a new pane does not pick up the old pane's agents. `hd validate` is the only exception: it checks a local brief file offline, without Herdr, config, or a session, so it needs no pane.
 - **Scope is checked after the turn.** `hd` snapshots the tree before the ask and lists changed files outside Scope after it. Nothing stops the write while it happens. `hd` blocks concurrent asks involving a worker in the same git worktree; do not run `git rebase`, `reset`, or fast-forward in a worker's active worktree while its ask is running (external edits or merges still land in diff/Scope, a diverged `HEAD` skips outside-Scope autofix, and parallel read-only asks in the same tree appear under `--- concurrent`, so their changes land in this ask's lists). Give parallel writers their own worktrees.
 - **Check is an arbitrary shell command.** It comes from the brief and runs in the agent's cwd with a 10 minute cap. Treat a brief as code, because `hd` runs part of it.
@@ -119,9 +119,9 @@ These are documented limits, not security boundaries. Hand a brief to an agent o
 
 ## Requirements
 
-`python3` 3.9+, `bash` (for each brief's Check, red, and Scope matching), and `git` 2.31+. Herdr, with the lead running inside a pane (`HERDR_ENV=1`), and any Herdr integration its executor needs. An executor on `PATH`: pi (every role), Codex (scouts, reviewers and workers), or ZCode (standard roles after [its one-time setup](executors/zcode.md); experimental UI roles are pi-only). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real Herdr panes have been on Linux.
+`python3` 3.9+, `bash` (for each brief's Check, red, and Scope matching), and `git` 2.31+. Herdr, with the lead running inside a pane (`HERDR_ENV=1`), and any Herdr integration its executor needs. The only worker executor is `pi` on `PATH` (every role; the experimental UI roles are pi-only). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real Herdr panes have been on Linux.
 
-The harness, model and thinking come from the [config file](#configuration); `PI_CODING_AGENT_DIR` points at pi's agent directory. For ZCode, the model is `providerId/modelId`, thinking needs model support, and provider keys stay in its personal config; [executors/zcode.md](executors/zcode.md) has its private profile and limits. Per agent: `hd spawn <name> <slot> --agent codex --model M --thinking T --cwd DIR`.
+The harness, model and thinking come from the [config file](#configuration); `PI_CODING_AGENT_DIR` points at pi's agent directory. Per agent: `hd spawn <name> <slot> --agent pi --model M --thinking T --cwd DIR`.
 
 ## Configuration
 
@@ -129,7 +129,7 @@ The harness, model and thinking come from the [config file](#configuration); `PI
 
 ```json
 {
-  "default": {"harness": "zcode", "model": "provA/model-a", "thinking": "max",
+  "default": {"harness": "pi", "model": "provA/model-a", "thinking": "max",
               "fallback": [{"harness": "pi", "model": "provB/model-a"}]},
   "slots": {
     "researcher": {"harness": "pi", "model": "provB/model-a",
@@ -142,14 +142,14 @@ The harness, model and thinking come from the [config file](#configuration); `PI
                   "fallback": []},
     "ui-worker": {"role": "worker", "harness": "pi", "model": "<model>",
                   "fallback": []},
-    "skeptic": {"role": "reviewer", "harness": "codex", "model": "<model>"}
+    "skeptic": {"role": "reviewer", "harness": "pi", "model": "<model>"}
   },
   "providers": {"provA": {"pi_extension": "~/path/to/provA-extension.ts"}}
 }
 ```
 
 - A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `designer` and `ui-critic` are likewise not built in and are pi-only: `hd spawn <name> designer` (or `ui-critic`) refuses an unconfigured slot, a slot-local `model` is required (a strong `<model>` written explicitly in the slot — inheriting `default.model` is refused), and no fallback chain is allowed (`"fallback": []`). A settled-IA UI task instead uses a named strong slot such as `ui-worker` with `"role": "worker"` and `"fallback": []` under the normal worker gates. `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
-- `model` is written the harness's way: pi's exact ID from `pi --list-models`, Codex's model name, ZCode's `providerId/modelId`. Codex reads `thinking` as its reasoning effort, with `max` sent as `xhigh`.
+- `model` is pi's exact ID from `pi --list-models`; `thinking` is pi's thinking level.
 - `pi_extensions` load into every pi agent of the slot; `providers.<id>.pi_extension` loads when a pi model of the slot, or of its fallback, belongs to provider `<id>`. A researcher on pi needs a web-search extension here. An `advisor` needs none: it finds external facts through a researcher's payload and reaches `context7` through `tool_search`.
 - `fallback` lists replacements, each overriding `harness`, `model` or `thinking`. When a provider error survives the one retry, `hd` closes the agent's pane, starts the same name on the next replacement with a fresh session, sends the brief again, and prints `--- fallback: <model> → <model>: <error>`. The agent stays on the replacement; a new spawn starts from the slot's own model.
 - `--agent`, `--model` and `--thinking` override the slot for that one agent.

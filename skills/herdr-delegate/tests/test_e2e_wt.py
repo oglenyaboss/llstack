@@ -623,21 +623,6 @@ def test_failed_git_add_cleans_provisional_entry(hd_env: HdEnv) -> None:
     assert registry(hd_env, "feat-b")["slot"] == 1
 
 
-def test_zcode_live_pane_blocks_removal(hd_env: HdEnv) -> None:
-    from test_e2e_zcode import zcode_setup
-
-    zcode_setup(hd_env)
-    a = hd_env.hd("wt", "create", "feat-a")
-    assert a.returncode == 0, a.output
-    spawned = hd_env.hd("spawn", "w1", "worker", "--cwd", a.output.strip())
-    assert spawned.returncode == 0, spawned.output
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force")
-    assert refused.returncode == 1 and "w1" in refused.output
-    assert hd_env.hd("stop", "w1").returncode == 0
-    removed = hd_env.hd("wt", "rm", "feat-a")
-    assert removed.returncode == 0, removed.output
-
-
 def test_setup_hook_env_and_clean_stdout(hd_env: HdEnv) -> None:
     import subprocess
 
