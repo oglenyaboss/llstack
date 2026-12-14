@@ -26,7 +26,9 @@ import pytest
 from conftest import HdEnv, copied_skill
 
 SKILL = Path(__file__).resolve().parents[1]
-BANNER = "herdr-delegate: you are the lead; these agents are still running (name role status pane):"
+BANNER = (
+    "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):"
+)
 AUTHOR_PATH = re.compile(r"/(?:home|Users)/[^/\s]+/")
 FIXED_DRIVER_PATH = "~/.claude/skills"
 HARDWIRED_MODEL = re.compile(r"opencode-go|deepseek|qwen|anthropic/|openai/")
@@ -93,7 +95,7 @@ def test_hygiene_driver_is_executable() -> None:
 
     Covers the Python driver and the two Python fakes in ``tests/pyfake/``.
     """
-    for name in ("hd", "tests/pyfake/herdr", "tests/pyfake/pi"):
+    for name in ("hd", "tests/pyfake/pi"):
         path = SKILL / name
         assert os.access(path, os.X_OK), f"{name} is not executable"
 
@@ -318,6 +320,6 @@ def test_compact_hook_prints_roster_then_skill(hd_env: HdEnv, shell: str) -> Non
     result = shell_run(copy / "on-compact.sh", shell, hd_env, {"HERDR_ENV": "1"})
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
-    roster = "w1 worker idle p1 ctx= model=prov/m1"
+    roster = "w1 worker idle ctx= model=prov/m1"
     expected = f"{BANNER}\n{roster}\n\n" + (copy / "SKILL.md").read_text(encoding="utf-8")
     assert result.stdout == expected

@@ -3,14 +3,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, herdr, state, verify, wt
+from . import config, gitops, progress, state, verify, wt
 from . import env as environment
 from .errors import HdError
-from .herdr import HerdrClient, json_field
+from .transport import ProgressSinkSpec, WorkerLaunch, WorkerTransport
 
 PI_FLAGS = (
     "--no-extensions",
@@ -58,56 +57,6 @@ def _directory(value: str | None) -> str:
     if not os.path.isdir(target):
         raise HdError(f"no such directory: {target}")
     return os.path.abspath(target)
-
-
-def _viewport_rows(pane: object) -> int:
-    if not isinstance(pane, dict):
-        return 0
-    scroll = pane.get("scroll")
-    if not isinstance(scroll, dict):
-        return 0
-    rows = scroll.get("viewport_rows")
-    return rows if isinstance(rows, int) and not isinstance(rows, bool) else 0
-
-
-def place_pane(cwd: str, *, client: HerdrClient) -> str:
-    worktree_env = wt.worktree_env(cwd)
-    workspace = state.agent_workspace(cwd, client)
-    tab_file = environment.run_dir() / f"tab-{workspace}"
-    try:
-        tab = tab_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        tab = ""
-    anchor = ""
-    direction = ""
-    if tab:
-        panes = json_field(client.pane_list(workspace), "result", "panes")
-        if isinstance(panes, list):
-            listed = [pane for pane in panes if isinstance(pane, dict)]
-            matching = [pane for pane in listed if pane.get("tab_id") == tab]
-            if len(matching) == 1:
-                anchor = str(matching[0].get("pane_id") or "")
-                direction = "right"
-            elif len(matching) in (2, 3):
-                anchor = str(max(matching, key=_viewport_rows).get("pane_id") or "")
-                direction = "down"
-    if anchor and direction:
-        completed = client.pane_split(
-            anchor, direction=direction, cwd=cwd, env=worktree_env, no_focus=True
-        )
-        pane = json_field(completed, "result", "pane", "pane_id")
-        if not isinstance(pane, str) or not pane:
-            raise HdError(f"pane split failed in {cwd}: {completed.stderr.strip()}")
-        return pane
-    completed = client.tab_create(
-        workspace, cwd=cwd, label=f"agents {Path.cwd().name}", env=worktree_env, no_focus=True
-    )
-    tab_id = json_field(completed, "result", "tab", "tab_id")
-    pane = json_field(completed, "result", "root_pane", "pane_id")
-    if not isinstance(tab_id, str) or not isinstance(pane, str) or not pane:
-        raise HdError(f"tab create failed in {cwd}: {completed.stderr.strip()}")
-    tab_file.write_text(f"{tab_id}\n", encoding="utf-8")
-    return pane
 
 
 def _canonical_pi_model(model: str, catalog: str) -> str:
@@ -186,7 +135,6 @@ def validate_slot_models(
 
 
 def record_spawn(
-    pane: str,
     *,
     name: str,
     role: str,
@@ -198,11 +146,9 @@ def record_spawn(
     fallback: str,
     keep_ask_state: bool,
 ) -> None:
-    state.preserve_pane(name, pane)
+    for suffix in ("pane", "target", "herdr-endpoint", "session", "turn-id", "reply-text"):
+        state.remove(name, suffix)
     state.write_cwd(name, os.path.realpath(cwd))
-    state.write(name, "pane", pane)
-    state.write(name, "target", environment.target(name))
-    state.write(name, "herdr-endpoint", wt.endpoint())
     state.write_role(name, role)
     if not keep_ask_state:
         state.close_ask(name)
@@ -222,31 +168,8 @@ def record_spawn(
     state.write_raw(name, "fallback", fallback + "\n")
 
 
-def start_agent(
-    name: str, harness: str, pane: str, command: Sequence[str], *, client: HerdrClient
-) -> None:
-    completed = client.agent_start(
-        environment.target(name), kind=harness, pane=pane, command=command
-    )
-    if completed.returncode != 0:
-        screen = client.pane_read(pane, source="visible")
-        raise HdError(f"spawn: agent not ready; screen:\n{screen.stdout}")
-
-
-def project_context_args(cwd: str) -> list[str]:
-    arguments: list[str] = []
-    for file in state.project_context_files(cwd):
-        arguments += ["--append-system-prompt", str(file)]
-    return arguments
-
-
 def pi_extension_args(resolved: config.ResolvedSlot) -> list[str]:
-    source = environment.environment()
-    agent_dir = Path(source.get("PI_CODING_AGENT_DIR") or str(environment.home() / ".pi" / "agent"))
     arguments = list(PI_FLAGS)
-    state_file = agent_dir / "extensions" / "herdr-agent-state.ts"
-    if state_file.is_file():
-        arguments += ["-e", str(state_file)]
     for extension in resolved.extensions:
         arguments += ["-e", extension]
     return arguments
@@ -269,7 +192,7 @@ def _cmd_spawn(
     name: str,
     slot: str,
     *,
-    client: HerdrClient,
+    transport: WorkerTransport,
     agent: str | None = None,
     cwd: str | None = None,
     model: str | None = None,
@@ -278,6 +201,8 @@ def _cmd_spawn(
     keep_ask_state: bool = False,
 ) -> str:
     directory = _directory(cwd)
+    if transport.probe(environment.run_dir(), name) == "alive":
+        raise HdError(f"worker {name} is already running")
     path = config.config_path()
     cfg = config.load_config(path)
     if not config.slot_known(cfg, slot):
@@ -342,15 +267,8 @@ def _cmd_spawn(
                     f"cannot spawn {name}: interrupted red run at {red} recorded cwd"
                     f" {old_cwd} is not a directory; backup left intact"
                 )
-            verify.restore_red(herdr.tree_root(old_cwd), red)
-    session_args = ["--session", session] if session else []
-    model_args = ["--model", resolved.model]
-    if resolved.thinking:
-        model_args += ["--thinking", resolved.thinking]
-    context_args = project_context_args(directory)
-    pane = place_pane(directory, client=client)
+            verify.restore_red(gitops.tree_root(old_cwd), red)
     record_spawn(
-        pane,
         name=name,
         role=resolved.role,
         harness="pi",
@@ -361,28 +279,38 @@ def _cmd_spawn(
         fallback=fallback,
         keep_ask_state=keep_ask_state,
     )
-    start_agent(
-        name,
-        "pi",
-        pane,
-        [
-            *extensions,
-            *session_args,
-            *PI_MODEL_FLAGS,
-            *context_args,
-            *model_args,
-            "--tools",
-            tools,
-            "--append-system-prompt",
-            str(role_file),
-            "--append-system-prompt",
-            str(environment.skill_dir() / "roles" / "_envelope.md"),
-        ],
-        client=client,
+    run_dir = environment.run_dir()
+    launch = WorkerLaunch(
+        run_dir=run_dir,
+        name=name,
+        cwd=Path(directory),
+        model=resolved.model,
+        thinking=resolved.thinking or None,
+        tools=tuple(item for item in tools.split(",") if item),
+        system_prompts=(
+            *state.project_context_files(directory),
+            role_file,
+            environment.skill_dir() / "roles" / "_envelope.md",
+        ),
+        extensions=(
+            Path("builtin:mcp"),
+            Path("builtin:tool-search"),
+            Path("builtin:codemode"),
+            *(Path(item) for item in resolved.extensions),
+        ),
+        session_dir=run_dir / "pi-sessions",
+        resume_session=Path(session) if session else None,
+        extra_env=tuple(sorted(wt.worktree_env(directory).items())),
+        progress_target=progress.resolve_progress_target(environment.environment()),
+        progress_sink=ProgressSinkSpec(kind="sheprd", run_root=str(environment.run_root())),
     )
+    status = transport.spawn(launch)
+    state.write_cwd(name, os.path.realpath(directory))
+    if status.session_file:
+        state.write_session(name, status.session_file)
     return (
         f"spawned {name} role={resolved.role}{state.spawn_slot_suffix(slot, resolved.role)}"
-        f" pane={pane} model={resolved.model} cwd={directory}"
+        f" model={resolved.model} cwd={directory}"
     )
 
 
@@ -390,7 +318,7 @@ def cmd_spawn(
     name: str,
     slot: str,
     *,
-    client: HerdrClient,
+    transport: WorkerTransport,
     agent: str | None = None,
     cwd: str | None = None,
     model: str | None = None,
@@ -407,7 +335,7 @@ def cmd_spawn(
             return cmd_spawn(
                 name,
                 slot,
-                client=client,
+                transport=transport,
                 agent=agent,
                 cwd=target,
                 model=model,
@@ -422,7 +350,7 @@ def cmd_spawn(
         return _cmd_spawn(
             name,
             slot,
-            client=client,
+            transport=transport,
             agent=agent,
             cwd=directory,
             model=model,
@@ -437,22 +365,21 @@ def cmd_spawn(
         return run()
 
 
-def agent_pane(name: str, *, client: HerdrClient) -> str:
-    pane = json_field(client.agent_get(environment.target(name)), "result", "agent", "pane_id")
-    return pane if isinstance(pane, str) else ""
-
-
-def cmd_stop(name: str, *, client: HerdrClient) -> str:
-    pane = agent_pane(name, client=client)
-    if not pane:
-        raise HdError(f"no pane for {name}")
-    state.write_session(name, state.agent_session(name, client))
-    completed = client.pane_close(pane)
-    if completed.returncode != 0:
-        raise HdError(f"could not close pane {pane} for {name}: {completed.stderr.strip()}")
+def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
+    run_dir = environment.run_dir()
+    status = transport.status(run_dir, name)
+    session = status.session_file or state.read_session(name)
+    if status.liveness == "dead" and not session and not state.exists(name, "role"):
+        raise HdError(f"no worker {name}")
+    if status.liveness == "dead" and not state.exists(name, "cwd"):
+        raise HdError(f"no worker {name}")
+    transport.stop(run_dir, name)
+    if session:
+        state.write_session(name, session)
     state.remove(name, "mark")
+    state.remove(name, "turn-id")
     state.close_ask(name)
-    return f"stopped {name} ({pane}); bring back with: hd resume {name}"
+    return f"stopped {name}; bring back with: hd resume {name}"
 
 
 def _retired_resume_error(name: str) -> HdError:
@@ -469,7 +396,7 @@ def _retired_resume_error(name: str) -> HdError:
 def _cmd_resume(
     name: str,
     *,
-    client: HerdrClient,
+    transport: WorkerTransport,
     cwd: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
@@ -509,7 +436,7 @@ def _cmd_resume(
     output = cmd_spawn(
         name,
         slot,
-        client=client,
+        transport=transport,
         agent=saved.get("agent"),
         cwd=saved.get("cwd"),
         model=saved.get("model"),
@@ -533,7 +460,7 @@ def _cmd_resume(
 def cmd_resume(
     name: str,
     *,
-    client: HerdrClient,
+    transport: WorkerTransport,
     cwd: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
@@ -543,9 +470,6 @@ def cmd_resume(
     directory = environment.run_dir()
     suffixes = (
         "cwd",
-        "pane",
-        "target",
-        "herdr-endpoint",
         "role",
         "slot",
         "agent",
@@ -555,19 +479,19 @@ def cmd_resume(
         "out",
         "mark",
         "session",
+        "turn-id",
+        "reply-text",
     )
     paths = [state.path(name, suffix) for suffix in suffixes]
     prior = {p.name: p.read_bytes() for p in paths if p.is_file()}
-    old_pane = state.read(name, "pane")
     try:
-        return _cmd_resume(name, client=client, cwd=cwd, model=model, thinking=thinking)
+        return _cmd_resume(name, transport=transport, cwd=cwd, model=model, thinking=thinking)
     except BaseException:
-        pane = state.read(name, "pane")
-        if pane and pane != old_pane:
-            guard = f"{name}-resume-{uuid.uuid4().hex}"
-            for suffix in ("cwd", "pane", "herdr-endpoint"):
-                state.write(guard, suffix, state.read(name, suffix))
-            state.write(guard, "ask-start", "0")
+        try:
+            if transport.probe(directory, name) == "alive":
+                transport.stop(directory, name)
+        except Exception:
+            pass
         for p in paths:
             if p.is_file() and p.name not in prior:
                 p.unlink()

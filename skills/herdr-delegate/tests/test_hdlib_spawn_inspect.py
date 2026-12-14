@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,11 +12,12 @@ from typing import Any
 import hdlib.ask as ask
 import hdlib.cli as cli
 import hdlib.env as hd_env
-import hdlib.herdr as herdr
+import hdlib.gitops as gitops
 import hdlib.inspect as inspect
 import hdlib.spawn as spawn
 import hdlib.state as state
 import pytest
+from conftest import FakeTransport
 from hdlib.config import FallbackEntry
 from hdlib.errors import HdError
 
@@ -39,287 +40,6 @@ def git(repo: Path, *args: str) -> str:
         check=True,
     )
     return done.stdout
-
-
-class FakeHerdr:
-    def __init__(self, workspace: str, checkout: str, session_dir: Path) -> None:
-        self.workspace = workspace
-        self.checkout = checkout
-        self.session_dir = session_dir
-        self.session_dir.mkdir(parents=True, exist_ok=True)
-        self.calls: list[list[str]] = []
-        self.tabs: dict[str, list[str]] = {}
-        self.panes: dict[str, dict[str, Any]] = {}
-        self.agents: dict[str, dict[str, Any]] = {}
-        self.screens: dict[str, str] = {}
-        self.recent_error: str = ""
-        self.visible_screens: dict[str, str] = {}
-        self.close_failures: set[str] = set()
-        self.pane_seq = 0
-        self.tab_seq = 0
-
-    def matching(self, *prefix: str) -> list[list[str]]:
-        return [call for call in self.calls if call[: len(prefix)] == list(prefix)]
-
-    def new_pane(self, tab: str, rows: int) -> str:
-        self.pane_seq += 1
-        pane = f"p{self.pane_seq}"
-        self.panes[pane] = {"tab_id": tab, "rows": rows, "closed": False}
-        self.tabs[tab].append(pane)
-        return pane
-
-    def run(self, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        self.calls.append(list(args))
-        return completed()
-
-    def agent_get(
-        self, target: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "get", target])
-        agent = self.agents.get(target)
-        if agent is None:
-            return completed(returncode=1, stderr=f"agent target {target} not found")
-        return completed(json.dumps({"result": {"agent": agent}}))
-
-    def agent_start(
-        self,
-        target: str,
-        *,
-        kind: str,
-        pane: str,
-        command: Sequence[str],
-        timeout_ms: int = 60000,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(
-            [
-                "agent",
-                "start",
-                target,
-                "--kind",
-                kind,
-                "--pane",
-                pane,
-                "--timeout",
-                str(timeout_ms),
-                "--",
-                *command,
-            ]
-        )
-        session = self.session_dir / f"{target}.jsonl"
-        if not session.exists():
-            session.write_text("", encoding="utf-8")
-        self.agents[target] = {
-            "agent": kind,
-            "agent_status": "idle",
-            "pane_id": pane,
-            "agent_session": {"value": str(session)},
-        }
-        return completed("{}")
-
-    def agent_prompt(
-        self,
-        target: str,
-        message: str,
-        *,
-        wait: bool = False,
-        until: Sequence[str] | None = None,
-        timeout_ms: int | None = None,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        call = ["agent", "prompt", target, message]
-        if wait:
-            call.append("--wait")
-        for value in until or ():
-            call += ["--until", value]
-        if timeout_ms is not None:
-            call += ["--timeout", str(timeout_ms)]
-        self.calls.append(call)
-        return completed()
-
-    def agent_wait(
-        self, target: str, *, timeout_ms: int | None = None, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "wait", target])
-        return completed()
-
-    def agent_wait_handle(
-        self, target: str, *, timeout_ms: int | None = None
-    ) -> herdr.AgentWaitHandle:
-        raise NotImplementedError
-
-    def agent_read(
-        self,
-        target: str,
-        *,
-        source: str = "recent-unwrapped",
-        lines: int = 40,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "read", target, "--source", source, "--lines", str(lines)])
-        if source == "recent-unwrapped" and self.recent_error:
-            return completed(returncode=1, stderr=self.recent_error)
-        if source == "visible":
-            if target in self.visible_screens:
-                return completed(self.visible_screens[target])
-            if self.recent_error:
-                return completed(returncode=1, stderr="visible also failed")
-        return completed(self.screens.get(target, "SCREEN\n"))
-
-    def agent_rename(
-        self, target: str, new_target: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "rename", target, new_target])
-        return completed()
-
-    def pane_get(
-        self, pane: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "get", pane])
-        info = self.panes.get(pane)
-        if info is None or info["closed"]:
-            return completed(returncode=1, stderr=f"pane {pane} not found")
-        payload = {"pane_id": pane, "tab_id": info["tab_id"], "workspace_id": self.workspace}
-        return completed(json.dumps({"result": {"pane": payload}}))
-
-    def pane_process_info(
-        self, pane: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "process-info", "--pane", pane])
-        return completed(json.dumps({"result": {"process_info": {"shell_pid": 0}}}))
-
-    def pane_split(
-        self,
-        anchor: str,
-        *,
-        direction: str,
-        cwd: str,
-        env: Mapping[str, str] | None = None,
-        no_focus: bool = True,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        args = ["pane", "split", "--pane", anchor, "--direction", direction, "--cwd", cwd]
-        if no_focus:
-            args.append("--no-focus")
-        self.calls.append(args)
-        anchor_info = self.panes.get(anchor)
-        if anchor_info is None or anchor_info["closed"]:
-            return completed(returncode=1, stderr=f"pane {anchor} not found")
-        rows = int(anchor_info["rows"])
-        if direction == "down":
-            rows //= 2
-            anchor_info["rows"] = rows
-        pane = self.new_pane(str(anchor_info["tab_id"]), rows)
-        return completed(json.dumps({"result": {"pane": {"pane_id": pane}}}))
-
-    def pane_list(
-        self, workspace: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "list", "--workspace", workspace])
-        panes = [
-            {
-                "pane_id": pane,
-                "tab_id": info["tab_id"],
-                "scroll": {"viewport_rows": info["rows"]},
-            }
-            for pane, info in self.panes.items()
-            if not info["closed"]
-        ]
-        return completed(json.dumps({"result": {"panes": panes}}))
-
-    def pane_read(
-        self, pane: str, *, source: str = "visible", timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "read", pane, "--source", source])
-        return completed(self.screens.get(pane, "SCREEN TAIL\n"))
-
-    def pane_run(
-        self, pane: str, command: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "run", pane, command])
-        return completed()
-
-    def pane_wait_output(
-        self,
-        pane: str,
-        *,
-        match: str | None = None,
-        timeout_ms: int | None = None,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "wait-output", pane])
-        return completed()
-
-    def pane_send_text(
-        self, pane: str, text: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "send-text", pane, text])
-        return completed()
-
-    def pane_send_keys(
-        self, pane: str, *keys: str, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "send-keys", pane, *keys])
-        return completed()
-
-    def pane_report_agent(
-        self,
-        pane: str,
-        *,
-        source: str,
-        agent: str,
-        state: str,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "report-agent", pane])
-        return completed()
-
-    def pane_release_agent(
-        self, pane: str, *, source: str, agent: str, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "release-agent", pane])
-        return completed()
-
-    def pane_close(
-        self, pane: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "close", pane])
-        if pane in self.close_failures:
-            return completed(returncode=1, stderr=f"pane {pane} is busy")
-        self.panes.setdefault(pane, {"tab_id": "", "rows": 0, "closed": False})["closed"] = True
-        return completed()
-
-    def tab_create(
-        self,
-        workspace: str,
-        *,
-        cwd: str,
-        label: str,
-        env: Mapping[str, str] | None = None,
-        no_focus: bool = True,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        args = ["tab", "create", "--workspace", workspace, "--cwd", cwd, "--label", label]
-        if no_focus:
-            args.append("--no-focus")
-        self.calls.append(args)
-        self.tab_seq += 1
-        tab = f"{workspace}:t{self.tab_seq}"
-        self.tabs[tab] = []
-        pane = self.new_pane(tab, 52)
-        payload = {"tab": {"tab_id": tab}, "root_pane": {"pane_id": pane}}
-        return completed(json.dumps({"result": payload}))
-
-    def tab_get(
-        self, tab: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["tab", "get", tab])
-        return completed()
-
-    def workspace_list(self, *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["workspace", "list"])
-        entry = {"workspace_id": self.workspace, "worktree": {"checkout_path": self.checkout}}
-        return completed(json.dumps({"result": {"workspaces": [entry]}}))
 
 
 @dataclass(frozen=True)
@@ -370,14 +90,15 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
         repo=repo,
         config=config,
         session_dir=root / "sessions",
-        run_dir=cache / "herdr-delegate" / "test_p0",
+        run_dir=cache / "herdr-delegate" / "sessions" / "h1_test_p0",
         run_root=cache / "herdr-delegate",
     )
 
 
 @pytest.fixture
-def fake_herdr(paths: Paths) -> FakeHerdr:
-    return FakeHerdr("w1", str(paths.repo), paths.session_dir)
+def fake_transport(paths: Paths) -> FakeTransport:
+    paths.session_dir.mkdir(parents=True, exist_ok=True)
+    return FakeTransport(paths.session_dir)
 
 
 @pytest.fixture
@@ -403,7 +124,7 @@ def write_config(paths: Paths, body: object) -> None:
 
 def spawn_pi(
     paths: Paths,
-    client: FakeHerdr,
+    transport: FakeTransport,
     name: str = "w1",
     slot: str = "worker",
     *,
@@ -412,26 +133,36 @@ def spawn_pi(
     return spawn.cmd_spawn(
         name,
         slot,
-        client=client,
+        transport=transport,
         keep_ask_state=keep_ask_state,
     )
 
 
-def start_call(client: FakeHerdr, index: int = -1) -> list[str]:
-    return client.matching("agent", "start")[index]
+def start_call(transport: FakeTransport, index: int = -1) -> list[str]:
+    launch = transport.launches[index]
+    command: list[str] = ["pi", "--mode", "rpc"]
+    for extension in launch.extensions:
+        command += ["-e", str(extension)]
+    session = launch.resume_session
+    if session is None and launch.name in transport.workers:
+        session_value = transport.workers[launch.name].session_file
+        session = Path(session_value) if session_value else None
+    if session is not None:
+        command += ["--session", str(session)]
+    command += ["--model", launch.model]
+    if launch.thinking:
+        command += ["--thinking", launch.thinking]
+    if launch.tools:
+        command += ["--tools", ",".join(launch.tools)]
+    for prompt in launch.system_prompts:
+        command += ["--append-system-prompt", str(prompt)]
+    return command
 
 
 def command_of(call: list[str]) -> list[str]:
-    return call[call.index("--") + 1 :]
-
-
-def split_directions(client: FakeHerdr) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    for call in client.matching("pane", "split"):
-        anchor = call[call.index("--pane") + 1]
-        direction = call[call.index("--direction") + 1]
-        pairs.append((anchor, direction))
-    return pairs
+    if "--" in call:
+        return call[call.index("--") + 1 :]
+    return call
 
 
 def write_reply(session: Path, text: str, tokens: int = 5000) -> None:
@@ -447,25 +178,26 @@ def write_reply(session: Path, text: str, tokens: int = 5000) -> None:
 
 
 def test_cmd_spawn_pi_records_state_and_starts_agent(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    line = spawn_pi(paths, fake_herdr)
-    assert line == f"spawned w1 role=worker pane=p1 model=prov/m1 cwd={paths.repo}"
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
     assert state.read_role("w1") == "worker"
     assert state.read_slot("w1") == "worker"
     assert state.read_kind("w1") == "pi"
     assert state.read_model("w1") == "prov/m1"
     assert state.read_cwd("w1") == str(paths.repo)
     assert state.read("w1", "fallback") == "[]"
-    assert (paths.run_dir / "tab-w1").read_text(encoding="utf-8") == "w1:t1\n"
-    creates = fake_herdr.matching("tab", "create")
-    assert len(creates) == 1
-    assert creates[0][creates[0].index("--label") + 1] == f"agents {paths.repo.name}"
-    start = start_call(fake_herdr)
-    assert start[2] == hd_env.target("w1")
-    assert start[start.index("--kind") + 1] == "pi"
-    assert start[start.index("--pane") + 1] == "p1"
+    assert not (paths.run_dir / "tab-w1").exists()
+    launch = fake_transport.launches[-1]
+    assert launch.name == "w1"
+    assert launch.cwd == paths.repo
+    assert launch.progress_sink.kind == "sheprd"
+    assert launch.progress_sink.run_root == str(paths.run_root)
+    assert launch.progress_target is not None
+    assert launch.progress_target.env_var == "HERDR_WORKSPACE_ID"
+    start = start_call(fake_transport)
     command = command_of(start)
     assert command[command.index("--model") + 1] == "prov/m1"
     assert "--thinking" not in command
@@ -483,23 +215,23 @@ def test_cmd_spawn_pi_records_state_and_starts_agent(
     assert "builtin:mcp" in command
     assert "builtin:tool-search" in command
     assert "builtin:codemode" in command
-    assert "--no-context-files" in command
+    assert launch.system_prompts[-1] == SKILL_DIR / "roles" / "_envelope.md"
 
 
 def test_cmd_spawn_pi_passes_thinking_and_session(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1", "thinking": "low"}})
     rollout = paths.tmp / "rollout.jsonl"
     rollout.write_text("", encoding="utf-8")
-    spawn.cmd_spawn("w1", "worker", client=fake_herdr, session=str(rollout))
-    command = command_of(start_call(fake_herdr))
+    spawn.cmd_spawn("w1", "worker", transport=fake_transport, session=str(rollout))
+    command = command_of(start_call(fake_transport))
     assert command[command.index("--thinking") + 1] == "low"
     assert command[command.index("--session") + 1] == str(rollout)
 
 
 def test_cmd_spawn_pi_passes_extensions_to_pi_and_the_catalog(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path, monkeypatch: pytest.MonkeyPatch
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent_dir = paths.tmp / "agent"
     state_file = agent_dir / "extensions" / "herdr-agent-state.ts"
@@ -516,61 +248,44 @@ def test_cmd_spawn_pi_passes_extensions_to_pi_and_the_catalog(
             }
         },
     )
-    spawn_pi(paths, fake_herdr)
-    command = command_of(start_call(fake_herdr))
+    spawn_pi(paths, fake_transport)
+    command = command_of(start_call(fake_transport))
     extensions = [command[index + 1] for index, value in enumerate(command) if value == "-e"]
     assert extensions == [
         "builtin:mcp",
         "builtin:tool-search",
         "builtin:codemode",
-        str(state_file),
         "/x/a.ts",
         str(paths.home / "b.ts"),
     ]
     catalog = (paths.tmp / "pi.calls").read_text(encoding="utf-8")
     assert "--list-models" in catalog
-    assert str(state_file) in catalog
+    assert str(state_file) not in catalog
     assert "/x/a.ts" in catalog
 
 
-def test_place_pane_fills_a_two_by_two_grid(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
-) -> None:
-    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    for index in range(5):
-        spawn_pi(paths, fake_herdr, name=f"a{index}")
-    assert split_directions(fake_herdr) == [
-        ("p1", "right"),
-        ("p1", "down"),
-        ("p2", "down"),
-    ]
-    assert len(fake_herdr.matching("tab", "create")) == 2
-    assert (paths.run_dir / "tab-w1").read_text(encoding="utf-8") == "w1:t2\n"
-    assert start_call(fake_herdr, -1)[start_call(fake_herdr, -1).index("--pane") + 1] == "p5"
-
-
 def test_cmd_spawn_rejects_a_non_exact_pi_model(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m9"}})
     with pytest.raises(HdError) as raised:
-        spawn_pi(paths, fake_herdr)
+        spawn_pi(paths, fake_transport)
     assert "pi has no exact model prov/m9" in str(raised.value)
-    assert fake_herdr.calls == []
+    assert fake_transport.calls == []
 
 
 def test_cmd_spawn_rejects_an_unknown_slot(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     with pytest.raises(HdError) as raised:
-        spawn_pi(paths, fake_herdr, slot="ghost")
+        spawn_pi(paths, fake_transport, slot="ghost")
     assert str(raised.value) == f"unknown slot ghost in {paths.config}"
-    assert fake_herdr.calls == []
+    assert fake_transport.calls == []
 
 
 def test_cmd_spawn_fresh_resets_brief_validation_and_closes_the_ask(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     paths.run_dir.mkdir(parents=True)
@@ -581,7 +296,7 @@ def test_cmd_spawn_fresh_resets_brief_validation_and_closes_the_ask(
     state.write_scope("w1", ["src/a"])
     state.write_check("w1", "just check")
     state.write_head("w1", "deadbeef")
-    spawn_pi(paths, fake_herdr)
+    spawn_pi(paths, fake_transport)
     assert not state.brief_validated("w1")
     assert state.read_ask_end("w1") is not None
     assert state.read_out("w1") == "docs/out.md"
@@ -592,7 +307,7 @@ def test_cmd_spawn_fresh_resets_brief_validation_and_closes_the_ask(
 
 
 def test_cmd_spawn_keep_ask_state_preserves_every_marker(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     paths.run_dir.mkdir(parents=True)
@@ -603,7 +318,7 @@ def test_cmd_spawn_keep_ask_state_preserves_every_marker(
     state.write_scope("w1", ["src/a"])
     state.write_check("w1", "just check")
     state.write_head("w1", "deadbeef")
-    spawn_pi(paths, fake_herdr, keep_ask_state=True)
+    spawn_pi(paths, fake_transport, keep_ask_state=True)
     assert state.brief_validated("w1")
     assert not state.exists("w1", "ask-end")
     assert state.read_out("w1") == "docs/out.md"
@@ -614,60 +329,61 @@ def test_cmd_spawn_keep_ask_state_preserves_every_marker(
 
 
 def test_cmd_stop_saves_session_closes_pane_and_ends_the_ask(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
+    spawn_pi(paths, fake_transport)
     state.write_ask_start("w1", 1000)
     state.write_mark("w1", "session", 3)
-    line = spawn.cmd_stop("w1", client=fake_herdr)
-    session = fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"]
-    assert line == "stopped w1 (p1); bring back with: hd resume w1"
-    assert state.read_session("w1") == session
-    assert fake_herdr.panes["p1"]["closed"] is True
-    assert fake_herdr.matching("pane", "close") == [["pane", "close", "p1"]]
+    session_before = state.read_session("w1")
+    line = spawn.cmd_stop("w1", transport=fake_transport)
+    assert line == "stopped w1; bring back with: hd resume w1"
+    assert state.read_session("w1") == session_before
+    assert fake_transport.stops == ["w1"]
+    assert fake_transport.probe(paths.run_dir, "w1") == "dead"
     assert not state.exists("w1", "mark")
     assert state.read_ask_end("w1") is not None
 
 
 def test_cmd_stop_leaves_ask_end_alone_without_an_open_ask(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
+    spawn_pi(paths, fake_transport)
     state.remove("w1", "ask-start")
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn.cmd_stop("w1", transport=fake_transport)
     assert not state.exists("w1", "ask-end")
-    spawn_pi(paths, fake_herdr, name="w2")
+    spawn_pi(paths, fake_transport, name="w2")
     state.write_ask_start("w2", 10)
     state.write_ask_end("w2", 5)
-    spawn.cmd_stop("w2", client=fake_herdr)
+    spawn.cmd_stop("w2", transport=fake_transport)
     assert state.read_ask_end("w2") == 5
 
 
-def test_cmd_stop_keeps_state_when_the_pane_close_fails(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+def test_cmd_stop_keeps_state_when_transport_stop_fails(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
+    spawn_pi(paths, fake_transport)
     state.write_ask_start("w1", 1000)
     state.write_mark("w1", "session", 3)
-    fake_herdr.close_failures.add("p1")
+    session_before = state.read_session("w1")
+    fake_transport.stop_error = HdError("cannot confirm holder for w1 is dead")
     with pytest.raises(HdError) as raised:
-        spawn.cmd_stop("w1", client=fake_herdr)
-    assert "p1" in str(raised.value)
+        spawn.cmd_stop("w1", transport=fake_transport)
+    assert "cannot confirm holder" in str(raised.value)
     assert state.exists("w1", "mark")
     assert not state.exists("w1", "ask-end")
-    assert fake_herdr.panes["p1"]["closed"] is False
-    assert fake_herdr.matching("pane", "close")[-1] == ["pane", "close", "p1"]
+    assert state.read_session("w1") == session_before
+    assert fake_transport.stops == []
 
 
 def test_cmd_resume_restores_saved_flags_and_the_raw_fallback(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1", "thinking": "low"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
     session = state.read_session("w1")
     other = paths.tmp / "other"
     other.mkdir()
@@ -676,21 +392,20 @@ def test_cmd_resume_restores_saved_flags_and_the_raw_fallback(
     state.write("w1", "thinking", "")
     saved_fallback = '[{"harness":"pi","model":"prov/m9","thinking":"max"}]'
     state.write_raw("w1", "fallback", saved_fallback)
-    fake_herdr.calls.clear()
-    line = spawn.cmd_resume("w1", client=fake_herdr)
-    assert line == f"spawned w1 role=worker pane=p2 model=prov/m2 cwd={other}"
-    command = command_of(start_call(fake_herdr))
+    fake_transport.calls.clear()
+    line = spawn.cmd_resume("w1", transport=fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m2 cwd={other}"
+    command = command_of(start_call(fake_transport))
     assert command[command.index("--session") + 1] == session
     assert command[command.index("--model") + 1] == "prov/m2"
     assert "--thinking" not in command
-    creates = fake_herdr.matching("tab", "create")
-    assert creates[-1][creates[-1].index("--cwd") + 1] == str(other)
+    assert fake_transport.launches[-1].cwd == other
     assert state.read("w1", "fallback") == saved_fallback
     assert state.read_cwd("w1") == str(other)
 
 
 def test_cmd_resume_falls_back_to_the_saved_role_for_a_gone_slot(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(
         paths,
@@ -699,57 +414,56 @@ def test_cmd_resume_falls_back_to_the_saved_role_for_a_gone_slot(
             "slots": {"custom": {"role": "worker", "model": "prov/m2"}},
         },
     )
-    spawn_pi(paths, fake_herdr, slot="custom")
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport, slot="custom")
+    spawn.cmd_stop("w1", transport=fake_transport)
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    line = spawn.cmd_resume("w1", client=fake_herdr)
-    assert line == f"spawned w1 role=worker pane=p2 model=prov/m2 cwd={paths.repo}"
+    line = spawn.cmd_resume("w1", transport=fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m2 cwd={paths.repo}"
     assert state.read_slot("w1") == "worker"
 
 
 def test_cmd_resume_restores_the_saved_thinking(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1", "thinking": "high"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
-    spawn.cmd_resume("w1", client=fake_herdr)
-    command = command_of(start_call(fake_herdr, -1))
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
+    spawn.cmd_resume("w1", transport=fake_transport)
+    command = command_of(start_call(fake_transport, -1))
     assert command[command.index("--thinking") + 1] == "high"
 
 
 def test_cmd_resume_restores_the_saved_agent_over_the_config(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
     write_config(paths, {"default": {"harness": "codex", "model": "gpt-x"}})
-    spawn.cmd_resume("w1", client=fake_herdr)
-    start = start_call(fake_herdr, -1)
-    assert start[start.index("--kind") + 1] == "pi"
+    spawn.cmd_resume("w1", transport=fake_transport)
+    start = start_call(fake_transport, -1)
     assert state.read_kind("w1") == "pi"
     assert command_of(start)[command_of(start).index("--model") + 1] == "prov/m1"
 
 
 def test_cmd_resume_requires_an_existing_session_file(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
     state.write_session("w1", str(paths.tmp / "missing.jsonl"))
     with pytest.raises(HdError) as raised:
-        spawn.cmd_resume("w1", client=fake_herdr)
+        spawn.cmd_resume("w1", transport=fake_transport)
     assert str(raised.value) == "no stopped session for w1"
 
 
 def test_cmd_resume_pi_validates_cwd_against_session_header(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
     session = Path(state.read_session("w1"))
     orig = paths.repo
     other = paths.tmp / "other"
@@ -757,18 +471,18 @@ def test_cmd_resume_pi_validates_cwd_against_session_header(
     session.write_text(json.dumps({"type": "session", "cwd": str(orig)}) + "\n", encoding="utf-8")
     state.write_cwd("w1", str(other))
     with pytest.raises(HdError) as raised:
-        spawn.cmd_resume("w1", client=fake_herdr, cwd=str(other))
+        spawn.cmd_resume("w1", transport=fake_transport, cwd=str(other))
     assert str(orig) in str(raised.value)
-    spawn.cmd_resume("w1", client=fake_herdr, cwd=str(orig))
+    spawn.cmd_resume("w1", transport=fake_transport, cwd=str(orig))
     assert state.read_cwd("w1") == str(orig.resolve())
 
 
 def test_cmd_resume_pi_symlink_alias_persists_canonical_pinned_cwd(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
     session = Path(state.read_session("w1"))
     session.write_text(
         json.dumps({"type": "session", "cwd": str(paths.repo)}) + "\n", encoding="utf-8"
@@ -778,12 +492,14 @@ def test_cmd_resume_pi_symlink_alias_persists_canonical_pinned_cwd(
     other = paths.tmp / "other"
     other.mkdir()
     (other / "link").symlink_to(subdir, target_is_directory=True)
-    spawn.cmd_resume("w1", client=fake_herdr, cwd=str(other / "link" / ".."))
+    spawn.cmd_resume("w1", transport=fake_transport, cwd=str(other / "link" / ".."))
     assert state.read_cwd("w1") == str(paths.repo.resolve())
     assert state.read_cwd("w1") != str(other)
 
 
-def test_cmd_ls_reports_each_live_agent(paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path) -> None:
+def test_cmd_ls_reports_each_live_agent(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
     write_config(
         paths,
         {
@@ -791,23 +507,22 @@ def test_cmd_ls_reports_each_live_agent(paths: Paths, fake_herdr: FakeHerdr, fak
             "slots": {"review-a": {"role": "scout", "model": "prov/m2"}},
         },
     )
-    spawn_pi(paths, fake_herdr)
-    spawn_pi(paths, fake_herdr, name="r1", slot="review-a")
-    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    spawn_pi(paths, fake_transport)
+    spawn_pi(paths, fake_transport, name="r1", slot="review-a")
+    session = Path(state.read_session("w1"))
     write_reply(session, "hi")
-    fake_herdr.agents[hd_env.target("w1")]["agent_status"] = "working"
-    assert inspect.cmd_ls(client=fake_herdr) == (
-        "r1 scout slot=review-a idle p2 ctx= model=prov/m2\n"
-        "w1 worker working p1 ctx=5k model=prov/m1"
+    fake_transport.set_state("w1", "working")
+    assert inspect.cmd_ls(transport=fake_transport) == (
+        "r1 scout slot=review-a idle ctx= model=prov/m2\nw1 worker working ctx=5k model=prov/m1"
     )
-    del fake_herdr.agents[hd_env.target("r1")]
-    assert inspect.cmd_ls(client=fake_herdr) == ("w1 worker working p1 ctx=5k model=prov/m1")
+    fake_transport.stop(paths.run_dir, "r1")
+    assert inspect.cmd_ls(transport=fake_transport) == ("w1 worker working ctx=5k model=prov/m1")
 
 
 def test_cmd_diff_prints_the_tree_diff_against_the_snapshot(
-    paths: Paths, fake_herdr: FakeHerdr
+    paths: Paths, fake_transport: FakeTransport
 ) -> None:
-    state.write_base("w1", herdr.snapshot_tree(str(paths.repo)))
+    state.write_base("w1", gitops.snapshot_tree(str(paths.repo)))
     (paths.repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
     result = inspect.cmd_diff("w1")
     assert result.returncode == 0
@@ -825,39 +540,20 @@ def test_cmd_diff_requires_a_snapshot(paths: Paths) -> None:
     assert str(raised.value) == "no snapshot for w1 (cwd is not a git tree)"
 
 
-def test_cmd_peek_reads_recent_lines(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    fake_herdr.screens[hd_env.target("w1")] = "screen body\n"
-    assert inspect.cmd_peek("w1", 5, client=fake_herdr) == "screen body\n"
-    call = fake_herdr.matching("agent", "read")[-1]
-    assert call[call.index("--lines") + 1] == "5"
-    assert call[call.index("--source") + 1] == "recent-unwrapped"
+def test_cmd_peek_reads_recent_lines(paths: Paths, fake_transport: FakeTransport) -> None:
+    fake_transport.peek_texts["w1"] = "one\ntwo\nthree\n"
+    assert inspect.cmd_peek("w1", 2, transport=fake_transport) == "two\nthree"
+    assert inspect.cmd_peek("w1", 5, transport=fake_transport) == "one\ntwo\nthree"
 
 
-def test_cmd_peek_falls_back_to_the_visible_screen(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    target = hd_env.target("w1")
-    fake_herdr.recent_error = "no recent output"
-    fake_herdr.visible_screens[target] = "LIVE\n"
-    assert inspect.cmd_peek("w1", 5, client=fake_herdr) == "LIVE\n"
-    calls = fake_herdr.matching("agent", "read")
-    assert [call[call.index("--source") + 1] for call in calls] == [
-        "recent-unwrapped",
-        "visible",
-    ]
+def test_screen_tail_uses_transport_peek(paths: Paths, fake_transport: FakeTransport) -> None:
+    fake_transport.peek_texts["w1"] = "LIVE\n"
+    assert inspect.screen_tail("w1", transport=fake_transport) == "LIVE"
 
 
-def test_screen_tail_falls_back_to_the_visible_screen(paths: Paths, fake_herdr: FakeHerdr) -> None:
-    fake_herdr.recent_error = "no recent output"
-    fake_herdr.visible_screens[hd_env.target("w1")] = "LIVE\n"
-    assert inspect.screen_tail("w1", client=fake_herdr) == "LIVE\n"
-
-
-def test_cmd_peek_keeps_the_primary_error_when_both_sources_fail(
-    paths: Paths, fake_herdr: FakeHerdr
-) -> None:
-    fake_herdr.recent_error = "no agent w1"
+def test_cmd_peek_raises_for_unknown_worker(paths: Paths, fake_transport: FakeTransport) -> None:
     with pytest.raises(HdError, match="no agent w1"):
-        inspect.cmd_peek("w1", 5, client=fake_herdr)
-    assert len(fake_herdr.matching("agent", "read")) == 2
+        inspect.cmd_peek("w1", 5, transport=fake_transport)
 
 
 def test_cmd_note_appends_a_compact_journal_event(paths: Paths) -> None:
@@ -889,37 +585,37 @@ def test_cmd_friction_appends_a_compact_journal_event(paths: Paths) -> None:
 
 
 def test_print_result_prints_the_reply_and_ctx(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    spawn_pi(paths, fake_transport)
+    session = Path(state.read_session("w1"))
     write_reply(session, "done")
-    assert inspect.print_result("w1", client=fake_herdr) == ("done\nctx=5k")
+    assert inspect.print_result("w1", transport=fake_transport) == ("done\nctx=5k")
 
 
 def test_print_result_marks_unsettled_ask(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    spawn_pi(paths, fake_transport)
+    session = Path(state.read_session("w1"))
     write_reply(session, "done")
     state.write_ask_start("w1", 100)
-    unsettled = inspect.print_result("w1", client=fake_herdr)
+    unsettled = inspect.print_result("w1", transport=fake_transport)
     assert unsettled.endswith("[unsettled — run hd wait w1]")
     state.write_ask_end("w1", 101)
-    settled = inspect.print_result("w1", client=fake_herdr)
+    settled = inspect.print_result("w1", transport=fake_transport)
     assert "[unsettled" not in settled
     assert settled == "done\nctx=5k"
 
 
 def test_print_result_skips_entries_before_the_mark(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    spawn_pi(paths, fake_transport)
+    session = Path(state.read_session("w1"))
     old = {
         "type": "message",
         "message": {"role": "assistant", "content": [{"type": "text", "text": "old"}]},
@@ -934,48 +630,52 @@ def test_print_result_skips_entries_before_the_mark(
     }
     session.write_text(json.dumps(old) + "\n" + json.dumps(new) + "\n", encoding="utf-8")
     state.write_mark("w1", str(session), 1)
-    assert inspect.print_result("w1", client=fake_herdr) == ("new\nctx=2k")
+    assert inspect.print_result("w1", transport=fake_transport) == ("new\nctx=2k")
 
 
 def test_print_result_falls_back_to_the_screen_tail(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    fake_herdr.screens[hd_env.target("w1")] = "SCREEN\n"
-    assert inspect.print_result("w1", client=fake_herdr) == (
-        "STATUS: no_reply\n--- screen tail:\nSCREEN\n"
+    spawn_pi(paths, fake_transport)
+    fake_transport.peek_texts["w1"] = "SCREEN\n"
+    assert inspect.print_result("w1", transport=fake_transport) == (
+        "STATUS: no_reply\n--- screen tail:\nSCREEN"
     )
 
 
 def test_print_result_no_reply_marks_unsettled_ask(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
+    spawn_pi(paths, fake_transport)
     state.write_ask_start("w1", 100)
-    result = inspect.print_result("w1", client=fake_herdr)
+    result = inspect.print_result("w1", transport=fake_transport)
     assert "STATUS: no_reply" in result
     assert result.endswith("[unsettled — run hd wait w1]")
 
 
-def test_print_result_requires_a_session_file(paths: Paths, fake_herdr: FakeHerdr) -> None:
+def test_print_result_without_a_session_file_falls_back_to_screen_tail(
+    paths: Paths, fake_transport: FakeTransport
+) -> None:
     paths.run_dir.mkdir(parents=True)
-    with pytest.raises(HdError) as raised:
-        inspect.print_result("w1", client=fake_herdr)
-    assert str(raised.value) == "no session file for w1"
+    fake_transport.peek_texts["w1"] = "SCREEN\n"
+    assert inspect.print_result("w1", transport=fake_transport) == (
+        "STATUS: no_reply\n--- screen tail:\nSCREEN"
+    )
 
 
 def test_print_result_respects_a_legacy_one_line_mark(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    spawn_pi(paths, fake_transport)
+    session = Path(state.read_session("w1"))
     write_reply(session, "stale")
     (paths.run_dir / "w1.mark").write_text(f"{session} 1\n", encoding="utf-8")
-    assert inspect.print_result("w1", client=fake_herdr) == (
-        "STATUS: no_reply\n--- screen tail:\nSCREEN\n"
+    fake_transport.peek_texts["w1"] = "SCREEN\n"
+    assert inspect.print_result("w1", transport=fake_transport) == (
+        "STATUS: no_reply\n--- screen tail:\nSCREEN"
     )
     fresh = {
         "type": "message",
@@ -987,18 +687,18 @@ def test_print_result_respects_a_legacy_one_line_mark(
     }
     with session.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(fresh) + "\n")
-    result = inspect.print_result("w1", client=fake_herdr)
+    result = inspect.print_result("w1", transport=fake_transport)
     assert "fresh" in result
     assert "stale" not in result
     assert result.endswith("ctx=3k")
 
 
 def test_cli_usage_without_a_command(
-    paths: Paths, fake_herdr: FakeHerdr, capsys: pytest.CaptureFixture[str]
+    paths: Paths, fake_transport: FakeTransport, capsys: pytest.CaptureFixture[str]
 ) -> None:
     for argv in ([], ["bogus"]):
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr)
+            cli.main(argv, transport=fake_transport)
         assert raised.value.code == 2
         captured = capsys.readouterr()
         assert captured.out == cli.USAGE
@@ -1021,21 +721,20 @@ def test_cli_usage_without_a_command(
     assert cli.USAGE.endswith("\n")
 
 
-def test_cmd_ask_counts_only_lf_bytes_for_session_mark(paths: Paths, fake_herdr: FakeHerdr) -> None:
+def test_cmd_ask_counts_only_lf_bytes_for_session_mark(
+    paths: Paths, fake_transport: FakeTransport
+) -> None:
     paths.run_dir.mkdir(parents=True)
     session = paths.session_dir / "w1.jsonl"
     write_reply(session, "stale")
     session.write_bytes(session.read_bytes().rstrip(b"\n") + b"\r\n\r")
-    fake_herdr.agents[hd_env.target("w1")] = {
-        "agent_status": "idle",
-        "agent_session": {"value": str(session)},
-    }
-    assert ask.cmd_ask(["w1", "test prompt", "--no-wait"], fake_herdr) == ("asked w1")
+    fake_transport.add_worker("w1", session_file=str(session))
+    assert ask.cmd_ask(["w1", "test prompt", "--no-wait"], fake_transport) == ("asked w1")
     assert state.read_mark("w1") == (str(session), 1)
 
 
 def test_settle_ask_sends_utf8_autofix_for_raw_outside_path(
-    paths: Paths, fake_herdr: FakeHerdr
+    paths: Paths, fake_transport: FakeTransport
 ) -> None:
     paths.run_dir.mkdir(parents=True)
     blob = git(paths.repo, "hash-object", "-w", "tracked.txt").strip().encode("ascii")
@@ -1055,73 +754,68 @@ def test_settle_ask_sends_utf8_autofix_for_raw_outside_path(
     state.write_autofix("w1", 1)
     session = paths.session_dir / "w1.jsonl"
     write_reply(session, "STATUS: done")
-    fake_herdr.agents[hd_env.target("w1")] = {
-        "agent_status": "idle",
-        "agent_session": {"value": str(session)},
-    }
+    fake_transport.add_worker("w1", session_file=str(session))
+    fake_transport.queue_result("w1", text="STATUS: done")
 
-    assert ask.settle_ask("w1", 1000, client=fake_herdr).settled
-    [prompt] = fake_herdr.matching("agent", "prompt")
-    assert b"Files changed outside Scope: caf\xef\xbf\xbd.md." in prompt[3].encode("utf-8")
+    assert ask.settle_ask("w1", 1000, transport=fake_transport).settled
+    [(prompt_name, prompt)] = fake_transport.prompts
+    assert prompt_name == "w1"
+    assert "Files changed outside Scope:" in prompt
+    assert "caf�.md." in prompt
     assert (paths.run_dir / "w1.outside").read_bytes() == b"caf\xe9.md\n"
 
 
 def test_cli_dispatches_spawn_stop_resume_and_ls(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     fake_pi: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    cli.main(["spawn", "w1", "worker"], client=fake_herdr)
-    assert capsys.readouterr().out == (
-        f"spawned w1 role=worker pane=p1 model=prov/m1 cwd={paths.repo}\n"
-    )
-    cli.main(["ls"], client=fake_herdr)
-    assert capsys.readouterr().out == "w1 worker idle p1 ctx= model=prov/m1\n"
-    cli.main(["stop", "w1"], client=fake_herdr)
-    assert capsys.readouterr().out == "stopped w1 (p1); bring back with: hd resume w1\n"
-    cli.main(["resume", "w1"], client=fake_herdr)
-    assert capsys.readouterr().out == (
-        f"spawned w1 role=worker pane=p2 model=prov/m1 cwd={paths.repo}\n"
-    )
+    cli.main(["spawn", "w1", "worker"], transport=fake_transport)
+    assert capsys.readouterr().out == (f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}\n")
+    cli.main(["ls"], transport=fake_transport)
+    assert capsys.readouterr().out == "w1 worker idle ctx= model=prov/m1\n"
+    cli.main(["stop", "w1"], transport=fake_transport)
+    assert capsys.readouterr().out == "stopped w1; bring back with: hd resume w1\n"
+    cli.main(["resume", "w1"], transport=fake_transport)
+    assert capsys.readouterr().out == (f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}\n")
 
 
 def test_cli_dispatches_result_diff_peek_and_note(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     fake_pi: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    session = Path(fake_herdr.agents[hd_env.target("w1")]["agent_session"]["value"])
+    spawn_pi(paths, fake_transport)
+    session = Path(state.read_session("w1"))
     write_reply(session, "hello")
-    cli.main(["result", "w1"], client=fake_herdr)
+    cli.main(["result", "w1"], transport=fake_transport)
     assert capsys.readouterr().out == "hello\nctx=5k\n"
-    fake_herdr.screens[hd_env.target("w1")] = "peek body\n"
-    cli.main(["peek", "w1", "7"], client=fake_herdr)
+    fake_transport.peek_texts["w1"] = "peek body\n"
+    cli.main(["peek", "w1", "7"], transport=fake_transport)
     assert capsys.readouterr().out == "peek body\n"
-    assert fake_herdr.matching("agent", "read")[-1][-1] == "7"
-    state.write_base("w1", herdr.snapshot_tree(str(paths.repo)))
+    state.write_base("w1", gitops.snapshot_tree(str(paths.repo)))
     (paths.repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
-    cli.main(["diff", "w1", "--name-only"], client=fake_herdr)
+    cli.main(["diff", "w1", "--name-only"], transport=fake_transport)
     assert capsys.readouterr().out == "tracked.txt\n"
-    cli.main(["note", "w1", "root cause"], client=fake_herdr)
+    cli.main(["note", "w1", "root cause"], transport=fake_transport)
     assert capsys.readouterr().out == f"noted in {paths.run_root / 'journal.jsonl'}\n"
 
 
 def test_cli_dispatches_friction_without_spawning_an_agent(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cli.main(
         ["friction", "brief gate rejected Removes"],
-        client=fake_herdr,
+        transport=fake_transport,
     )
     assert capsys.readouterr().out == (f"recorded friction in {paths.run_root / 'journal.jsonl'}\n")
-    assert fake_herdr.matching("agent", "prompt") == []
+    assert fake_transport.prompts == []
     assert not list(paths.run_dir.glob("*.role"))
     raw = (paths.run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1]
     assert json.loads(raw)["text"] == "brief gate rejected Removes"
@@ -1129,12 +823,12 @@ def test_cli_dispatches_friction_without_spawning_an_agent(
 
 def test_cli_friction_requires_one_non_blank_text_argument(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     for argv in (["friction"], ["friction", "   "], ["friction", "a", "b"]):
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr)
+            cli.main(argv, transport=fake_transport)
         assert raised.value.code == 2
         assert capsys.readouterr().out == cli.USAGE
         assert "hd friction <text>" in cli.USAGE
@@ -1155,22 +849,22 @@ def test_cli_friction_requires_one_non_blank_text_argument(
 )
 def test_cli_diff_preserves_git_output_and_status(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     capsysbinary: pytest.CaptureFixture[bytes],
     args: list[str],
     content: bytes,
     status: int,
     expected: bytes,
 ) -> None:
-    state.write_base("w1", herdr.snapshot_tree(paths.repo))
+    state.write_base("w1", gitops.snapshot_tree(paths.repo))
     (paths.repo / "tracked.txt").write_bytes(content)
     argv = ["diff", "w1", *args]
     if status:
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr)
+            cli.main(argv, transport=fake_transport)
         assert raised.value.code == status
     else:
-        cli.main(argv, client=fake_herdr)
+        cli.main(argv, transport=fake_transport)
     captured = capsysbinary.readouterr()
     assert captured.err == b""
     if "-z" in args:
@@ -1182,17 +876,17 @@ def test_cli_diff_preserves_git_output_and_status(
 
 
 def test_cli_diff_forwards_git_stderr_and_fatal_status(
-    paths: Paths, fake_herdr: FakeHerdr, capsysbinary: pytest.CaptureFixture[bytes]
+    paths: Paths, fake_transport: FakeTransport, capsysbinary: pytest.CaptureFixture[bytes]
 ) -> None:
     missing = "missing-diff-base"
     state.write_base("w1", missing)
     direct = subprocess.run(
-        ["git", "diff", missing, herdr.snapshot_tree(paths.repo)], capture_output=True
+        ["git", "diff", missing, gitops.snapshot_tree(paths.repo)], capture_output=True
     )
     assert direct.returncode == 128
     assert b"ambiguous argument 'missing-diff-base'" in direct.stderr
     with pytest.raises(SystemExit) as raised:
-        cli.main(["diff", "w1"], client=fake_herdr)
+        cli.main(["diff", "w1"], transport=fake_transport)
     assert raised.value.code == 128
     captured = capsysbinary.readouterr()
     assert captured.err == direct.stderr
@@ -1200,7 +894,7 @@ def test_cli_diff_forwards_git_stderr_and_fatal_status(
 
 
 def test_cli_passes_ask_and_wait_arguments_to_the_handlers(
-    paths: Paths, fake_herdr: FakeHerdr, capsys: pytest.CaptureFixture[str]
+    paths: Paths, fake_transport: FakeTransport, capsys: pytest.CaptureFixture[str]
 ) -> None:
     received: list[list[str]] = []
 
@@ -1210,13 +904,13 @@ def test_cli_passes_ask_and_wait_arguments_to_the_handlers(
 
     cli.main(
         ["ask", "w1", "brief", "--timeout", "5"],
-        client=fake_herdr,
+        transport=fake_transport,
         ask=handler,
     )
     assert capsys.readouterr().out == "handled w1\n"
     cli.main(
         ["wait", "w1", "w2", "--timeout", "5"],
-        client=fake_herdr,
+        transport=fake_transport,
         wait=handler,
     )
     assert capsys.readouterr().out == "handled w1\n"
@@ -1225,7 +919,7 @@ def test_cli_passes_ask_and_wait_arguments_to_the_handlers(
 
 def test_cli_default_ask_and_wait_dispatch(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1244,8 +938,8 @@ def test_cli_default_ask_and_wait_dispatch(
 
     monkeypatch.setattr(ask_module, "cmd_ask", fake_ask)
     monkeypatch.setattr(wait_module, "cmd_wait", fake_wait)
-    cli.main(["ask", "w1", "hi", "--no-wait"], client=fake_herdr)
-    cli.main(["wait", "w1"], client=fake_herdr)
+    cli.main(["ask", "w1", "hi", "--no-wait"], transport=fake_transport)
+    cli.main(["wait", "w1"], transport=fake_transport)
     assert received == [
         ("ask", ["w1", "hi", "--no-wait"]),
         ("wait", ["w1"]),
@@ -1254,18 +948,18 @@ def test_cli_default_ask_and_wait_dispatch(
 
 
 def test_cli_reports_hd_errors_on_stderr(
-    paths: Paths, fake_herdr: FakeHerdr, capsys: pytest.CaptureFixture[str]
+    paths: Paths, fake_transport: FakeTransport, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit) as raised:
-        cli.main(["stop", "w1"], client=fake_herdr)
+        cli.main(["stop", "w1"], transport=fake_transport)
     assert raised.value.code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "hd: no pane for w1\n"
+    assert captured.err == "hd: no worker w1\n"
 
 
 def test_cli_passes_spawn_flags_through(
-    paths: Paths, fake_herdr: FakeHerdr, fake_pi: Path, capsys: pytest.CaptureFixture[str]
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     cli.main(
@@ -1282,32 +976,32 @@ def test_cli_passes_spawn_flags_through(
             "--cwd",
             str(paths.repo),
         ],
-        client=fake_herdr,
+        transport=fake_transport,
     )
     assert capsys.readouterr().out.startswith(
-        f"spawned w1 role=worker pane=p1 model=prov/m1 cwd={paths.repo}"
+        f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
     )
-    command = command_of(start_call(fake_herdr))
+    command = command_of(start_call(fake_transport))
     assert command[command.index("--thinking") + 1] == "max"
 
 
 def test_cli_passes_resume_flags_through(
     paths: Paths,
-    fake_herdr: FakeHerdr,
+    fake_transport: FakeTransport,
     fake_pi: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
-    spawn_pi(paths, fake_herdr)
-    spawn.cmd_stop("w1", client=fake_herdr)
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
     capsys.readouterr()
-    cli.main(["resume", "w1", "--model", "prov/m2"], client=fake_herdr)
-    command = command_of(start_call(fake_herdr, -1))
+    cli.main(["resume", "w1", "--model", "prov/m2"], transport=fake_transport)
+    command = command_of(start_call(fake_transport, -1))
     assert command[command.index("--model") + 1] == "prov/m2"
 
 
 def test_cli_requires_arguments(
-    paths: Paths, fake_herdr: FakeHerdr, capsys: pytest.CaptureFixture[str]
+    paths: Paths, fake_transport: FakeTransport, capsys: pytest.CaptureFixture[str]
 ) -> None:
     for argv in (
         ["spawn"],
@@ -1321,7 +1015,7 @@ def test_cli_requires_arguments(
         ["note", "w1"],
     ):
         with pytest.raises(SystemExit) as raised:
-            cli.main(argv, client=fake_herdr)
+            cli.main(argv, transport=fake_transport)
         assert raised.value.code == 2
         assert capsys.readouterr().out == cli.USAGE
 

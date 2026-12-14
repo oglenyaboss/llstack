@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import herdr
+from . import gitops
 from .verify import Claims
 
 INTEGER = re.compile(r"-?[0-9]+")
@@ -54,7 +54,7 @@ def _timestamp(now: datetime | None) -> str:
 
 
 def _project(cwd: str) -> str:
-    return str(herdr.git_toplevel(cwd) or cwd)
+    return str(gitops.git_toplevel(cwd) or cwd)
 
 
 def _brief(out: str) -> str:

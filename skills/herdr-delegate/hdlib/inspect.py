@@ -5,25 +5,16 @@ import subprocess
 from pathlib import Path
 
 from . import env as environment
-from . import herdr, journal, reply, state
+from . import gitops, journal, reply, state
 from .errors import HdError
-from .herdr import HerdrClient, json_field
+from .transport import WorkerTransport
 
 
-def _text(value: object) -> str:
-    return "null" if value is None else str(value)
-
-
-def _agent_read(name: str, lines: int, *, client: HerdrClient) -> subprocess.CompletedProcess[str]:
-    primary = client.agent_read(state.agent_target(name), source="recent-unwrapped", lines=lines)
-    if primary.returncode == 0:
-        return primary
-    visible = client.agent_read(state.agent_target(name), source="visible", lines=lines)
-    return visible if visible.returncode == 0 else primary
-
-
-def screen_tail(name: str, *, client: HerdrClient) -> str:
-    return _agent_read(name, 40, client=client).stdout
+def screen_tail(name: str, *, transport: WorkerTransport) -> str:
+    try:
+        return transport.peek(environment.run_dir(), name, 40)
+    except HdError:
+        return ""
 
 
 _STATUS_LINE = re.compile(r"^\s*(?:status|статус)\s*:", re.IGNORECASE)
@@ -54,22 +45,24 @@ def apply_critic_disposition(name: str, text: str) -> str:
     return f"{rewrite_status_failed(text, status)}\n--- critic: {kind} ({reason})"
 
 
-def print_result(name: str, *, client: HerdrClient, show_unsettled: bool = True) -> str:
-    session = state.agent_session(name, client)
-    if not session or not Path(session).is_file():
-        raise HdError(f"no session file for {name}")
-    mark = reply.read_mark_file(state.path(name, "mark"))
-    text = reply.reply_text(reply.new_entries(session, mark))
+def print_result(name: str, *, transport: WorkerTransport, show_unsettled: bool = True) -> str:
+    session = state.agent_session(name, transport)
+    text = ""
+    if session and Path(session).is_file():
+        mark = reply.read_mark_file(state.path(name, "mark"))
+        text = reply.reply_text(reply.new_entries(session, mark))
+    if not text:
+        text = state.read_reply_text(name)
     unsettled = (
         show_unsettled and state.exists(name, "ask-start") and not state.exists(name, "ask-end")
     )
     if not text:
-        tail = screen_tail(name, client=client)
+        tail = screen_tail(name, transport=transport)
         result = f"STATUS: no_reply\n--- screen tail:\n{tail}"
         if unsettled:
             result += f"\n[unsettled — run hd wait {name}]"
         return apply_critic_disposition(name, result)
-    ctx = state.agent_ctx(name, client)
+    ctx = state.agent_ctx(name, transport)
     result = f"{text}\nctx={ctx}"
     if unsettled:
         result += f"\n[unsettled — run hd wait {name}]"
@@ -82,38 +75,41 @@ def cmd_diff(name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:
         raise HdError(f"no snapshot for {name} (cwd is not a git tree)")
     cwd = state.read_cwd(name)
     return subprocess.run(
-        ["git", "-C", cwd, "diff", *arguments, base, herdr.snapshot_tree(cwd)],
+        ["git", "-C", cwd, "diff", *arguments, base, gitops.snapshot_tree(cwd)],
         capture_output=True,
     )
 
 
-def cmd_peek(name: str, lines: int, *, client: HerdrClient) -> str:
-    completed = _agent_read(name, lines, client=client)
-    if completed.returncode != 0:
-        raise HdError(completed.stderr.strip() or f"no agent {name}")
-    return completed.stdout
+def cmd_peek(name: str, lines: int, *, transport: WorkerTransport) -> str:
+    run_dir = environment.run_dir()
+    try:
+        text = transport.peek(run_dir, name, lines)
+    except HdError as error:
+        raise HdError(str(error)) from None
+    if not text and transport.probe(run_dir, name) == "dead" and not state.exists(name, "role"):
+        raise HdError(f"no agent {name}")
+    return text
 
 
-def cmd_ls(*, client: HerdrClient) -> str:
+def cmd_ls(*, transport: WorkerTransport) -> str:
+    run_dir = environment.run_dir()
     lines: list[str] = []
-    for file in sorted(environment.run_dir().glob("*.role")):
+    for file in sorted(run_dir.glob("*.role")):
         name = file.name[: -len(".role")]
-        response = client.agent_get(state.agent_target(name))
-        if response.returncode != 0:
+        status = transport.status(run_dir, name)
+        if status.liveness == "dead":
             continue
         role = state.read_role(name)
         suffix = state.spawn_slot_suffix(state.read(name, "slot"), role)
-        status = _text(json_field(response, "result", "agent", "agent_status"))
-        pane = _text(json_field(response, "result", "agent", "pane_id"))
-        ctx = state.agent_ctx(name, client)
+        ctx = state.agent_ctx(name, transport)
         lines.append(
-            f"{name} {role}{suffix} {status} {pane} ctx={ctx} model={state.read_model(name)}"
+            f"{name} {role}{suffix} {status.state} ctx={ctx} model={state.read_model(name)}"
         )
     return "\n".join(lines)
 
 
 def cmd_note(name: str, text: str) -> str:
-    journal.journal_note(name, text, run_dir=environment.run_dir())
+    journal.journal_note(name, text, run_dir=environment.run_dir(), run_root=environment.run_root())
     return f"noted in {environment.run_root() / 'journal.jsonl'}"
 
 

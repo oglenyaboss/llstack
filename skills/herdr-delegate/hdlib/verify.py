@@ -17,7 +17,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from . import config, herdr
+from . import config, gitops
 from .errors import HdError
 
 CHECK_TIMEOUT_S = 600.0
@@ -302,7 +302,7 @@ def _write_lines(path: Path, values: Sequence[str]) -> None:
 
 
 def _diff_changed(cwd: str | Path, base: str) -> list[str]:
-    root = herdr.tree_root(cwd)
+    root = gitops.tree_root(cwd)
     completed = subprocess.run(
         [
             "git",
@@ -317,7 +317,7 @@ def _diff_changed(cwd: str | Path, base: str) -> list[str]:
             "--name-only",
             "-z",
             base,
-            herdr.snapshot_tree(cwd),
+            gitops.snapshot_tree(cwd),
         ],
         capture_output=True,
     )
@@ -332,12 +332,12 @@ def diff_changed_strict(cwd: str | Path, base: str) -> list[str]:
     if not base:
         raise HdError(f"git diff failed in {cwd}: missing base snapshot")
     try:
-        current = herdr.snapshot_tree(cwd)
+        current = gitops.snapshot_tree(cwd)
     except HdError as error:
         raise HdError(f"git snapshot failed in {cwd}: {error}") from error
     if not current:
         raise HdError(f"git snapshot failed in {cwd}: not a git tree")
-    root = herdr.tree_root(cwd)
+    root = gitops.tree_root(cwd)
     completed = subprocess.run(
         [
             "git",
@@ -376,7 +376,7 @@ def _git_text_strict(repo: Path, *args: str) -> str:
 
 
 def git_state_fingerprint_strict(cwd: str | Path) -> str:
-    root = herdr.tree_root(cwd)
+    root = gitops.tree_root(cwd)
     root_write_tree = _git_text_strict(root, "write-tree")
     entries: list[dict[str, str]] = []
     visited: set[str] = set()
@@ -418,7 +418,7 @@ def git_state_fingerprint_strict(cwd: str | Path) -> str:
                 continue
             head = _git_text_strict(sub_dir, "rev-parse", "HEAD")
             write_tree = _git_text_strict(sub_dir, "write-tree")
-            snapshot = herdr.snapshot_tree(sub_dir)
+            snapshot = gitops.snapshot_tree(sub_dir)
             if not snapshot:
                 raise HdError(f"git snapshot failed in {sub_dir}: not a git tree")
             entries.append(
@@ -668,7 +668,7 @@ def run_red(
             if out_path is not None:
                 _write(out_path, green_out.rstrip("\n") + "\n")
             raise HdError(f"Red command `{check}` failed on implemented tree (exit={green_rc})")
-    root = herdr.tree_root(cwd)
+    root = gitops.tree_root(cwd)
     shutil.rmtree(red_path, ignore_errors=True)
     red_path.mkdir(parents=True)
     entries: list[tuple[str, str]] = []

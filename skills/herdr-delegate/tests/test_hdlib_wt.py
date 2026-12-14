@@ -8,59 +8,15 @@ from typing import cast
 
 import hdlib.wt as wt
 import pytest
+from conftest import FakeTransport
 from hdlib.errors import HdError
-from hdlib.herdr import HerdrClient
 
 
-class ProbeClient:
-    def __init__(
-        self, pane: subprocess.CompletedProcess[str], agent: subprocess.CompletedProcess[str]
-    ):
-        self.pane = pane
-        self.agent = agent
-
-    def pane_get(
-        self, pane: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        return self.pane
-
-    def agent_get(
-        self, target: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        return self.agent
-
-
-class TimeoutClient(ProbeClient):
-    def pane_get(
-        self, pane: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired("herdr", timeout or 0)
-
-
-def response(code: int, error: str = "") -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess([], code, "", error)
-
-
-def test_probe_requires_authoritative_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("HERDR_SESSION", raising=False)
-    monkeypatch.delenv("HERDR_SOCKET", raising=False)
-    (tmp_path / "w1.herdr-endpoint").write_text(wt.endpoint())
-    (tmp_path / "w1.pane").write_text("p2")
-    (tmp_path / "w1.target").write_text("w1-target")
-    dead_pane = response(1, json.dumps({"error": {"code": "pane_not_found"}}))
-    dead_agent = response(1, json.dumps({"error": {"code": "agent_not_found"}}))
-    client = cast(HerdrClient, ProbeClient(dead_pane, dead_agent))
-    assert wt._probe(tmp_path, "w1", client) == "dead"
-    client = cast(HerdrClient, ProbeClient(response(1, "not-json"), dead_agent))
-    assert wt._probe(tmp_path, "w1", client) == "unknown"
-    client = cast(HerdrClient, ProbeClient(response(1, "not-json"), response(0)))
-    assert wt._probe(tmp_path, "w1", client) == "alive"
-    client = cast(HerdrClient, TimeoutClient(dead_pane, dead_agent))
-    assert wt._probe(tmp_path, "w1", client) == "unknown"
-    monkeypatch.setenv("HERDR_SOCKET", "another")
-    assert wt._probe(tmp_path, "w1", client) == "unknown"
+def test_probe_delegates_to_transport_tri_state(tmp_path: Path) -> None:
+    transport = FakeTransport()
+    for value in ("alive", "dead", "unknown"):
+        transport.set_probe("w1", value)
+        assert wt._probe(tmp_path, "w1", transport) == value
 
 
 def test_entry_lock_is_nonblocking(tmp_path: Path) -> None:
@@ -220,7 +176,7 @@ def test_force_teardown_refuses_unconfirmed_group_cleanup(
 
     monkeypatch.setattr(wt, "_wait_group", fail_wait)
     with pytest.raises(HdError, match="did not terminate"):
-        wt.cmd_rm("feat-a", force=True, delete_branch=False, client=cast(HerdrClient, object()))
+        wt.cmd_rm("feat-a", force=True, delete_branch=False, transport=FakeTransport())
     entry = wt.load_entry(hd_env.repo / ".git", "feat-a")
     assert entry is not None and entry.get("hook_pgid")
     assert Path(path).exists()
@@ -291,9 +247,6 @@ def test_force_teardown_timeout_after_cleanup_continues(
     monkeypatch.chdir(hd_env.repo)
     path = wt.cmd_create("feat-a", base=None, branch=None, path=str(hd_env.root / "target"))
     monkeypatch.setattr(wt, "HOOK_TIMEOUT_S", 0.2)
-    assert (
-        wt.cmd_rm("feat-a", force=True, delete_branch=False, client=cast(HerdrClient, object()))
-        == ""
-    )
+    assert wt.cmd_rm("feat-a", force=True, delete_branch=False, transport=FakeTransport()) == ""
     assert not Path(path).exists()
     assert "WARNING" in capfd.readouterr().err

@@ -1,26 +1,26 @@
 from __future__ import annotations
 
-import concurrent.futures
+import contextlib
 import signal
 import sys
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from types import FrameType
 from typing import Any, NoReturn
 
+from . import env as environment
 from . import state, verify
 from .ask import DEFAULT_TIMEOUT_MS, finish, still_working
 from .errors import HdError
-from .herdr import AgentWaitHandle, HerdrClient
+from .transport import TurnResult, WaitHandle, WorkerTransport
 
-CANCEL_GRACE_S = 0.2
-POLL_INTERVAL_S = 0.05
 SIGNAL_CODES: dict[int, int] = {
     signal.SIGTERM: 143,
     signal.SIGINT: 130,
     signal.SIGHUP: 129,
 }
+POLL_S = 0.05
 
 
 def _usage() -> NoReturn:
@@ -29,185 +29,7 @@ def _usage() -> NoReturn:
     usage()
 
 
-class _Handles:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._items: dict[str, list[AgentWaitHandle]] = {}
-
-    def add(self, name: str, handle: AgentWaitHandle) -> None:
-        with self._lock:
-            self._items.setdefault(name, []).append(handle)
-
-    def remove(self, name: str, handle: AgentWaitHandle) -> None:
-        with self._lock:
-            handles = self._items.get(name, [])
-            if handle in handles:
-                handles.remove(handle)
-            if not handles:
-                self._items.pop(name, None)
-
-    def snapshot(self) -> list[AgentWaitHandle]:
-        with self._lock:
-            return [handle for handles in self._items.values() for handle in handles]
-
-    def terminate_for(self, names: Iterable[str]) -> None:
-        with self._lock:
-            handles = [handle for name in names for handle in self._items.get(name, [])]
-        for handle in handles:
-            handle.terminate()
-
-    def any_alive(self) -> bool:
-        return any(handle.poll() is None for handle in self.snapshot())
-
-    def terminate_all(self) -> None:
-        for handle in self.snapshot():
-            handle.terminate()
-
-    def kill_all(self) -> None:
-        for handle in self.snapshot():
-            handle.kill()
-
-
-def _wait_state(
-    name: str,
-    timeout: int,
-    *,
-    client: HerdrClient,
-    handles: _Handles,
-    cancelled: threading.Event,
-) -> str:
-    handle = client.agent_wait_handle(state.agent_target(name), timeout_ms=timeout)
-    handles.add(name, handle)
-    try:
-        if cancelled.is_set():
-            handle.cancel(grace_s=0)
-            return "timeout"
-        code = handle.wait()
-        return "ready" if code == 0 else "timeout"
-    finally:
-        handles.remove(name, handle)
-
-
-def _future_result(future: concurrent.futures.Future[str]) -> str:
-    try:
-        return future.result()
-    except Exception as error:
-        return f"err:{error}"
-
-
-def _wait_phase(
-    names: Sequence[str],
-    timeout: int,
-    *,
-    client: HerdrClient,
-    handles: _Handles,
-    cancelled: threading.Event,
-    stop: dict[str, int],
-    wait_any: bool = False,
-) -> dict[str, str]:
-    results: dict[str, str] = {}
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(names))
-    try:
-        submitted = {
-            executor.submit(
-                _wait_state,
-                name,
-                timeout,
-                client=client,
-                handles=handles,
-                cancelled=cancelled,
-            ): name
-            for name in names
-        }
-        pending = set(submitted)
-        cancelled_pending: set[str] = set()
-        while pending and not stop["code"]:
-            done, pending = concurrent.futures.wait(
-                pending,
-                timeout=POLL_INTERVAL_S,
-                return_when=(
-                    concurrent.futures.FIRST_COMPLETED
-                    if wait_any
-                    else concurrent.futures.ALL_COMPLETED
-                ),
-            )
-            if wait_any and not stop["code"]:
-                finished: list[tuple[str, str]] = []
-                for future in done:
-                    name = submitted[future]
-                    value = _future_result(future)
-                    if value != "timeout":
-                        finished.append((name, value))
-                if finished:
-                    results.update(finished)
-                    cancelled_pending = {submitted[future] for future in pending}
-                    cancelled.set()
-                    handles.terminate_for(cancelled_pending)
-                    deadline = time.monotonic() + CANCEL_GRACE_S
-                    while time.monotonic() < deadline and handles.any_alive():
-                        time.sleep(0.01)
-                    handles.kill_all()
-                    break
-        if stop["code"]:
-            cancelled.set()
-            handles.terminate_all()
-            deadline = time.monotonic() + CANCEL_GRACE_S
-            while time.monotonic() < deadline and handles.any_alive():
-                time.sleep(0.01)
-            handles.kill_all()
-        for future, name in submitted.items():
-            value = _future_result(future)
-            results[name] = (
-                "still_working" if name in cancelled_pending and value == "timeout" else value
-            )
-    finally:
-        handles.kill_all()
-        executor.shutdown(wait=True)
-    return results
-
-
-def wait_one(
-    name: str,
-    timeout: int,
-    *,
-    client: HerdrClient,
-) -> str:
-    handles = _Handles()
-    cancelled = threading.Event()
-    stop = {"code": 0}
-    previous = _install_handlers(stop, handles)
-    verify.begin_cancellation()
-    try:
-        results = _wait_phase(
-            [name],
-            timeout,
-            client=client,
-            handles=handles,
-            cancelled=cancelled,
-            stop=stop,
-        )
-        verify.raise_if_cancelled()
-        if stop["code"]:
-            raise SystemExit(stop["code"])
-        result = results.get(name, "err:wait failed")
-        if result.startswith("err:"):
-            raise HdError(result[len("err:") :])
-        if result == "timeout":
-            return still_working(name, "", client=client)
-        verify.raise_if_cancelled()
-        output = finish(name, timeout, client=client)
-        verify.raise_if_cancelled()
-        return output
-    finally:
-        handles.kill_all()
-        verify.end_cancellation()
-        _restore_handlers(previous)
-
-
-def _install_handlers(
-    stop: dict[str, int],
-    handles: _Handles,
-) -> dict[int, Any]:
+def _install_handlers(stop: dict[str, int]) -> dict[int, Any]:
     if threading.current_thread() is not threading.main_thread():
         return {}
 
@@ -261,109 +83,210 @@ def _parse(arguments: Sequence[str]) -> tuple[list[str], int, bool]:
     return names, timeout, wait_any
 
 
-def _settle_finished(
+def _synthetic_turn(name: str, transport: WorkerTransport) -> TurnResult:
+    from .ask import _wait_turn
+
+    result = _wait_turn(name, time.monotonic() + 60.0, transport)
+    assert result is not None
+    return result
+
+
+def _poll(
     names: Sequence[str],
-    timeout: int,
-    results: dict[str, str],
+    deadline: float,
     *,
-    client: HerdrClient,
-) -> tuple[list[str], int, set[str]]:
-    parts: list[str] = []
-    overall_rc = 0
-    still_open: set[str] = set()
+    transport: WorkerTransport,
+    wait_any: bool,
+    stop: dict[str, int],
+) -> tuple[dict[str, TurnResult], dict[str, HdError]]:
+    run_dir = environment.run_dir()
+    handles: dict[str, WaitHandle] = {}
+    ready: dict[str, TurnResult] = {}
+    errors: dict[str, HdError] = {}
+    pending: list[str] = []
     for name in names:
-        verify.raise_if_cancelled()
-        parts.append(f"=== {name} ===")
-        try:
-            value = results.get(name, "err:wait failed")
-            if value == "timeout":
-                parts.append(still_working(name, "", client=client))
-                still_open.add(name)
-            elif value.startswith("err:"):
-                print(f"hd: {value[len('err:') :]}", file=sys.stderr)
-                overall_rc = 1
-            else:
-                settled = finish(name, timeout, client=client)
-                parts.append(settled)
-                if not state.exists(name, "ask-end") and "STATUS: still_working" in settled:
-                    still_open.add(name)
-        except HdError as error:
-            print(f"hd: {error}", file=sys.stderr)
-            overall_rc = 1
-        except Exception as error:
-            print(f"hd: {error}", file=sys.stderr)
-            overall_rc = 1
-    return parts, overall_rc, still_open
+        if state.exists(name, "ask-end"):
+            continue
+        turn_id = state.read_turn_id(name)
+        if turn_id is None and not state.exists(name, "ask-start"):
+            pending.append(name)
+            continue
+        if turn_id is None:
+            try:
+                ready[name] = _synthetic_turn(name, transport)
+            except HdError as error:
+                errors[name] = error
+        else:
+            handles[name] = transport.wait_handle(run_dir, name, turn_id)
+            pending.append(name)
+    try:
+        while pending and not stop["code"]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            for name in list(pending):
+                handle = handles.get(name)
+                if handle is None:
+                    continue
+                result = handle.wait(timeout_s=min(POLL_S, max(0.0, remaining)))
+                if result is not None:
+                    ready[name] = result
+                    pending.remove(name)
+    finally:
+        for handle in handles.values():
+            with contextlib.suppress(Exception):
+                handle.cancel()
+    return ready, errors
 
 
-def _emit(parts: Sequence[str], overall_rc: int) -> str:
-    output = "\n".join(part.rstrip("\n") for part in parts)
-    if overall_rc:
-        sys.stdout.write(output + "\n")
-        sys.stdout.flush()
-        raise SystemExit(overall_rc)
-    return output
-
-
-def _settle_batch(
-    names: Sequence[str],
+def wait_one(
+    name: str,
     timeout: int,
-    results: dict[str, str],
     *,
-    client: HerdrClient,
+    transport: WorkerTransport,
+    deadline: float | None = None,
 ) -> str:
-    parts, overall_rc, _still_open = _settle_finished(names, timeout, results, client=client)
-    return _emit(parts, overall_rc)
-
-
-def _settle_any(
-    names: Sequence[str],
-    timeout: int,
-    results: dict[str, str],
-    *,
-    client: HerdrClient,
-) -> str:
-    finished = [
-        name
-        for name in names
-        if results.get(name, "err:wait failed") not in ("timeout", "still_working")
-    ]
-    pending = {name for name in names if name not in finished}
-    if not finished:
-        return _settle_batch(names, timeout, results, client=client)
-    parts, overall_rc, still_open = _settle_finished(finished, timeout, results, client=client)
-    remaining = [name for name in names if name in pending or name in still_open]
-    if remaining:
-        parts.append(f"--- still_working: {' '.join(remaining)}")
-    return _emit(parts, overall_rc)
-
-
-def cmd_wait(arguments: Sequence[str], client: HerdrClient) -> str:
-    names, timeout, wait_any = _parse(arguments)
-    if len(names) == 1:
-        return wait_one(names[0], timeout, client=client)
-    handles = _Handles()
-    cancelled = threading.Event()
+    deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     stop = {"code": 0}
-    previous = _install_handlers(stop, handles)
+    previous = _install_handlers(stop)
     verify.begin_cancellation()
     try:
-        results = _wait_phase(
-            names,
-            timeout,
-            client=client,
-            handles=handles,
-            cancelled=cancelled,
-            stop=stop,
-            wait_any=wait_any,
-        )
+        ready, errors = _poll([name], deadline, transport=transport, wait_any=False, stop=stop)
+        if name in errors:
+            raise errors[name]
         verify.raise_if_cancelled()
         if stop["code"]:
             raise SystemExit(stop["code"])
-        if wait_any:
-            return _settle_any(names, timeout, results, client=client)
-        return _settle_batch(names, timeout, results, client=client)
+        if name not in ready:
+            if state.exists(name, "ask-end"):
+                return finish(name, timeout, transport=transport, deadline=deadline)
+            return still_working(name, "", transport=transport)
+        turn = ready[name]
+        return finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
     finally:
-        handles.kill_all()
+        verify.end_cancellation()
+        _restore_handlers(previous)
+
+
+def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
+    names, timeout, wait_any = _parse(arguments)
+    deadline = time.monotonic() + timeout / 1000.0
+    if len(names) == 1:
+        return wait_one(names[0], timeout, transport=transport, deadline=deadline)
+    stop = {"code": 0}
+    previous = _install_handlers(stop)
+    verify.begin_cancellation()
+    run_dir = environment.run_dir()
+    handles: dict[str, WaitHandle] = {}
+    pending: list[str] = []
+    outputs: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    still_open: set[str] = set()
+    settled_names: list[str] = []
+
+    def settle_ready(name: str, turn: TurnResult) -> None:
+        verify.raise_if_cancelled()
+        settled_names.append(name)
+        try:
+            settled = finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+        except HdError as error:
+            errors[name] = str(error)
+            return
+        except Exception as error:
+            errors[name] = str(error)
+            return
+        outputs[name] = settled
+        if not state.exists(name, "ask-end") and (
+            "STATUS: still_working" in settled or settled.startswith("STATUS: blocked_ui")
+        ):
+            still_open.add(name)
+
+    try:
+        for name in names:
+            if state.exists(name, "ask-end"):
+                settled_names.append(name)
+                try:
+                    outputs[name] = finish(name, timeout, transport=transport, deadline=deadline)
+                except Exception as error:
+                    errors[name] = str(error)
+                continue
+            turn_id = state.read_turn_id(name)
+            if turn_id is None and not state.exists(name, "ask-start"):
+                pending.append(name)
+                continue
+            if turn_id is None:
+                try:
+                    turn = _synthetic_turn(name, transport)
+                except HdError as error:
+                    errors[name] = str(error)
+                    settled_names.append(name)
+                    continue
+                settle_ready(name, turn)
+            else:
+                handles[name] = transport.wait_handle(run_dir, name, turn_id)
+                pending.append(name)
+        while pending and not stop["code"]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            progressed: list[tuple[str, TurnResult]] = []
+            for name in list(pending):
+                handle = handles.get(name)
+                if handle is None:
+                    continue
+                result = handle.wait(timeout_s=min(POLL_S, max(0.0, remaining)))
+                if result is not None:
+                    pending.remove(name)
+                    progressed.append((name, result))
+            if not progressed:
+                continue
+            if wait_any:
+                for name in list(pending):
+                    handle = handles.get(name)
+                    if handle is None:
+                        continue
+                    result = handle.wait(timeout_s=POLL_S)
+                    if result is not None:
+                        pending.remove(name)
+                        progressed.append((name, result))
+                for name, result in progressed:
+                    settle_ready(name, result)
+                break
+            for name, result in progressed:
+                settle_ready(name, result)
+        verify.raise_if_cancelled()
+        if stop["code"]:
+            raise SystemExit(stop["code"])
+        if wait_any and settled_names and len(settled_names) < len(names):
+            settling = [name for name in names if name in settled_names]
+        else:
+            settling = list(names)
+        parts: list[str] = []
+        overall_rc = 0
+        for name in settling:
+            parts.append(f"=== {name} ===")
+            if name in errors:
+                print(f"hd: {errors[name]}", file=sys.stderr)
+                overall_rc = 1
+                continue
+            if name in outputs:
+                parts.append(outputs[name])
+            else:
+                parts.append(still_working(name, "", transport=transport))
+                still_open.add(name)
+        if wait_any and settled_names and len(settling) < len(names):
+            losers = [name for name in names if name not in settling or name in still_open]
+            if losers:
+                parts.append(f"--- still_working: {' '.join(losers)}")
+        output = "\n".join(part.rstrip("\n") for part in parts)
+        if overall_rc:
+            sys.stdout.write(output + "\n")
+            sys.stdout.flush()
+            raise SystemExit(overall_rc)
+        return output
+    finally:
+        for handle in handles.values():
+            with contextlib.suppress(Exception):
+                handle.cancel()
         verify.end_cancellation()
         _restore_handlers(previous)

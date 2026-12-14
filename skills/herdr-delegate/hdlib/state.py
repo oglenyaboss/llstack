@@ -4,15 +4,14 @@ import json
 import os
 import re
 import time
-import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import env as environment
 from . import reply
 from .config import FallbackEntry
-from .herdr import HerdrClient, git_toplevel, json_field
+from .transport import WorkerTransport
 
 CONTEXT_FILES = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 MODEL_SUFFIX = re.compile(r"(.+):(?:off|minimal|low|medium|high|xhigh|max)")
@@ -230,6 +229,14 @@ def read_session(name: str) -> str:
     return read(name, "session")
 
 
+def read_turn_id(name: str) -> int | None:
+    return _int(read(name, "turn-id"))
+
+
+def read_reply_text(name: str) -> str:
+    return read(name, "reply-text")
+
+
 def read_concurrent(name: str) -> list[str]:
     return read_lines(name, "concurrent")
 
@@ -295,16 +302,6 @@ def write_fallback(name: str, fallback: Sequence[FallbackEntry]) -> None:
 
 def write_cwd(name: str, cwd: str) -> None:
     write(name, "cwd", cwd)
-
-
-def preserve_pane(name: str, pane: str) -> None:
-    previous = read(name, "pane")
-    if not previous or previous == pane or not exists(name, "role"):
-        return
-    guard = f"{name}-pane-{uuid.uuid4().hex}"
-    for suffix in ("cwd", "pane", "herdr-endpoint"):
-        write(guard, suffix, read(name, suffix))
-    write(guard, "ask-start", "0")
 
 
 def write_out(name: str, out: str) -> None:
@@ -439,6 +436,14 @@ def write_session(name: str, session: str) -> None:
     write(name, "session", session)
 
 
+def write_turn_id(name: str, turn_id: int) -> None:
+    write(name, "turn-id", str(turn_id))
+
+
+def write_reply_text(name: str, text: str) -> None:
+    write_raw(name, "reply-text", text)
+
+
 def write_concurrent(name: str, names: Sequence[str]) -> None:
     if names:
         write_lines(name, "concurrent", names)
@@ -502,10 +507,6 @@ def tried_text(name: str) -> str:
     return " → ".join(tried_models(name))
 
 
-def agent_target(name: str) -> str:
-    return environment.target(name)
-
-
 def normalize_model(model: str) -> str:
     match = MODEL_SUFFIX.fullmatch(model)
     return match.group(1) if match else model
@@ -562,17 +563,17 @@ def _usage_digits(usage: Any, keys: Sequence[str]) -> int:
     return total
 
 
-def agent_session(name: str, client: HerdrClient) -> str:
-    value = json_field(
-        client.agent_get(agent_target(name)), "result", "agent", "agent_session", "value"
-    )
-    return value if isinstance(value, str) else ""
+def agent_session(name: str, transport: WorkerTransport) -> str:
+    try:
+        status = transport.status(environment.run_dir(), name)
+    except Exception:
+        return read_session(name)
+    if status.session_file:
+        return status.session_file
+    return read_session(name)
 
 
-def agent_ctx(name: str, client: HerdrClient) -> str:
-    session = agent_session(name, client)
-    if not session:
-        return ""
+def _ctx_from_session(session: str) -> str:
     records = _json_lines(Path(session))
     for record in reversed(records):
         message = record.get("message")
@@ -587,36 +588,11 @@ def agent_ctx(name: str, client: HerdrClient) -> str:
     return ""
 
 
-def agent_workspace(
-    cwd: str | Path, client: HerdrClient, env: Mapping[str, str] | None = None
-) -> str:
-    source = environment.environment(env)
-    lead = source.get("HERDR_WORKSPACE_ID")
-    if not lead:
-        pane = json_field(
-            client.pane_get(environment.pane_id(source)),
-            "result",
-            "pane",
-            "workspace_id",
-        )
-        lead = pane if isinstance(pane, str) else ""
-    top = git_toplevel(cwd)
-    matches: list[str] = []
-    if top is not None:
-        workspaces = json_field(client.workspace_list(), "result", "workspaces")
-        if isinstance(workspaces, list):
-            for entry in workspaces:
-                if not isinstance(entry, dict):
-                    continue
-                worktree = entry.get("worktree")
-                checkout = worktree.get("checkout_path") if isinstance(worktree, dict) else None
-                identifier = entry.get("workspace_id")
-                if (
-                    isinstance(checkout, str)
-                    and os.path.realpath(checkout) == os.path.realpath(top)
-                    and isinstance(identifier, str)
-                ):
-                    matches.append(identifier)
-    if lead in matches:
-        return str(lead)
-    return matches[0] if matches else str(lead or "")
+def agent_ctx(name: str, transport: WorkerTransport) -> str:
+    session = agent_session(name, transport)
+    if session and Path(session).is_file():
+        return _ctx_from_session(session)
+    try:
+        return transport.status(environment.run_dir(), name).ctx or ""
+    except Exception:
+        return _ctx_from_session(session) if session else ""

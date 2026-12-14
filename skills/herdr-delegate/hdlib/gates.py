@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
-from . import config, herdr, state
+from . import config, gitops, state
 from .errors import HdError
 from .locks import REVIEW_TIMEOUT_S, review_lock
 
@@ -43,7 +43,7 @@ def check_tree_exclusivity(
     run_dir: str | Path,
     alive: Alive,
     cwd: str | Path | None = None,
-    tree_root: TreeRoot = herdr.tree_root,
+    tree_root: TreeRoot = gitops.tree_root,
     status: Callable[[str], str] | None = None,
 ) -> str | None:
     directory = Path(run_dir)
@@ -102,7 +102,7 @@ def run_concurrent(
     run_dir: str | Path,
     alive: Alive,
     cwd: str | Path | None = None,
-    tree_root: TreeRoot = herdr.tree_root,
+    tree_root: TreeRoot = gitops.tree_root,
 ) -> list[str]:
     directory = Path(run_dir)
     marker = directory / f"{name}.concurrent"
@@ -278,7 +278,7 @@ def record_review_ask(
             head=head,
             model=state.normalize_model(raw_model),
             name=name,
-            target=target if target is not None else state.agent_target(name),
+            target=target if target is not None else name,
         )
         with (directory / "reviews.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(record.as_line() + "\n")
