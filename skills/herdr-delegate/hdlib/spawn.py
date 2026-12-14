@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, herdr, isolation, state, verify, wt
+from . import config, herdr, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .herdr import HerdrClient, json_field
@@ -80,9 +80,7 @@ def _viewport_rows(pane: object) -> int:
 
 
 def place_pane(cwd: str, *, client: HerdrClient) -> str:
-    worktree_env = environment.worker_env(wt.worktree_env(cwd))
-    if isolation.isolate_enabled():
-        return isolation.place_isolated(cwd, client=client, worker_env=worktree_env)
+    worktree_env = wt.worktree_env(cwd)
     workspace = state.agent_workspace(cwd, client)
     tab_file = environment.run_dir() / f"tab-{workspace}"
     try:
@@ -235,11 +233,7 @@ def record_spawn(
     state.write(name, "herdr-endpoint", wt.endpoint())
     state.write_role(name, role)
     if not keep_ask_state:
-        from . import ask as ask_module
-
-        identity = ask_module.capture_notify_identity(name)
         state.close_ask(name)
-        ask_module.publish_notify_close(name, notify_identity=identity)
         state.remove(name, "brief-validated")
         state.clear_critic_disposition(name)
         state.clear_critic_state(name)
@@ -612,11 +606,7 @@ def cmd_stop(name: str, *, client: HerdrClient, zcode: ZCodeAdapter) -> str:
     if completed.returncode != 0:
         raise HdError(f"could not close pane {pane} for {name}: {completed.stderr.strip()}")
     state.remove(name, "mark")
-    from . import ask as ask_module
-
-    identity = ask_module.capture_notify_identity(name, client=client, zcode=zcode)
     state.close_ask(name)
-    ask_module.publish_notify_close(name, notify_identity=identity)
     return f"stopped {name} ({pane}); bring back with: hd resume {name}"
 
 

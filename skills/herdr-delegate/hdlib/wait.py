@@ -10,13 +10,7 @@ from types import FrameType
 from typing import Any, NoReturn
 
 from . import state, verify
-from .ask import (
-    DEFAULT_TIMEOUT_MS,
-    finish,
-    notify_wait_phase,
-    publish_notify_progress,
-    still_working,
-)
+from .ask import DEFAULT_TIMEOUT_MS, finish, still_working
 from .errors import HdError
 from .herdr import AgentWaitHandle, HerdrClient
 from .zcode_iface import ZCodeAdapter
@@ -321,7 +315,6 @@ def _settle_finished(
                 parts.append(still_working(name, "", client=client, zcode=zcode))
                 still_open.add(name)
             elif value.startswith("err:"):
-                publish_notify_progress(name, client=client, zcode=zcode)
                 print(f"hd: {value[len('err:') :]}", file=sys.stderr)
                 overall_rc = 1
             else:
@@ -381,8 +374,6 @@ def _settle_any(
         finished, timeout, results, client=client, zcode=zcode
     )
     remaining = [name for name in names if name in pending or name in still_open]
-    for name in remaining:
-        publish_notify_progress(name, notify_wait_phase(name), client=client, zcode=zcode)
     if remaining:
         parts.append(f"--- still_working: {' '.join(remaining)}")
     return _emit(parts, overall_rc)

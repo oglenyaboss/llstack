@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -32,8 +31,6 @@ USAGE = (
             "hd resume <name> [--cwd DIR] [--model M] [--thinking T]",
             "hd note <name> <text>",
             "hd friction <text>",
-            "hd notify  (JSON event on stdin)",
-            "hd status [--all] [--json]",
             "hd wt create <name> [--base REF] [--branch BRANCH] [--path DIR] [--no-setup]",
             "hd wt setup <name>",
             "hd wt ls",
@@ -205,29 +202,6 @@ def dispatch(
         if len(arguments) < 2 or not arguments[0] or not arguments[1]:
             usage()
         return inspector.cmd_note(arguments[0], arguments[1])
-    if command == "notify":
-        if arguments:
-            usage()
-        from . import notify as notify_module
-
-        result = notify_module.cmd_notify(sys.stdin.read(), client=client)
-        return json.dumps(result, separators=(",", ":"), sort_keys=True)
-    if command == "status":
-        from . import notify as notify_module
-
-        show_all = False
-        as_json = False
-        for flag in arguments:
-            if flag == "--all" and not show_all:
-                show_all = True
-            elif flag == "--json" and not as_json:
-                as_json = True
-            else:
-                usage()
-        record = notify_module.status(all=show_all)
-        if as_json:
-            return json.dumps(record, separators=(",", ":"), sort_keys=True)
-        return notify_module.format_status(record)
     if command == "friction":
         if len(arguments) != 1 or not arguments[0].strip():
             usage()
@@ -259,14 +233,9 @@ def main(
         active_client = SubprocessHerdr() if client is None else client
         active_zcode = ZCodeExecutor(client=active_client) if zcode is None else zcode
         if client is None:
-            standalone_notify = (
-                arguments[:1] in (["notify"], ["status"])
-                and hd_env.environment().get("HERDR_ENV") != "1"
-            )
-            if not standalone_notify:
-                hd_env.require_herdr_env()
+            hd_env.require_herdr_env()
             pane = hd_env.pane_id()
-            if not standalone_notify and not hd_env.in_own_pane(pane, active_client):
+            if not hd_env.in_own_pane(pane, active_client):
                 raise HdError(
                     f"HERDR_PANE_ID={pane} is not this process's pane:"
                     " run hd from the pane that owns its agents"
