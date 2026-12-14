@@ -83,16 +83,16 @@ When the code under an issue's Scope has not changed since its `BASE_SHA`, the f
 
 ### Epics become a graph
 
-An epic with more than two children is split into waves, and its container issue keeps the graph next to the native GitHub `blocked_by` links:
+An epic with more than two implementation children (>2 implementation children) is split into waves, and its container issue keeps the graph next to the native GitHub `blocked_by` links:
 
 ```text
-Wave 0 (serial): shared contract, schema, hotspots
+Wave 0 (serial): shared contract, schema, hotspots + live-surface pre-flight
   ├── Leaf A (worktree 1) ──┐
-  ├── Leaf B (worktree 2) ──┼──▶ Seam owner (serial, end-to-end tests)
+  ├── Leaf B (worktree 2) ──┼──▶ Seam owner (serial, end-to-end tests) ──▶ Acceptance / Holdout (terminal, observe-only)
   └── Leaf C (worktree 3) ──┘
 ```
 
-Wave 0 lands the shared types and touchy files first, so the leaves build on a fixed contract. Leaves in one wave never share a file in Scope, and each runs in its own `hd` worktree. One last issue owns the seams and tests them end to end. When requested, the skeptic checks the graph too: overlapping Scope, a missing seam owner, drift between the diagram and `blocked_by`.
+Wave 0 lands the shared types and touchy files first and runs the live-surface pre-flight proving the capability acceptance needs, so the leaves build on a fixed contract. Leaves in one wave never share a file in Scope, and each runs in its own `hd` worktree. One last issue owns the seams and tests them end to end, and the terminal `Acceptance / Holdout` child after the seam owner verifies the assembled build once on the live surface. When requested, the skeptic checks the graph too: overlapping Scope, a missing live-surface pre-flight, a missing seam owner or terminal `Acceptance / Holdout` child, drift between the diagram and `blocked_by`.
 
 > [!NOTE]
 > Parallel waves are the default for disjoint ready issues or disjoint non-trivial slices of one issue with a fixed contract and non-overlapping Scope. Tightly coupled modules and `xs` edits stay in one worker.
