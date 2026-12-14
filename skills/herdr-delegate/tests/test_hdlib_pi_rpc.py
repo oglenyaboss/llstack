@@ -1753,3 +1753,43 @@ def test_rpc_r6_ack_with_transient_socket_failure_invalidates_cached_turn(
     finally:
         with contextlib.suppress(Exception):
             transport.stop(case.run_dir, "w1")
+
+
+def test_rpc_spawn_preserves_builtin_extension_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "r1-builtin-extensions")
+    extension = case.base / "ext.ts"
+    extension.write_text("", encoding="utf-8")
+    launch = make_launch(
+        case,
+        extensions=(
+            Path("builtin:mcp"),
+            Path("builtin:tool-search"),
+            Path("builtin:codemode"),
+            extension,
+        ),
+    )
+    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=1.0)
+    try:
+        status = transport.spawn(launch)
+        assert status.liveness == "alive"
+        argv = json.loads((agent_dir(case) / "argv.json").read_text(encoding="utf-8"))
+        entries = [argv[i + 1] for i, v in enumerate(argv) if v == "-e"]
+        assert entries == [
+            "builtin:mcp",
+            "builtin:tool-search",
+            "builtin:codemode",
+            str(extension),
+        ]
+        launch_path = case.run_dir / "w1.launch.json"
+        if launch_path.is_file():
+            serialized = json.loads(launch_path.read_text(encoding="utf-8"))["launch"]["extensions"]
+            assert serialized[:3] == [
+                "builtin:mcp",
+                "builtin:tool-search",
+                "builtin:codemode",
+            ]
+    finally:
+        transport.stop(case.run_dir, "w1")
+    assert transport.probe(case.run_dir, "w1") == "dead"

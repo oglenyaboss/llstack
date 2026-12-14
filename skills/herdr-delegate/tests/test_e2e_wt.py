@@ -968,3 +968,24 @@ def test_teardown_uses_current_branch(hd_env: HdEnv) -> None:
     result = hd_env.hd("wt", "rm", "feat-a")
     assert result.returncode == 0, result.output
     assert marker.read_text().strip() == "other"
+
+
+def test_wt_commands_reject_invalid_session_without_mutating(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a", env={"HD_SESSION": "a..b"})
+    assert created.returncode == 1
+    assert "invalid HD_SESSION" in created.output
+    assert not (hd_env.repo / ".git" / "hd-wt" / "feat-a.json").exists()
+    removed = hd_env.hd("wt", "rm", "feat-a", env={"HD_SESSION": "../bad"})
+    assert removed.returncode == 1
+    assert "invalid HD_SESSION" in removed.output
+
+
+def test_wt_commands_require_a_session_selector(hd_env: HdEnv) -> None:
+    env = {"HD_SESSION": None, "HC_TERMINAL_ID": None, "HERDR_PANE_ID": None}
+    created = hd_env.hd("wt", "create", "feat-a", env=env)
+    assert created.returncode == 1
+    assert "HD_SESSION=<id>" in created.output
+    assert not (hd_env.repo / ".git" / "hd-wt" / "feat-a.json").exists()
+    listed = hd_env.hd("wt", "ls", env=env)
+    assert listed.returncode == 1
+    assert "HD_SESSION=<id>" in listed.output

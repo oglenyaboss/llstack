@@ -551,7 +551,7 @@ def test_cmd_ask_logs_a_rejected_review_gate(paths: Paths, fake: FakeHerdr) -> N
         head,
         "prov/m1",
         run_root=paths.run_root,
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
     assert refusal is not None and "already reviewed" in refusal, (
         root,
@@ -792,7 +792,7 @@ def gate():
         "a" * 40,
         "prov/m1",
         run_root=os.environ["REVIEW_ROOT"],
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
 
 try:
@@ -2088,3 +2088,133 @@ def test_fallback_refusal_rejects_config_drift_before_holder_stop(
     with pytest.raises(HdError, match="codex"):
         ask._fallback_switch_inner("w1", "provider failed", transport=client_of(fake))
     assert fake.stops == []
+
+
+def test_settle_expired_deadline_provider_does_not_ack_or_retry(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_error("overloaded"))
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() - 1)
+    assert result.output.startswith("STATUS: still_working")
+    assert not result.settled
+    assert fake.acks == []
+    assert fake.prompts == []
+    assert not state.retried("w1")
+
+
+def test_settle_expired_deadline_fallback_does_not_ack_or_switch(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    state.touch_retried("w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("partial\n", encoding="utf-8")
+    (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    write_session(session, pi_error("overloaded"))
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() - 1)
+    assert result.output.startswith("STATUS: still_working")
+    assert fake.acks == []
+    assert fake.prompts == []
+    assert fake.stops == []
+    assert state.read_archived_provider_errors("w1") == []
+
+
+def test_settle_deadline_during_check_does_not_ack_or_autofix(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    state.write_check("w1", "sleep 5; true")
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() + 0.3)
+    assert result.output.startswith("STATUS: still_working")
+    assert not result.settled
+    assert fake.acks == []
+    assert fake.prompts == []
+    assert state.read_autofix("w1") == 0
+    assert not (paths.run_root / "journal.jsonl").exists()
+
+
+def test_cmd_wait_batch_timeout_not_multiplied_by_handles(paths: Paths, fake: FakeHerdr) -> None:
+    names = [f"s{index}" for index in range(5)]
+    for name in names:
+        _wait_setup(paths, fake, name, delay=10.0)
+    started = time.monotonic()
+    output = wait.cmd_wait([*names, "--timeout", "40"], client_of(fake))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.15
+    assert output.count("STATUS: still_working") == 5
+
+
+def test_cmd_wait_any_initially_settled_wins_immediately(paths: Paths, fake: FakeHerdr) -> None:
+    session_a = setup_agent(paths, fake, "a")
+    write_session(session_a, pi_reply("ready a\nSTATUS: done"))
+    state.write_ask_start("a", 100)
+    state.write_ask_end("a", 101)
+    _wait_setup(paths, fake, "b", delay=10.0)
+    started = time.monotonic()
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "5000"], client_of(fake))
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert "=== a ===" in output
+    assert "ready a" in output
+    assert "=== b ===" not in output
+    assert output.endswith("--- still_working: b")
+
+
+def test_cmd_wait_any_drains_peer_ready_during_winner_settlement(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _wait_setup(paths, fake, "a", delay=0.0)
+    b_turn = None
+    _wait_setup(paths, fake, "b", delay=10.0)
+    b_turn = state.read_turn_id("b")
+    original_finish = ask.finish
+    flipped = False
+
+    def finish_wrapper(
+        name: str,
+        timeout: int,
+        *,
+        transport: Any,
+        deadline: float | None = None,
+        turn: Any = None,
+    ) -> str:
+        nonlocal flipped
+        result = original_finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+        if name == "a" and not flipped:
+            flipped = True
+            assert b_turn is not None
+            fake.ready_at[("b", b_turn)] = 0.0
+        return result
+
+    monkeypatch.setattr(wait, "finish", finish_wrapper)
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "5000"], client_of(fake))
+    assert flipped
+    assert "=== a ===" in output
+    assert "=== b ===" in output
+    assert "ready b" in output
+    assert "--- still_working:" not in output
+    assert state.exists("a", "ask-end")
+    assert state.exists("b", "ask-end")
+
+
+def test_cmd_wait_missing_name_does_not_spin(paths: Paths, fake: FakeHerdr) -> None:
+    started_cpu = time.process_time()
+    started_wall = time.monotonic()
+    output = wait.cmd_wait(["nosuch", "--timeout", "150"], client_of(fake))
+    wall = time.monotonic() - started_wall
+    cpu = time.process_time() - started_cpu
+    assert "STATUS: still_working" in output
+    assert wall >= 0.14
+    assert cpu < 0.08
+
+
+def test_wait_one_missing_name_does_not_spin(paths: Paths, fake: FakeHerdr) -> None:
+    started_cpu = time.process_time()
+    output = wait.wait_one("nosuch", 150, transport=client_of(fake))
+    cpu = time.process_time() - started_cpu
+    assert "STATUS: still_working" in output
+    assert cpu < 0.08

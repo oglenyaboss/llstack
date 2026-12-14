@@ -121,17 +121,46 @@ def _poll(
             pending.append(name)
     try:
         while pending and not stop["code"]:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            # Refresh handle-less names: a turn may be published while waiting.
+            for name in list(pending):
+                if name in handles:
+                    continue
+                if state.exists(name, "ask-end"):
+                    pending.remove(name)
+                    continue
+                refreshed_id = state.read_turn_id(name)
+                if refreshed_id is not None:
+                    handles[name] = transport.wait_handle(run_dir, name, refreshed_id)
+                elif state.exists(name, "ask-start"):
+                    pending.remove(name)
+                    try:
+                        ready[name] = _synthetic_turn(name, transport)
+                    except HdError as error:
+                        errors[name] = error
+            if not pending:
                 break
+            if deadline - time.monotonic() <= 0:
+                break
+            progressed = False
+            iteration_start = time.monotonic()
             for name in list(pending):
                 handle = handles.get(name)
                 if handle is None:
                     continue
-                result = handle.wait(timeout_s=min(POLL_S, max(0.0, remaining)))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = handle.wait(timeout_s=min(POLL_S, remaining))
                 if result is not None:
                     ready[name] = result
                     pending.remove(name)
+                    progressed = True
+            if pending and not progressed:
+                elapsed = time.monotonic() - iteration_start
+                if elapsed < POLL_S:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(POLL_S, remaining))
     finally:
         for handle in handles.values():
             with contextlib.suppress(Exception):
@@ -201,6 +230,46 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
         ):
             still_open.add(name)
 
+    def refresh_handleless() -> None:
+        for name in list(pending):
+            if name in handles:
+                continue
+            if state.exists(name, "ask-end"):
+                pending.remove(name)
+                settled_names.append(name)
+                try:
+                    outputs[name] = finish(name, timeout, transport=transport, deadline=deadline)
+                except Exception as error:
+                    errors[name] = str(error)
+                continue
+            refreshed_id = state.read_turn_id(name)
+            if refreshed_id is not None:
+                handles[name] = transport.wait_handle(run_dir, name, refreshed_id)
+            elif state.exists(name, "ask-start"):
+                pending.remove(name)
+                try:
+                    turn = _synthetic_turn(name, transport)
+                except HdError as error:
+                    errors[name] = str(error)
+                    settled_names.append(name)
+                    continue
+                settle_ready(name, turn)
+
+    def drain_ready() -> None:
+        changed = True
+        while changed:
+            changed = False
+            refresh_handleless()
+            for name in list(pending):
+                handle = handles.get(name)
+                if handle is None:
+                    continue
+                result = handle.wait(timeout_s=0.0)
+                if result is not None:
+                    pending.remove(name)
+                    settle_ready(name, result)
+                    changed = True
+
     try:
         for name in names:
             if state.exists(name, "ask-end"):
@@ -225,35 +294,51 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
             else:
                 handles[name] = transport.wait_handle(run_dir, name, turn_id)
                 pending.append(name)
-        while pending and not stop["code"]:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+        # --any: an initially ready/settled result is already a winner; do
+        # not wait for streaming peers to time out.
+        while pending and not stop["code"] and not (wait_any and settled_names):
+            refresh_handleless()
+            if wait_any and settled_names:
+                break
+            if not pending:
+                break
+            if deadline - time.monotonic() <= 0:
                 break
             progressed: list[tuple[str, TurnResult]] = []
+            iteration_start = time.monotonic()
             for name in list(pending):
                 handle = handles.get(name)
                 if handle is None:
                     continue
-                result = handle.wait(timeout_s=min(POLL_S, max(0.0, remaining)))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = handle.wait(timeout_s=min(POLL_S, remaining))
                 if result is not None:
                     pending.remove(name)
                     progressed.append((name, result))
-            if not progressed:
-                continue
-            if wait_any:
+            if progressed and wait_any:
                 for name in list(pending):
                     handle = handles.get(name)
                     if handle is None:
                         continue
-                    result = handle.wait(timeout_s=POLL_S)
+                    result = handle.wait(timeout_s=0.0)
                     if result is not None:
                         pending.remove(name)
                         progressed.append((name, result))
                 for name, result in progressed:
                     settle_ready(name, result)
                 break
-            for name, result in progressed:
-                settle_ready(name, result)
+            if progressed:
+                for name, result in progressed:
+                    settle_ready(name, result)
+                continue
+            if pending and time.monotonic() - iteration_start < POLL_S:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(POLL_S, remaining))
+        if wait_any and settled_names:
+            drain_ready()
         verify.raise_if_cancelled()
         if stop["code"]:
             raise SystemExit(stop["code"])

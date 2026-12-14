@@ -581,15 +581,12 @@ def test_spawn_advisor_pi_without_extensions(hd_env: HdEnv) -> None:
     args = hd_env.start_args("adv")
     assert f"--append-system-prompt {SKILL / 'roles' / 'advisor.md'}" in args
     assert tools_argument(args) == "read,grep,find,ls,bash,write,tool_search,codemode"
-    assert "builtin:codemode" in args
+    assert "-e builtin:mcp -e builtin:tool-search -e builtin:codemode" in args
     assert "web_search" not in args
     assert "fetch_content" not in args
     argv = json.loads((hd_env.agent_dir("adv") / "argv.json").read_text(encoding="utf-8"))
     extensions = [argv[i + 1] for i, v in enumerate(argv) if v == "-e"]
-    assert all(
-        item.endswith(("builtin:mcp", "builtin:tool-search", "builtin:codemode"))
-        for item in extensions
-    )
+    assert extensions == ["builtin:mcp", "builtin:tool-search", "builtin:codemode"]
 
 
 def test_spawn_missing_cwd(hd_env: HdEnv) -> None:

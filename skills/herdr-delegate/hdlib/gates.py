@@ -13,6 +13,7 @@ from .errors import HdError
 from .locks import REVIEW_TIMEOUT_S, review_lock
 
 Alive = Callable[[str], bool]
+ReviewAlive = Callable[[Path, str], bool]
 TreeRoot = Callable[[Union[str, Path]], Path]
 
 
@@ -191,7 +192,7 @@ def check_review_gate(
     raw_model: str,
     *,
     run_root: str | Path,
-    alive: Alive,
+    alive: ReviewAlive,
 ) -> str | None:
     directory = Path(run_root)
     model = state.normalize_model(raw_model)
@@ -207,7 +208,6 @@ def check_review_gate(
         previous_name = _field(record, "name")
         if _read(previous_rd / f"{previous_name}.slot") == "skeptic":
             continue
-        previous_target = _field(record, "target")
         done_model = _done_model(directory, review_id)
         if done_model is not None:
             previous_model = done_model
@@ -216,7 +216,7 @@ def check_review_gate(
             active = (
                 active_id == review_id
                 and not (previous_rd / f"{previous_name}.ask-end").exists()
-                and alive(previous_target)
+                and alive(previous_rd, previous_name)
             )
             if not active:
                 continue

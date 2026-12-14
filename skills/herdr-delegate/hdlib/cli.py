@@ -226,7 +226,10 @@ def main(
             if wait is None:
                 wait = wait_module.cmd_wait
         active_transport = RpcTransport() if transport is None else transport
-        if arguments and arguments[0] != "wt":
+        if arguments and arguments[0] == "wt":
+            if len(arguments) > 1 and arguments[1] in ("create", "setup", "rm", "ls"):
+                hd_env.session_dir_name()
+        elif arguments:
             hd_env.run_dir()
         output = dispatch(
             arguments,

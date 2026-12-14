@@ -108,9 +108,9 @@ def _alive_name(transport: WorkerTransport) -> Callable[[str], bool]:
     return alive
 
 
-def _alive_target(transport: WorkerTransport) -> Callable[[str], bool]:
-    def alive(target: str) -> bool:
-        return transport.probe(environment.run_dir(), target) == "alive"
+def _alive_target(transport: WorkerTransport) -> Callable[[Path, str], bool]:
+    def alive(run_dir: Path, target: str) -> bool:
+        return transport.probe(run_dir, target) == "alive"
 
     return alive
 
@@ -783,6 +783,7 @@ def _answer_turn(
     deadline: float | None = None,
 ) -> Settlement:
     effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
+    _check_deadline(effective_deadline)
     _prompt_turn(name, message, transport)
     turn = _wait_turn(name, effective_deadline, transport)
     if turn is None:
@@ -931,12 +932,14 @@ def _settle_ask_inner(
             False,
         )
     if turn.status == "cancelled":
+        _check_deadline(deadline)
         _ack_turn(name, turn, transport)
         lines = ["STATUS: cancelled"]
         if turn.error:
             lines.append(turn.error)
         return Settlement("\n".join(lines), True)
     if turn.status == "worker_exited":
+        _check_deadline(deadline)
         _ack_turn(name, turn, transport)
         lines = ["STATUS: worker_exited"]
         if turn.error:
@@ -945,6 +948,7 @@ def _settle_ask_inner(
             lines.append(turn.text)
         return Settlement("\n".join(lines), True)
     if turn.status == "local_error":
+        _check_deadline(deadline)
         _ack_turn(name, turn, transport)
         lines = [
             "STATUS: local_error",
@@ -969,6 +973,7 @@ def _settle_ask_inner(
                         for item in _provider_errors(name, transport)
                     ]
                     failed_at = _error_ts(name, transport)
+                    _check_deadline(deadline)
                     _ack_turn(name, turn, transport)
                     line = _fallback_switch(name, error, transport=transport)
                     state.append_archived_provider_errors(name, archived_errors)
@@ -992,6 +997,7 @@ def _settle_ask_inner(
             ]
             if skip:
                 lines.append(skip)
+            _check_deadline(deadline)
             _ack_turn(name, turn, transport)
             if state.read_role(name) == "ui-critic":
                 critic_kind_p: str | None = None
@@ -1092,8 +1098,10 @@ def _settle_ask_inner(
                     ),
                 )
             return Settlement("\n".join(lines), True)
+        _check_deadline(deadline)
         state.touch_retried(name)
         _close_turn_model_time(name, _error_ts(name, transport))
+        _check_deadline(deadline)
         _ack_turn(name, turn, transport)
         state.write_turn_start(name, int(time.time()))
         return _answer_turn(
@@ -1366,10 +1374,13 @@ def _settle_ask_inner(
                 done=reply.reply_done(text),
                 must_pass_green=custom_red,
                 env=check_env,
-                timeout_s=_gate_timeout(deadline),
+                deadline=deadline,
                 out_path=directory / f"{name}.red-out",
                 exit_path=directory / f"{name}.red-exit",
             )
+    except TimeoutError:
+        _check_deadline(deadline)
+        raise
     except HdError as red_error:
         _check_deadline(deadline)
         (directory / f"{name}.red-exit").unlink(missing_ok=True)
@@ -1437,6 +1448,7 @@ def _settle_ask_inner(
     ):
         verify.raise_if_cancelled()
         rounds += 1
+        _check_deadline(deadline)
         state.write_autofix(name, rounds)
         claim_reasons: list[str] = []
         if bad and claims_autofix:
@@ -1476,6 +1488,7 @@ def _settle_ask_inner(
         )
         output = f"--- autofix {rounds}/{AUTOFIX_LIMIT}: {reason}\n{message}"
         state.remove(name, "reply-ts")
+        _check_deadline(deadline)
         _ack_turn(name, turn, transport)
         try:
             _prompt_turn(name, message, transport)
@@ -1567,6 +1580,7 @@ def _settle_ask_inner(
             parts.append(block)
     _check_deadline(deadline)
     verify.raise_if_cancelled()
+    _check_deadline(deadline)
     _ack_turn(name, turn, transport)
     journal.journal_ask(
         name,

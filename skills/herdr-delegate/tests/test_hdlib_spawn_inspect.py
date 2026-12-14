@@ -1040,3 +1040,70 @@ def test_require_exact_pi_model_matches_provider_and_id() -> None:
     message = str(raised.value)
     assert "slot worker: pi has no exact model prov/m9" in message
     assert "exact IDs containing m9:" in message
+
+
+def test_cmd_resume_already_running_never_stops_existing_worker(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_transport)
+    role_before = (paths.run_dir / "w1.role").read_bytes()
+    session_before = (paths.run_dir / "w1.session").read_bytes()
+    stops_before = list(fake_transport.stops)
+    with pytest.raises(HdError, match="already running"):
+        spawn.cmd_resume("w1", transport=fake_transport)
+    assert fake_transport.stops == stops_before
+    assert fake_transport.probe(paths.run_dir, "w1") == "alive"
+    assert (paths.run_dir / "w1.role").read_bytes() == role_before
+    assert (paths.run_dir / "w1.session").read_bytes() == session_before
+
+
+def test_cmd_resume_missing_session_never_stops_anyone(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
+    stops_before = list(fake_transport.stops)
+    state.write_session("w1", str(paths.tmp / "missing.jsonl"))
+    with pytest.raises(HdError, match="no stopped session"):
+        spawn.cmd_resume("w1", transport=fake_transport)
+    assert fake_transport.stops == stops_before
+
+
+def test_cmd_spawn_unknown_probe_refuses_without_mutating_state(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    other = paths.tmp / "other"
+    other.mkdir()
+    state.write_cwd("w1", str(other))
+    state.write_role("w1", "worker")
+    state.write_session("w1", str(other / "sess.jsonl"))
+    state.write_turn_id("w1", 7)
+    fake_transport.set_probe("w1", "unknown")
+    with pytest.raises(HdError, match="cannot verify"):
+        spawn.cmd_spawn("w1", "worker", transport=fake_transport, cwd=str(paths.repo))
+    assert state.read_cwd("w1") == str(other)
+    assert state.read_session("w1") == str(other / "sess.jsonl")
+    assert state.read_turn_id("w1") == 7
+    assert fake_transport.launches == []
+
+
+def test_cmd_spawn_transport_rejection_leaves_prior_state_intact(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    other = paths.tmp / "other"
+    other.mkdir()
+    state.write_cwd("w1", str(other))
+    state.write_role("w1", "worker")
+    state.write_session("w1", str(other / "sess.jsonl"))
+    fake_transport.spawn_error = HdError("corrupt metadata for w1")
+    with pytest.raises(HdError, match="corrupt metadata"):
+        spawn.cmd_spawn("w1", "worker", transport=fake_transport, cwd=str(paths.repo))
+    assert state.read_cwd("w1") == str(other)
+    assert state.read_role("w1") == "worker"
+    assert state.read_session("w1") == str(other / "sess.jsonl")

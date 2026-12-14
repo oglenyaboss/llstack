@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -201,8 +202,13 @@ def _cmd_spawn(
     keep_ask_state: bool = False,
 ) -> str:
     directory = _directory(cwd)
-    if transport.probe(environment.run_dir(), name) == "alive":
+    probe = transport.probe(environment.run_dir(), name)
+    if probe == "alive":
         raise HdError(f"worker {name} is already running")
+    if probe != "dead":
+        raise HdError(
+            f"cannot verify worker {name} is not running (probe={probe}); refusing to spawn"
+        )
     path = config.config_path()
     cfg = config.load_config(path)
     if not config.slot_known(cfg, slot):
@@ -268,17 +274,6 @@ def _cmd_spawn(
                     f" {old_cwd} is not a directory; backup left intact"
                 )
             verify.restore_red(gitops.tree_root(old_cwd), red)
-    record_spawn(
-        name=name,
-        role=resolved.role,
-        harness="pi",
-        model=resolved.model,
-        cwd=directory,
-        slot=slot,
-        thinking=resolved.thinking,
-        fallback=fallback,
-        keep_ask_state=keep_ask_state,
-    )
     run_dir = environment.run_dir()
     launch = WorkerLaunch(
         run_dir=run_dir,
@@ -305,6 +300,17 @@ def _cmd_spawn(
         progress_sink=ProgressSinkSpec(kind="sheprd", run_root=str(environment.run_root())),
     )
     status = transport.spawn(launch)
+    record_spawn(
+        name=name,
+        role=resolved.role,
+        harness="pi",
+        model=resolved.model,
+        cwd=directory,
+        slot=slot,
+        thinking=resolved.thinking,
+        fallback=fallback,
+        keep_ask_state=keep_ask_state,
+    )
     state.write_cwd(name, os.path.realpath(directory))
     if status.session_file:
         state.write_session(name, status.session_file)
@@ -393,16 +399,23 @@ def _retired_resume_error(name: str) -> HdError:
     )
 
 
-def _cmd_resume(
+def _resume_preflight(
     name: str,
     *,
     transport: WorkerTransport,
     cwd: str | None = None,
     model: str | None = None,
     thinking: str | None = None,
-) -> str:
+) -> tuple[str, str, str, dict[str, str], str]:
     if state.read_kind(name) in config.RETIRED_HARNESSES:
         raise _retired_resume_error(name)
+    probe = transport.probe(environment.run_dir(), name)
+    if probe == "alive":
+        raise HdError(f"worker {name} is already running")
+    if probe != "dead":
+        raise HdError(
+            f"cannot verify worker {name} is not running (probe={probe}); refusing to resume"
+        )
     session = state.read_session(name)
     if not session or not Path(session).is_file() or not state.exists(name, "role"):
         raise HdError(f"no stopped session for {name}")
@@ -433,6 +446,16 @@ def _cmd_resume(
     if thinking is not None:
         saved["thinking"] = thinking
     config.check_role_harness(config.config_path(), slot, role, saved.get("agent") or "pi")
+    return session, role, slot, saved, saved_fallback
+
+
+def _resume_launch(
+    name: str,
+    preflight: tuple[str, str, str, dict[str, str], str],
+    *,
+    transport: WorkerTransport,
+) -> str:
+    session, role, slot, saved, saved_fallback = preflight
     output = cmd_spawn(
         name,
         slot,
@@ -457,6 +480,20 @@ def _cmd_resume(
     return output
 
 
+def _cmd_resume(
+    name: str,
+    *,
+    transport: WorkerTransport,
+    cwd: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+) -> str:
+    preflight = _resume_preflight(
+        name, transport=transport, cwd=cwd, model=model, thinking=thinking
+    )
+    return _resume_launch(name, preflight, transport=transport)
+
+
 def cmd_resume(
     name: str,
     *,
@@ -467,7 +504,16 @@ def cmd_resume(
 ) -> str:
     if state.read_kind(name) in config.RETIRED_HARNESSES:
         raise _retired_resume_error(name)
+    # Preflight refusals (already running, missing session, wrong cwd,
+    # retired harness) must not stop or mutate anything.
+    preflight = _resume_preflight(
+        name, transport=transport, cwd=cwd, model=model, thinking=thinking
+    )
     directory = environment.run_dir()
+    try:
+        prior_generation = transport.status(directory, name).generation
+    except Exception:
+        prior_generation = 0
     suffixes = (
         "cwd",
         "role",
@@ -485,13 +531,17 @@ def cmd_resume(
     paths = [state.path(name, suffix) for suffix in suffixes]
     prior = {p.name: p.read_bytes() for p in paths if p.is_file()}
     try:
-        return _cmd_resume(name, transport=transport, cwd=cwd, model=model, thinking=thinking)
+        return _resume_launch(name, preflight, transport=transport)
     except BaseException:
+        launched_new = False
         try:
-            if transport.probe(directory, name) == "alive":
-                transport.stop(directory, name)
+            current = transport.status(directory, name)
+            launched_new = current.liveness == "alive" and current.generation != prior_generation
         except Exception:
-            pass
+            launched_new = False
+        if launched_new:
+            with contextlib.suppress(Exception):
+                transport.stop(directory, name)
         for p in paths:
             if p.is_file() and p.name not in prior:
                 p.unlink()

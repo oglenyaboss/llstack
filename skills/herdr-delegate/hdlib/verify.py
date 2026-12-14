@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -644,6 +645,7 @@ def run_red(
     done: bool = False,
     must_pass_green: bool = False,
     timeout_s: float = CHECK_TIMEOUT_S,
+    deadline: float | None = None,
     env: Mapping[str, str] | None = None,
     out_path: str | Path | None = None,
     exit_path: str | Path | None = None,
@@ -662,8 +664,17 @@ def run_red(
         return None
     if (red_path / "list").exists():
         raise HdError(f"interrupted red run at {red}")
+
+    def _remaining_timeout() -> float:
+        if deadline is None:
+            return timeout_s
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("red run deadline exceeded")
+        return remaining
+
     if must_pass_green:
-        green_rc, green_out = run_check(check, cwd=cwd, timeout_s=timeout_s, env=env)
+        green_rc, green_out = run_check(check, cwd=cwd, timeout_s=_remaining_timeout(), env=env)
         if green_rc != 0:
             if out_path is not None:
                 _write(out_path, green_out.rstrip("\n") + "\n")
@@ -682,7 +693,7 @@ def run_red(
         listing.replace(red_path / "list")
         for kind, path in entries:
             _revert_entry(root, red_path, kind, path)
-        rc, output = run_check(check, cwd=cwd, timeout_s=timeout_s, env=env)
+        rc, output = run_check(check, cwd=cwd, timeout_s=_remaining_timeout(), env=env)
         if out_path is not None:
             _write(out_path, output.rstrip("\n") + "\n")
         if exit_path is not None:
