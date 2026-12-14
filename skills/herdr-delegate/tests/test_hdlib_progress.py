@@ -17,6 +17,7 @@ from hdlib.progress import SheprdProgressSink
 FAKE_SCRIPT = r"""#!/usr/bin/env python3
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -48,6 +49,10 @@ def main():
     action = args[1] if len(args) > 1 and args[0] == "progress" else ""
     if action:
         count = counter(action)
+        detach_s = float(config.get("detach_sleep_s", 0.0) or 0.0)
+        detach_calls = int(config.get("detach_sleep_calls", 0) or 0)
+        if count <= detach_calls and detach_s > 0:
+            subprocess.Popen(["setsid", "sleep", str(detach_s)])
         sleep_s = float(config.get(action + "_sleep_s", 0.0) or 0.0)
         sleep_calls = int(config.get(action + "_sleep_calls", 0) or 0)
         if count <= sleep_calls and sleep_s > 0:
@@ -94,6 +99,8 @@ def default_config() -> dict[str, Any]:
         "clear_sleep_calls": 0,
         "status_sleep_s": 0.0,
         "status_sleep_calls": 0,
+        "detach_sleep_s": 0.0,
+        "detach_sleep_calls": 0,
     }
 
 
@@ -664,7 +671,7 @@ def test_lock_contention_is_non_fatal_no_raise(fake_sheprd: FakeSheprd, tmp_path
     sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
     fake_sheprd.clear_calls()
 
-    lock_files = sorted((run_root / "_progress").rglob("*.flock"))
+    lock_files = sorted((run_root / "_progress").rglob(".progress.flock"))
     assert len(lock_files) == 1
     contended = SheprdProgressSink(
         run_root, probe_fn=alive_probe, timeout_s=0.5, lock_timeout_s=0.2
@@ -679,3 +686,118 @@ def test_lock_contention_is_non_fatal_no_raise(fake_sheprd: FakeSheprd, tmp_path
     finally:
         lock.release()
     assert fake_sheprd.calls() == []
+
+
+def test_concurrent_final_clears_under_hung_sheprd_commit_all(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dirs = [tmp_path / f"run-{suffix}" for suffix in ("a", "b", "c")]
+    for run_dir in run_dirs:
+        run_dir.mkdir()
+    starter = make_sink(run_root)
+    for run_dir in run_dirs:
+        starter.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
+    assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 3
+
+    fake_sheprd.set_config(clear_sleep_s=5.0, clear_sleep_calls=999)
+    fake_sheprd.clear_calls()
+    sink = SheprdProgressSink(run_root, probe_fn=alive_probe, timeout_s=0.3)
+    errors: list[BaseException] = []
+
+    def clear(run_dir: Path) -> None:
+        try:
+            sink.clear_worker(TARGET_A, run_dir, "w1")
+        except BaseException as error:  # noqa: B036 - captured for assertion below
+            errors.append(error)
+
+    threads = [threading.Thread(target=clear, args=(run_dir,)) for run_dir in run_dirs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert workers_of(state_for_workspace(run_root, TARGET_A.workspace_key)) == {}
+    assert "clear" in actions_for(fake_sheprd.calls(), "llstack")
+
+
+@pytest.mark.parametrize(
+    "probe_result,expected_actions,expected_workers",
+    [
+        ("dead", ["busy", "clear"], 0),
+        ("unknown", ["busy", "busy"], 1),
+        ("alive", ["busy", "busy"], 1),
+        ("exception", ["busy", "busy"], 1),
+    ],
+)
+def test_unknown_refresh_probes_own_entry(
+    fake_sheprd: FakeSheprd,
+    tmp_path: Path,
+    probe_result: str,
+    expected_actions: list[str],
+    expected_workers: int,
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    probe_values: dict[tuple[str, str], str] = {}
+
+    def probe(entry_run_dir: Path, name: str) -> transport.Liveness:
+        value = probe_values.get((str(entry_run_dir), name), "alive")
+        if value == "exception":
+            raise RuntimeError("probe failed")
+        return cast(transport.Liveness, value)
+
+    sink = make_sink(run_root, probe_fn=probe)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working"))
+    probe_values[(str(run_dir), "w1")] = probe_result
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="unknown"))
+    assert actions_for(fake_sheprd.calls(), "llstack") == expected_actions
+    workers = workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))
+    assert len(workers) == expected_workers
+
+
+def test_detached_pipe_child_does_not_extend_timeout(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    fake_sheprd.set_config(
+        status_sleep_s=5.0,
+        status_sleep_calls=1,
+        busy_sleep_s=5.0,
+        busy_sleep_calls=1,
+        detach_sleep_s=4.0,
+        detach_sleep_calls=999,
+    )
+    started = time.monotonic()
+    target = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"}, timeout_s=0.5)
+    assert time.monotonic() - started < 1.2
+    assert target == transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sink = SheprdProgressSink(run_root, probe_fn=alive_probe, timeout_s=0.5)
+    started = time.monotonic()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
+    assert time.monotonic() - started < 1.2
+    assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 1
+
+
+def test_invalid_utf8_state_file_is_tolerated(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
+
+    state_files = sorted((run_root / "_progress").rglob("state.json"))
+    assert len(state_files) == 1
+    state_files[0].write_bytes(b"\xff\xfe")
+    sink.clear_worker(TARGET_A, run_dir, "w1")
+    assert workers_of(state_for_workspace(run_root, TARGET_A.workspace_key)) == {}
+
+    state_files[0].write_bytes(b"\xff\xfe")
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
+    assert actions_for(fake_sheprd.calls(), "llstack")[-1] == "busy"
+    assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 1

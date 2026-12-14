@@ -70,22 +70,21 @@ def _run_sheprd(
         )
     except OSError:
         return None
+    effective_timeout_s = max(0.0, min(timeout_s, DEFAULT_TIMEOUT_S))
     try:
-        stdout, _stderr = process.communicate(timeout=timeout_s)
+        stdout, _stderr = process.communicate(timeout=effective_timeout_s)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             with contextlib.suppress(OSError):
                 process.kill()
-        try:
-            process.communicate(timeout=1.0)
-        except Exception:
-            try:
-                process.kill()
-                process.wait(timeout=1.0)
-            except Exception:
-                pass
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+        with contextlib.suppress(Exception):
+            process.wait(timeout=0.2)
         return None
     except OSError:
         return None
@@ -209,7 +208,7 @@ class SheprdProgressSink:
     def _load_entries(self, state_path: Path) -> dict[str, dict[str, Any]]:
         try:
             text = state_path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return {}
         try:
             data: Any = json.loads(text)
@@ -265,9 +264,10 @@ class SheprdProgressSink:
             return
         workspace_dir = self._workspace_dir(target)
         state_path = workspace_dir / "state.json"
-        lock_path = workspace_dir / ".progress.flock"
+        state_lock_path = workspace_dir / ".progress.flock"
+        delivery_lock_path = workspace_dir / ".delivery.flock"
         try:
-            with _locked(lock_path, "progress lock busy", self._lock_timeout_s):
+            with _locked(state_lock_path, "progress lock busy", self._lock_timeout_s):
                 entries = self._load_entries(state_path)
                 key = _worker_key(run_dir, name)
                 if status is None or status.state in INACTIVE_STATES:
@@ -288,8 +288,9 @@ class SheprdProgressSink:
                         "ctx": status.ctx,
                         "started_at": started_at,
                     }
+                skip_key = key if status is not None and status.state in ACTIVE_STATES else None
                 for other_key in list(entries.keys()):
-                    if other_key == key:
+                    if other_key == skip_key:
                         continue
                     entry = entries[other_key]
                     try:
@@ -302,6 +303,14 @@ class SheprdProgressSink:
                     if liveness == "dead":
                         del entries[other_key]
                 self._persist_entries(target, state_path, entries)
+        except HdError:
+            return
+        except OSError:
+            return
+        try:
+            with _locked(delivery_lock_path, "progress lock busy", self._lock_timeout_s):
+                with _locked(state_lock_path, "progress lock busy", self._lock_timeout_s):
+                    entries = self._load_entries(state_path)
                 if entries:
                     label = _label_for(entries)
                     _run_sheprd(
