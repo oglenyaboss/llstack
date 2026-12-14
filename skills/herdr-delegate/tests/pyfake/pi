@@ -39,6 +39,7 @@ import contextlib
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -49,14 +50,30 @@ FAKE_DIR = Path(os.environ["FAKE_DIR"]) if os.environ.get("FAKE_DIR") else None
 HEADER = "provider  model  context  max-out  thinking  images"
 VALUE_FLAGS = {
     "--session": "session",
+    "--session-dir": "session_dir",
     "--name": "name",
     "--agent-name": "name",
     "--agent": "name",
     "--worker-name": "name",
     "--session-name": "name",
     "--model": "model",
+    "--provider": "provider",
     "--thinking": "thinking",
+    "--tools": "tools",
+    "--system-prompt": "system_prompt",
+    "--append-system-prompt": "append_system_prompt",
+    "--extension": "extension",
+    "-e": "extension",
 }
+BOOL_RPC_FLAGS = {
+    "--no-session",
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+}
+HOOK_PROMPT_ENV_LIMIT = 32768
 NAME_ENV_VARS = (
     "FAKE_AGENT_NAME",
     "PI_FAKE_AGENT_NAME",
@@ -94,6 +111,24 @@ def count_jsonl(path: Path) -> int:
 def sanitize_name(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip(".- ")
     return cleaned or "w1"
+
+
+def unsupported_rpc_flag(argv: list[str]) -> str | None:
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return argv[index + 1] if index + 1 < len(argv) else None
+        key, separator, _inline = token.partition("=")
+        if key in VALUE_FLAGS or key == "--mode":
+            if not separator:
+                index += 1
+        elif token in BOOL_RPC_FLAGS:
+            pass
+        else:
+            return token
+        index += 1
+    return None
 
 
 def parse_rpc_argv(argv: list[str]) -> tuple[str | None, str | None, str | None, str | None]:
@@ -178,6 +213,14 @@ class RpcFake:
         self._prompt_response_pending = False
         self._prompt_command_id: Any = None
         self._prompt_response_data: dict[str, Any] = {}
+        self._session_user_written = False
+        self._deferred_commands: list[dict[str, Any]] = []
+        self._stdin_bytes = bytearray()
+        self._stdin_eof = False
+        try:
+            self._stdin_fd = sys.stdin.buffer.fileno()
+        except (AttributeError, OSError, ValueError):
+            self._stdin_fd = 0
 
     def setup(self) -> None:
         self._agent_dir.mkdir(parents=True, exist_ok=True)
@@ -190,6 +233,9 @@ class RpcFake:
         )
         for filename in ("turns.jsonl", "ui-responses.jsonl", "commands.jsonl"):
             (self._agent_dir / filename).touch(exist_ok=True)
+        if self._session is not None:
+            self._session.parent.mkdir(parents=True, exist_ok=True)
+            self._session.touch(exist_ok=True)
 
     def emit(self, payload: Any) -> None:
         line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
@@ -226,10 +272,40 @@ class RpcFake:
             payload["error"] = error
         self.emit(payload)
 
+    def read_stdin_line(self) -> bytes:
+        while True:
+            newline = self._stdin_bytes.find(b"\n")
+            if newline >= 0:
+                line = bytes(self._stdin_bytes[: newline + 1])
+                del self._stdin_bytes[: newline + 1]
+                return line
+            if self._stdin_eof:
+                line = bytes(self._stdin_bytes)
+                self._stdin_bytes.clear()
+                return line
+            chunk = os.read(self._stdin_fd, 4096)
+            if not chunk:
+                self._stdin_eof = True
+            else:
+                self._stdin_bytes += chunk
+
+    def confirm_prompt_response(self, success: Any) -> None:
+        if self._session_user_written or success is False:
+            return
+        self._session_user_written = True
+        text = self._prompt_response_data.get("prompt")
+        self.append_session(
+            {
+                "type": "message",
+                "message": {"role": "user", "content": text if isinstance(text, str) else ""},
+            }
+        )
+
     def emit_default_prompt_response(self) -> None:
         if not self._prompt_response_pending:
             return
         self._prompt_response_pending = False
+        self.confirm_prompt_response(True)
         self.respond("prompt", self._prompt_command_id, data=dict(self._prompt_response_data))
 
     def emit_turn_event(self, payload: Any) -> None:
@@ -243,6 +319,7 @@ class RpcFake:
                 item = dict(payload)
                 if "id" not in item and self._prompt_command_id is not None:
                     item = {"id": self._prompt_command_id, **item}
+                self.confirm_prompt_response(item.get("success"))
                 self.emit(item)
                 return
             self.emit_default_prompt_response()
@@ -286,9 +363,8 @@ class RpcFake:
             time.sleep(seconds)
 
     def wait_for_ui_response(self) -> None:
-        stream = sys.stdin.buffer
         while True:
-            raw = stream.readline()
+            raw = self.read_stdin_line()
             if not raw:
                 return
             command = self.parse_frame(raw)
@@ -566,6 +642,62 @@ class RpcFake:
                 return 3 if exit_code is None else exit_code
         return None
 
+    def _drain_hook_stdin(self) -> None:
+        while True:
+            newline = self._stdin_bytes.find(b"\n")
+            if newline < 0:
+                return
+            raw = bytes(self._stdin_bytes[: newline + 1])
+            del self._stdin_bytes[: newline + 1]
+            command = self.parse_frame(raw)
+            if command is None:
+                continue
+            command_type = str(command.get("type") or command.get("command") or "")
+            if command_type == "extension_ui_response":
+                self.append_jsonl(self._agent_dir / "commands.jsonl", command)
+                self.append_mirrored("ui-responses.jsonl", command)
+            elif command_type == "abort":
+                self.append_jsonl(self._agent_dir / "commands.jsonl", command)
+                self.emit_default_prompt_response()
+                self._streaming = False
+                self.respond("abort", command.get("id") if "id" in command else None)
+                self.emit({"type": "aborted"})
+            else:
+                self._deferred_commands.append(command)
+
+    def _hook_item(self, parsed: Any) -> tuple[int, int | None]:
+        if not isinstance(parsed, dict):
+            self.emit_turn_event(parsed)
+            return 1, None
+        item = dict(parsed)
+        crash = False
+        exit_code: int | None = None
+        stderr_text = ""
+        for key in list(item.keys()):
+            if key in ("_fake_crash", "crash", "_crash"):
+                crash = crash or bool(item.pop(key))
+            elif key in ("stderr", "_fake_stderr", "_stderr"):
+                raw_stderr = item.pop(key)
+                if isinstance(raw_stderr, str):
+                    stderr_text = raw_stderr
+            elif key in ("exit_code", "_fake_exit_code", "_exit_code"):
+                raw_code = item.pop(key)
+                if isinstance(raw_code, int):
+                    exit_code = raw_code
+        if item.get("type") in ("crash", "_crash", "fake_crash"):
+            crash = True
+            item = {}
+        emitted = 0
+        if item:
+            self.emit_turn_event(item)
+            emitted = 1
+        if crash:
+            if stderr_text:
+                sys.stderr.write(stderr_text)
+                sys.stderr.flush()
+            return emitted, 3 if exit_code is None else exit_code
+        return emitted, None
+
     def run_hook(self, hook: Path, text: str, turn: int, command_id: Any) -> int | None:
         payload = {
             "name": self._name,
@@ -582,10 +714,6 @@ class RpcFake:
         environment.update(
             {
                 "FAKE_DIR": str(self._fake_dir),
-                "FAKE_RPC_PROMPT": text,
-                "FAKE_RPC_MESSAGE": text,
-                "PI_RPC_PROMPT": text,
-                "RPC_PROMPT": text,
                 "FAKE_RPC_NAME": self._name,
                 "RPC_NAME": self._name,
                 "FAKE_RPC_TURN": str(turn),
@@ -598,6 +726,13 @@ class RpcFake:
                 "FAKE_RPC_LAST_PROMPT": str(self._agent_dir / "last-prompt"),
             }
         )
+        prompt_env_keys = ("FAKE_RPC_PROMPT", "FAKE_RPC_MESSAGE", "PI_RPC_PROMPT", "RPC_PROMPT")
+        if len(text.encode("utf-8")) <= HOOK_PROMPT_ENV_LIMIT:
+            for key in prompt_env_keys:
+                environment[key] = text
+        else:
+            for key in prompt_env_keys:
+                environment.pop(key, None)
         try:
             process = subprocess.Popen(
                 [
@@ -612,9 +747,10 @@ class RpcFake:
                 cwd=str(Path.cwd()),
                 env=environment,
             )
-        except OSError:
-            self.emit_default_events(turn)
-            return None
+        except OSError as error:
+            sys.stderr.write(f"fake pi: on-rpc-prompt failed to launch: {error}\n")
+            sys.stderr.flush()
+            return 1
         assert process.stdin is not None
         assert process.stdout is not None
         try:
@@ -623,52 +759,64 @@ class RpcFake:
         except OSError:
             pass
         emitted = 0
-        for raw_line in process.stdout:
-            line = raw_line
-            if line.endswith(b"\n"):
-                line = line[:-1]
-            if line.endswith(b"\r"):
-                line = line[:-1]
-            if not line.strip():
-                continue
+        hook_fd = process.stdout.fileno()
+        hook_buffer = bytearray()
+        hook_eof = False
+        while not hook_eof:
+            watched = [hook_fd]
+            if not self._stdin_eof:
+                watched.append(self._stdin_fd)
+            readable, _, _ = select.select(watched, [], [])
+            if not self._stdin_eof and self._stdin_fd in readable:
+                chunk = os.read(self._stdin_fd, 4096)
+                if chunk:
+                    self._stdin_bytes += chunk
+                    self._drain_hook_stdin()
+                else:
+                    self._stdin_eof = True
+            if hook_fd in readable:
+                chunk = os.read(hook_fd, 4096)
+                if not chunk:
+                    hook_eof = True
+                else:
+                    hook_buffer += chunk
+                    while b"\n" in hook_buffer:
+                        newline = hook_buffer.find(b"\n")
+                        line = bytes(hook_buffer[:newline])
+                        del hook_buffer[: newline + 1]
+                        if line.endswith(b"\r"):
+                            line = line[:-1]
+                        if not line.strip():
+                            continue
+                        try:
+                            parsed = json.loads(line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        count, crash_code = self._hook_item(parsed)
+                        emitted += count
+                        if crash_code is not None:
+                            with contextlib.suppress(OSError):
+                                process.terminate()
+                            process.wait()
+                            return crash_code
+        if hook_buffer.strip():
             try:
-                parsed = json.loads(line.decode("utf-8"))
+                trailing: Any = json.loads(bytes(hook_buffer).decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(parsed, dict):
-                item = dict(parsed)
-                crash = False
-                exit_code: int | None = None
-                stderr_text = ""
-                for key in list(item.keys()):
-                    if key in ("_fake_crash", "crash", "_crash"):
-                        crash = crash or bool(item.pop(key))
-                    elif key in ("stderr", "_fake_stderr", "_stderr"):
-                        raw_stderr = item.pop(key)
-                        if isinstance(raw_stderr, str):
-                            stderr_text = raw_stderr
-                    elif key in ("exit_code", "_fake_exit_code", "_exit_code"):
-                        raw_code = item.pop(key)
-                        if isinstance(raw_code, int):
-                            exit_code = raw_code
-                if item.get("type") in ("crash", "_crash", "fake_crash"):
-                    crash = True
-                    item = {}
-                if item:
-                    self.emit_turn_event(item)
-                    emitted += 1
-                if crash:
-                    if stderr_text:
-                        sys.stderr.write(stderr_text)
-                        sys.stderr.flush()
+                trailing = None
+            if trailing is not None:
+                count, crash_code = self._hook_item(trailing)
+                emitted += count
+                if crash_code is not None:
                     with contextlib.suppress(OSError):
                         process.terminate()
                     process.wait()
-                    return 3 if exit_code is None else exit_code
-                continue
-            self.emit_turn_event(parsed)
-            emitted += 1
-        process.wait()
+                    return crash_code
+        return_code = process.wait()
+        if return_code != 0:
+            sys.stderr.write(f"fake pi: on-rpc-prompt exited {return_code}\n")
+            sys.stderr.flush()
+            return return_code if return_code > 0 else 128 + abs(return_code)
         if emitted == 0:
             self.emit_default_events(turn)
         return None
@@ -727,7 +875,7 @@ class RpcFake:
             "session": self.session_path_text(),
         }
         self.append_mirrored("turns.jsonl", record)
-        self.append_session({"type": "message", "message": {"role": "user", "content": text}})
+        self._session_user_written = False
         self._streaming = True
         self._emitted = []
         self._prompt_response_pending = True
@@ -748,9 +896,8 @@ class RpcFake:
                 if isinstance(candidate, dict):
                     message = candidate
                     break
-        if message is None:
-            message = assistant_message("ok")
-        self.append_session({"type": "message", "message": message})
+        if message is not None and self._session_user_written:
+            self.append_session({"type": "message", "message": message})
         return None
 
     def handle_command(self, command: dict[str, Any]) -> int | None:
@@ -792,9 +939,14 @@ class RpcFake:
 
     def run(self) -> int:
         self.setup()
-        stream = sys.stdin.buffer
         while True:
-            raw = stream.readline()
+            if self._deferred_commands:
+                deferred = self._deferred_commands.pop(0)
+                crash_code = self.handle_command(deferred)
+                if crash_code is not None:
+                    return crash_code
+                continue
+            raw = self.read_stdin_line()
             if not raw:
                 if self._refractory:
                     while True:
@@ -842,6 +994,10 @@ def main(argv: list[str]) -> int:
     with (FAKE_DIR / "pi.calls").open("a", encoding="utf-8") as handle:
         handle.write(" ".join(argv) + "\n")
     if is_rpc(argv):
+        bad_flag = unsupported_rpc_flag(argv)
+        if bad_flag is not None:
+            sys.stderr.write(f"fake pi: unsupported flag: {bad_flag}\n")
+            return 2
         session, explicit_name, model, thinking = parse_rpc_argv(argv)
         fake = RpcFake(
             FAKE_DIR,

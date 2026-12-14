@@ -1030,3 +1030,334 @@ def test_fake_pi_rpc_hook_streams_and_custom_response(tmp_path: Path) -> None:
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=5)
+
+
+def test_fake_pi_rpc_hook_receives_ui_response_live(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    hook_body = "\n".join(
+        [
+            "#!/usr/bin/env python3",
+            "import json",
+            "import sys",
+            "import time",
+            "from pathlib import Path",
+            "payload = json.loads(sys.stdin.readline())",
+            "print(json.dumps({'type': 'extension_ui_request', 'id': 'u1',",
+            "                  'method': 'select', 'title': 'Pick'}), flush=True)",
+            "agent_dir = Path(payload['agent_dir'])",
+            "deadline = time.time() + 2",
+            "found = False",
+            "while time.time() < deadline:",
+            "    try:",
+            "        text = (agent_dir / 'ui-responses.jsonl').read_text(encoding='utf-8')",
+            "    except OSError:",
+            "        text = ''",
+            "    if '\"u1\"' in text:",
+            "        found = True",
+            "        break",
+            "    time.sleep(0.05)",
+            "print(json.dumps({'type': 'hook_saw_ui', 'found': found}), flush=True)",
+            "print(json.dumps({'type': 'message_end', 'message': {",
+            "    'role': 'assistant',",
+            "    'content': [{'type': 'text', 'text': 'answered'}],",
+            "    'stopReason': 'stop'}}), flush=True)",
+            "print(json.dumps({'type': 'agent_settled'}), flush=True)",
+            "",
+        ]
+    )
+    hook = fake_dir / "on-rpc-prompt"
+    hook.write_text(hook_body, encoding="utf-8")
+    hook.chmod(0o755)
+    process = popen_fake(fake_dir, cwd, ["--mode", "rpc", "--name", "w1"])
+    reader = FrameReader(process)
+    try:
+        assert process.stdin is not None
+        process.stdin.write(encode_commands([{"id": "p1", "type": "prompt", "message": "pick"}]))
+        process.stdin.flush()
+        assert reader.read_frame()["command"] == "prompt"
+        request = reader.read_frame()
+        assert request["type"] == "extension_ui_request"
+        assert request["id"] == "u1"
+        process.stdin.write(
+            encode_commands([{"type": "extension_ui_response", "id": "u1", "cancelled": True}])
+        )
+        process.stdin.flush()
+        seen: list[dict[str, Any]] = []
+        while True:
+            frame = reader.read_frame()
+            seen.append(frame)
+            if frame.get("type") == "agent_settled":
+                break
+        saw = [frame for frame in seen if frame.get("type") == "hook_saw_ui"]
+        assert saw == [{"type": "hook_saw_ui", "found": True}]
+        agent_dir = fake_dir / "agents" / "w1"
+        assert jsonl_records(agent_dir / "ui-responses.jsonl") == [
+            {"type": "extension_ui_response", "id": "u1", "cancelled": True}
+        ]
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def test_fake_pi_rpc_hook_abort_serviced_live(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    hook_body = "\n".join(
+        [
+            "#!/usr/bin/env python3",
+            "import json",
+            "import sys",
+            "import time",
+            "sys.stdin.readline()",
+            "print(json.dumps({'type': 'extension_ui_request', 'id': 'u1'}), flush=True)",
+            "time.sleep(1.5)",
+            "print(json.dumps({'type': 'message_end', 'message': {",
+            "    'role': 'assistant',",
+            "    'content': [{'type': 'text', 'text': 'late'}],",
+            "    'stopReason': 'stop'}}), flush=True)",
+            "print(json.dumps({'type': 'agent_settled'}), flush=True)",
+            "",
+        ]
+    )
+    hook = fake_dir / "on-rpc-prompt"
+    hook.write_text(hook_body, encoding="utf-8")
+    hook.chmod(0o755)
+    process = popen_fake(fake_dir, cwd, ["--mode", "rpc", "--name", "w1"])
+    reader = FrameReader(process)
+    try:
+        assert process.stdin is not None
+        process.stdin.write(encode_commands([{"id": "p1", "type": "prompt", "message": "go"}]))
+        process.stdin.flush()
+        assert reader.read_frame()["command"] == "prompt"
+        assert reader.read_frame()["type"] == "extension_ui_request"
+        started = time.monotonic()
+        process.stdin.write(encode_commands([{"id": "a1", "type": "abort"}]))
+        process.stdin.flush()
+        abort_response = reader.read_frame()
+        aborted = reader.read_frame()
+        elapsed = time.monotonic() - started
+        assert abort_response["command"] == "abort"
+        assert abort_response["id"] == "a1"
+        assert aborted == {"type": "aborted"}
+        assert elapsed < 1.2
+        assert process.poll() is None
+        process.stdin.close()
+        rest = reader.read_rest()
+        assert process.wait(timeout=10) == 0
+        assert [frame.get("type") for frame in rest] == ["message_end", "agent_settled"]
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def test_fake_pi_rpc_hook_nonzero_exit_propagates(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    hook = fake_dir / "on-rpc-prompt"
+    hook.write_text("#!/usr/bin/env sh\nexit 42\n", encoding="utf-8")
+    hook.chmod(0o755)
+    result = run_fake(
+        fake_dir,
+        cwd,
+        ["--mode", "rpc", "--name", "w1"],
+        input_bytes=encode_commands([{"id": "p1", "type": "prompt", "message": "go"}]),
+    )
+    assert result.returncode == 42
+    assert "on-rpc-prompt exited 42" in result.stderr.decode("utf-8")
+    frames = rpc_frames(result.stdout)
+    assert all(frame.get("type") != "agent_settled" for frame in frames)
+
+
+def test_fake_pi_rpc_hook_launch_failure_propagates(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    hook = fake_dir / "on-rpc-prompt"
+    hook.write_text("#!/nonexistent/fake-pi-interp\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+    result = run_fake(
+        fake_dir,
+        cwd,
+        ["--mode", "rpc", "--name", "w1"],
+        input_bytes=encode_commands([{"id": "p1", "type": "prompt", "message": "go"}]),
+    )
+    assert result.returncode == 1
+    assert "failed to launch" in result.stderr.decode("utf-8")
+    frames = rpc_frames(result.stdout)
+    assert all(frame.get("type") != "agent_settled" for frame in frames)
+
+
+def test_fake_pi_rpc_hook_huge_prompt(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    hook_body = "\n".join(
+        [
+            "#!/usr/bin/env python3",
+            "import json",
+            "import os",
+            "import sys",
+            "from pathlib import Path",
+            "payload = json.loads(sys.stdin.readline())",
+            "Path('hook-prompt-len.txt').write_text(",
+            "    str(len(payload['prompt'])), encoding='utf-8')",
+            "Path('hook-env-present.txt').write_text(",
+            "    str('FAKE_RPC_PROMPT' in os.environ), encoding='utf-8')",
+            "print(json.dumps({'type': 'message_end', 'message': {",
+            "    'role': 'assistant',",
+            "    'content': [{'type': 'text', 'text': 'big'}],",
+            "    'stopReason': 'stop'}}), flush=True)",
+            "print(json.dumps({'type': 'agent_settled'}), flush=True)",
+            "",
+        ]
+    )
+    hook = fake_dir / "on-rpc-prompt"
+    hook.write_text(hook_body, encoding="utf-8")
+    hook.chmod(0o755)
+    prompt = "x" * 100000
+    result = run_fake(
+        fake_dir,
+        cwd,
+        ["--mode", "rpc", "--name", "w1"],
+        input_bytes=encode_commands([{"id": "p1", "type": "prompt", "message": prompt}]),
+    )
+    assert result.returncode == 0, result.stderr[:500]
+    assert (cwd / "hook-prompt-len.txt").read_text(encoding="utf-8") == "100000"
+    assert (cwd / "hook-env-present.txt").read_text(encoding="utf-8") == "False"
+    last_prompt = fake_dir / "agents" / "w1" / "last-prompt"
+    assert len(last_prompt.read_bytes()) == 100000
+    frames = rpc_frames(result.stdout)
+    assert frames[-1]["type"] == "agent_settled"
+
+
+def test_fake_pi_rpc_rejected_prompt_writes_no_session_records(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    session = tmp_path / "sessions" / "w1.jsonl"
+    write_fixture(
+        fake_dir,
+        [{"type": "response", "command": "prompt", "success": False, "error": "rejected"}],
+    )
+    result = run_fake(
+        fake_dir,
+        cwd,
+        ["--mode", "rpc", "--session", str(session), "--name", "w1"],
+        input_bytes=encode_commands([{"id": "p1", "type": "prompt", "message": "go"}]),
+    )
+    assert result.returncode == 0, result.stderr
+    frames = rpc_frames(result.stdout)
+    assert frames == [
+        {
+            "id": "p1",
+            "type": "response",
+            "command": "prompt",
+            "success": False,
+            "error": "rejected",
+        }
+    ]
+    assert jsonl_records(session) == []
+
+
+def test_fake_pi_rpc_handled_prompt_without_message_end_writes_only_user(
+    tmp_path: Path,
+) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    session = tmp_path / "session.jsonl"
+    write_fixture(
+        fake_dir,
+        [
+            {
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "handled"},
+            },
+            {"type": "agent_settled"},
+        ],
+    )
+    result = run_fake(
+        fake_dir,
+        cwd,
+        ["--mode", "rpc", "--session", str(session), "--name", "w1"],
+        input_bytes=encode_commands([{"id": "p1", "type": "prompt", "message": "go"}]),
+    )
+    assert result.returncode == 0, result.stderr
+    records = jsonl_records(session)
+    assert len(records) == 1
+    assert records[0]["message"]["role"] == "user"
+    assert records[0]["message"]["content"] == "go"
+
+
+def test_fake_pi_rpc_rejects_bogus_flag(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    result = run_fake(fake_dir, cwd, ["--mode", "rpc", "--bogus"], input_bytes=b"")
+    assert result.returncode == 2
+    assert "fake pi: unsupported flag: --bogus" in result.stderr.decode("utf-8")
+
+
+def test_fake_pi_rpc_accepts_real_launch_flags(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "fake"
+    fake_dir.mkdir()
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    session = tmp_path / "session.jsonl"
+    args = [
+        "--mode",
+        "rpc",
+        "--session",
+        str(session),
+        "--session-dir",
+        str(tmp_path / "sessions"),
+        "--model",
+        "prov/m1",
+        "--provider=prov",
+        "--thinking",
+        "high",
+        "--tools",
+        "read,bash",
+        "--append-system-prompt",
+        "/tmp/r.md",
+        "--system-prompt",
+        "/tmp/s.md",
+        "--extension",
+        "/tmp/ext.ts",
+        "-e",
+        "/tmp/ext2.ts",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--name",
+        "w1",
+    ]
+    result = run_fake(
+        fake_dir,
+        cwd,
+        args,
+        input_bytes=encode_commands([{"id": "c1", "type": "get_state"}]),
+    )
+    assert result.returncode == 0, result.stderr
+    frames = rpc_frames(result.stdout)
+    assert frames[0]["id"] == "c1"
+    assert frames[0]["command"] == "get_state"
