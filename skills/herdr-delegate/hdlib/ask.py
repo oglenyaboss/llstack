@@ -557,6 +557,21 @@ def _fallback_ready(name: str) -> bool:
     return isinstance(entries, list) and len(entries) > 0
 
 
+def _check_effective_chain_harnesses(slot: str, harness: str, model: str, thinking: str) -> None:
+    path = config.config_path()
+    if not path.is_file():
+        return
+    cfg = config.load_config(path)
+    if not config.slot_known(cfg, slot):
+        return
+    resolved = config.resolve_slot(
+        cfg, slot, harness=harness or None, model=model or None, thinking=thinking or None
+    )
+    config.check_harness(path, slot, resolved.harness)
+    for entry in resolved.fallback:
+        config.check_harness(path, f"{slot} fallback", entry.harness)
+
+
 def _fallback_refusal(name: str) -> str:
     slot = state.read(name, "slot") or state.read_role(name)
     role = state.read_role(name)
@@ -603,6 +618,7 @@ def _fallback_refusal(name: str) -> str:
                     model=next_model or None,
                     thinking=next_thinking or None,
                 )
+                _check_effective_chain_harnesses(slot, next_harness, next_model, next_thinking)
                 if resolved.disallowed_models:
                     chain_entries: list[tuple[str, str, str]] = []
                     for idx, item in enumerate(entries):
@@ -647,10 +663,10 @@ def _fallback_switch_inner(
     harness = str(entry.get("harness") or "")
     model = str(entry.get("model") or "")
     thinking = str(entry.get("thinking") or "")
+    slot = state.read(name, "slot") or state.read_role(name)
     if harness:
-        config.check_harness(
-            config.config_path(), state.read(name, "slot") or state.read_role(name), harness
-        )
+        config.check_harness(config.config_path(), slot, harness)
+    _check_effective_chain_harnesses(slot, harness, model, thinking)
     old = state.read_model(name)
     out = state.read_out(name)
     pane = _agent_pane(name, client)

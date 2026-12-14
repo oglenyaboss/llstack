@@ -522,13 +522,9 @@ def _cmd_resume(
             parsed_fallback: object = json.loads(saved_fallback)
         except json.JSONDecodeError:
             parsed_fallback = None
-        if (
-            isinstance(parsed_fallback, list)
-            and parsed_fallback
-            and all(
-                isinstance(entry, dict) and str(entry.get("harness") or "pi") in config.HARNESSES
-                for entry in parsed_fallback
-            )
+        if isinstance(parsed_fallback, list) and all(
+            isinstance(entry, dict) and str(entry.get("harness") or "pi") in config.HARNESSES
+            for entry in parsed_fallback
         ):
             state.write_raw(name, "fallback", saved_fallback + "\n")
     return output

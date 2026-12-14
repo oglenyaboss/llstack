@@ -1461,6 +1461,27 @@ def test_resume_does_not_restore_retired_saved_fallback(hd_env: HdEnv) -> None:
     assert entries == [{"harness": "pi", "model": "prov/m2", "thinking": ""}]
 
 
+def test_resume_keeps_exhausted_empty_saved_fallback(hd_env: HdEnv) -> None:
+    write_pi_models(hd_env, "prov m1\nprov m2\n")
+    hd_env.write_config(
+        {
+            "default": {
+                "harness": "pi",
+                "model": "prov/m1",
+                "fallback": [{"model": "prov/m2"}],
+            }
+        }
+    )
+    spawned = hd_env.hd("spawn", "w1", "worker")
+    assert spawned.returncode == 0, spawned.output
+    assert hd_env.hd("stop", "w1").returncode == 0
+    fallback_file = hd_env.run_entry("fallback")
+    fallback_file.write_text("[]\n", encoding="utf-8")
+    resumed = hd_env.hd("resume", "w1")
+    assert resumed.returncode == 0, resumed.output
+    assert json.loads(fallback_file.read_text(encoding="utf-8")) == []
+
+
 def test_spawn_designer_linked_worktree_and_pi_fallback_chain(hd_env: HdEnv) -> None:
     write_pi_models(hd_env, "prov m1\nprov m2\nprov strong\n")
     hd_env.write_config(
