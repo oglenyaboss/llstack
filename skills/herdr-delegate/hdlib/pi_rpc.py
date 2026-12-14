@@ -2077,7 +2077,7 @@ class _Holder:
 
     def _local_probe(self, run_dir: Path, name: str) -> Liveness:
         if _absolute(run_dir) != self._run_dir or name != self._name:
-            return "dead"
+            return RpcTransport().probe(run_dir, name)
         if self._pi is not None and self._pi.poll() is None:
             return "alive"
         if self._ready and not self._pi_exited.is_set():
@@ -2834,6 +2834,7 @@ class _Holder:
         if command != "prompt":
             return
         success_value = payload.get("success")
+        sink_snapshot: WorkerStatus | None = None
         with self._cond:
             if self._current_turn_id is None or self._current_prompt_cmd_id != command_id:
                 return
@@ -2842,19 +2843,18 @@ class _Holder:
                 result = self._finish_turn_locked(
                     "local_error", self._last_text or self._stream_text, error_text
                 )
-                snapshot = self._status_snapshot(state="idle")
                 if result is not None:
-                    self._refresh_sink(snapshot)
-                return
-            data_value = payload.get("data")
-            if isinstance(data_value, dict) and data_value.get("disposition") == "handled":
-                result2 = self._finish_turn_locked(
-                    "done", self._last_text or self._stream_text, None
-                )
-                snapshot2 = self._status_snapshot(state="idle")
-                if result2 is not None:
-                    self._refresh_sink(snapshot2)
-                return
+                    sink_snapshot = self._status_snapshot(state="idle")
+            else:
+                data_value = payload.get("data")
+                if isinstance(data_value, dict) and data_value.get("disposition") == "handled":
+                    result2 = self._finish_turn_locked(
+                        "done", self._last_text or self._stream_text, None
+                    )
+                    if result2 is not None:
+                        sink_snapshot = self._status_snapshot(state="idle")
+        if sink_snapshot is not None:
+            self._refresh_sink(sink_snapshot)
 
     def run(self) -> int:
         launch: WorkerLaunch

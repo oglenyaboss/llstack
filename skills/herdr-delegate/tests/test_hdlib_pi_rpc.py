@@ -19,7 +19,7 @@ import pytest
 from hdlib import pi_rpc
 from hdlib.errors import HdError
 from hdlib.pi_rpc import RpcTransport
-from hdlib.transport import ProgressSinkSpec, TurnResult, WorkerLaunch
+from hdlib.transport import ProgressSinkSpec, ProgressTarget, TurnResult, WorkerLaunch
 
 SKILL = Path(__file__).resolve().parents[1]
 PYFAKE = Path(__file__).resolve().parent / "pyfake"
@@ -745,7 +745,7 @@ from pathlib import Path
 
 sys.path.insert(0, {skill!r})
 from hdlib.pi_rpc import RpcTransport
-from hdlib.transport import ProgressSinkSpec, TurnResult, WorkerLaunch
+from hdlib.transport import ProgressSinkSpec, ProgressTarget, TurnResult, WorkerLaunch
 
 
 def build(config):
@@ -1793,3 +1793,130 @@ def test_rpc_spawn_preserves_builtin_extension_ids(
     finally:
         transport.stop(case.run_dir, "w1")
     assert transport.probe(case.run_dir, "w1") == "dead"
+
+
+def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "parallel-sheprd")
+    bindir = case.base / "bin"
+    bindir.mkdir()
+    sheprd_log = case.base / "sheprd.jsonl"
+    sheprd_bin = bindir / "sheprd"
+    sheprd_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"log = Path({str(sheprd_log)!r})\n"
+        "with log.open('a', encoding='utf-8') as h:\n"
+        "    h.write(json.dumps({'args': sys.argv[1:]}) + '\\n')\n"
+        "if len(sys.argv) >= 4 and sys.argv[1:4] == ['progress', 'status', '--json']:\n"
+        "    print(json.dumps({'host': 'Local', 'workspace': 'llstack', 'progress': None}))\n",
+        encoding="utf-8",
+    )
+    sheprd_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ.get('PATH', '')}")
+
+    release_w1 = case.base / "release-w1"
+    release_w2 = case.base / "release-w2"
+    hook = case.fake_dir / "on-rpc-prompt"
+    hook.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        "prompt = payload.get('prompt', '')\n"
+        f"gate = Path({str(release_w1)!r}) if 'one' in prompt else Path({str(release_w2)!r})\n"
+        "print(json.dumps({'type': 'tool_execution_start', 'toolName': 'read'}), flush=True)\n"
+        "deadline = time.monotonic() + 10.0\n"
+        "while not gate.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "msg = {'role': 'assistant', 'content': [{'type': 'text', 'text': prompt}]}\n"
+        "print(json.dumps({'type': 'message_end', 'message': msg}), flush=True)\n"
+        "print(json.dumps({'type': 'agent_settled', 'aborted': False}), flush=True)\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    def read_sheprd_calls() -> list[list[str]]:
+        if not sheprd_log.is_file():
+            return []
+        return [
+            list(json.loads(line)["args"])
+            for line in sheprd_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    run_root = case.base / "run-root"
+    target = ProgressTarget("HC_TERMINAL_ID", "t2", "sheprd:Local:llstack")
+    sink = ProgressSinkSpec(kind="sheprd", run_root=str(run_root))
+    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=1.0)
+    try:
+        transport.spawn(replace(make_launch(case, "w1", sink=sink), progress_target=target))
+        transport.spawn(replace(make_launch(case, "w2", sink=sink), progress_target=target))
+        t1 = transport.prompt(case.run_dir, "w1", "task-one")
+        t2 = transport.prompt(case.run_dir, "w2", "task-two")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            labels = [
+                args[3]
+                for args in read_sheprd_calls()
+                if len(args) >= 4 and args[:3] == ["progress", "busy", "--label"]
+            ]
+            if any("2 running" in label for label in labels):
+                break
+            time.sleep(0.05)
+        labels = [
+            args[3]
+            for args in read_sheprd_calls()
+            if len(args) >= 4 and args[:3] == ["progress", "busy", "--label"]
+        ]
+        assert any("2 running" in label for label in labels), f"expected 2 running in {labels}"
+
+        release_w1.write_text("go", encoding="utf-8")
+        r1 = transport.wait_handle(case.run_dir, "w1", t1).wait(timeout_s=5.0)
+        assert r1 is not None and r1.status == "done"
+        transport.ack_turn(case.run_dir, "w1", t1)
+
+        time.sleep(0.2)
+        mid_calls = read_sheprd_calls()
+        progress_actions = [
+            args[1]
+            for args in mid_calls
+            if len(args) >= 2 and args[0] == "progress" and args[1] in ("busy", "clear")
+        ]
+        assert progress_actions[-1] == "busy", f"expected busy while w2 runs, got {mid_calls}"
+        busy_after_w1 = [
+            args[3]
+            for args in mid_calls
+            if len(args) >= 4 and args[:3] == ["progress", "busy", "--label"]
+        ]
+        assert "1 running" in busy_after_w1[-1]
+
+        release_w2.write_text("go", encoding="utf-8")
+        r2 = transport.wait_handle(case.run_dir, "w2", t2).wait(timeout_s=5.0)
+        assert r2 is not None and r2.status == "done"
+        transport.ack_turn(case.run_dir, "w2", t2)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            final_actions = [
+                args[1]
+                for args in read_sheprd_calls()
+                if len(args) >= 2 and args[0] == "progress" and args[1] in ("busy", "clear")
+            ]
+            if final_actions and final_actions[-1] == "clear":
+                break
+            time.sleep(0.05)
+        final_actions = [
+            args[1]
+            for args in read_sheprd_calls()
+            if len(args) >= 2 and args[0] == "progress" and args[1] in ("busy", "clear")
+        ]
+        assert final_actions[-1] == "clear"
+    finally:
+        with contextlib.suppress(Exception):
+            transport.stop(case.run_dir, "w1")
+        with contextlib.suppress(Exception):
+            transport.stop(case.run_dir, "w2")
