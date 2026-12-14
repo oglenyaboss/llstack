@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,42 +95,102 @@ def _launch_path(run_dir: Path, name: str) -> Path:
     return _absolute(run_dir) / f"{name}.launch.json"
 
 
+def _shortened_bases() -> list[Path]:
+    bases: list[Path] = []
+    for root in (Path(tempfile.gettempdir()), Path("/tmp")):
+        base = _absolute(root / f"hd-s-{_getuid()}")
+        if base not in bases:
+            bases.append(base)
+    return bases
+
+
+def _socket_digest(run_dir: Path, name: str) -> str:
+    run = _absolute(run_dir)
+    return hashlib.sha256(f"{run}\0{name}".encode()).hexdigest()[:16]
+
+
+def _legacy_socket_digest(run_dir: Path) -> str:
+    run = _absolute(run_dir)
+    return hashlib.sha256(str(run).encode("utf-8")).hexdigest()[:16]
+
+
+def _shortened_socket_candidates(run_dir: Path, name: str) -> list[Path]:
+    digest = _socket_digest(run_dir, name)
+    legacy_digest = _legacy_socket_digest(run_dir)
+    candidates: list[Path] = []
+    for base in _shortened_bases():
+        for candidate in (
+            base / digest / f"{digest}.sock",
+            base / legacy_digest / f"{name}.rpc.sock",
+        ):
+            if candidate not in candidates:
+                candidates.append(candidate)
+    return candidates
+
+
+def _expected_socket_paths(run_dir: Path, name: str) -> set[Path]:
+    run = _absolute(run_dir)
+    expected: set[Path] = set()
+    direct = run / f"{name}.rpc.sock"
+    if len(str(direct).encode("utf-8")) <= SOCK_PATH_LIMIT:
+        expected.add(direct)
+    for candidate in _shortened_socket_candidates(run, name):
+        if len(str(candidate).encode("utf-8")) <= SOCK_PATH_LIMIT:
+            expected.add(candidate)
+    return expected
+
+
 def _socket_path(run_dir: Path, name: str) -> Path:
     run = _absolute(run_dir)
     direct = run / f"{name}.rpc.sock"
     if len(str(direct).encode("utf-8")) <= SOCK_PATH_LIMIT:
         return direct
-    digest = hashlib.sha256(str(run).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"hd-s-{_getuid()}" / digest / f"{name}.rpc.sock"
+    for candidate in _shortened_socket_candidates(run, name):
+        if len(str(candidate).encode("utf-8")) <= SOCK_PATH_LIMIT:
+            return candidate
+    digest = _socket_digest(run, name)
+    return Path("/tmp") / f"hd-s-{_getuid()}" / digest / f"{digest}.sock"
 
 
 def _check_private_dir(path: Path) -> None:
     try:
-        stat = path.lstat()
+        entry_stat = path.lstat()
     except FileNotFoundError:
         return
     except OSError as error:
         raise HdError(f"cannot inspect directory {path}: {error}") from error
-    if path.is_symlink():
-        raise HdError(f"refusing symlinked directory: {path}")
-    if not path.is_dir():
-        raise HdError(f"not a directory: {path}")
-    if hasattr(os, "getuid") and stat.st_uid != _getuid():
+    if path.is_symlink() or not stat.S_ISDIR(entry_stat.st_mode):
+        raise HdError(f"refusing symlinked or non-directory path: {path}")
+    if hasattr(os, "getuid") and entry_stat.st_uid != _getuid():
         raise HdError(f"foreign-owned directory: {path}")
 
 
 def _ensure_private_dir(path: Path) -> Path:
     _check_private_dir(path)
     if not path.exists():
-        path.mkdir(parents=True, mode=0o700)
-    else:
-        _check_private_dir(path)
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _check_private_dir(path)
     try:
         os.chmod(path, 0o700)
     except OSError as error:
         raise HdError(f"cannot set private permissions on {path}: {error}") from error
     _check_private_dir(path)
     return path
+
+
+def _ensure_socket_dir(run_dir: Path, sock_path: Path) -> None:
+    run = _absolute(run_dir)
+    parent = _absolute(sock_path.parent)
+    if parent == run:
+        _ensure_private_dir(parent)
+        return
+    for base in _shortened_bases():
+        if parent == base or parent.parent == base:
+            _ensure_private_dir(base)
+            if parent != base:
+                _ensure_private_dir(parent)
+            return
+    raise HdError(f"invalid socket directory for {sock_path}")
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -214,7 +275,7 @@ def _meta_generation(meta: Mapping[str, Any] | None) -> int:
     if meta is None:
         return 0
     value = meta.get("generation")
-    if isinstance(value, int):
+    if type(value) is int:
         return value
     return 0
 
@@ -261,7 +322,7 @@ def _record_counters_from_meta(run_dir: Path, name: str, meta: Mapping[str, Any]
 
 def _meta_int(meta: Mapping[str, Any], key: str) -> int | None:
     value = meta.get(key)
-    if isinstance(value, int):
+    if type(value) is int:
         return value
     return None
 
@@ -337,84 +398,178 @@ def _turn_from_dict(data: Mapping[str, Any]) -> TurnResult:
     )
 
 
-def _read_turn_file(run_dir: Path, name: str) -> TurnResult | None:
+def _read_turn_records(run_dir: Path, name: str) -> dict[int, TurnResult]:
     path = _turn_path(run_dir, name)
     try:
         data = _read_json_file(path)
     except (FileNotFoundError, _CorruptMeta):
+        return {}
+    records: dict[int, TurnResult] = {}
+    turns_value = data.get("turns")
+    if isinstance(turns_value, dict):
+        for raw_value in turns_value.values():
+            if isinstance(raw_value, dict):
+                result = _turn_from_dict(cast(dict[str, Any], raw_value))
+                if result.turn_id > 0:
+                    records[result.turn_id] = result
+        return records
+    if "turn_id" in data:
+        legacy = _turn_from_dict(data)
+        if legacy.turn_id > 0:
+            records[legacy.turn_id] = legacy
+    return records
+
+
+def _read_turn_file(run_dir: Path, name: str, turn_id: int | None = None) -> TurnResult | None:
+    records = _read_turn_records(run_dir, name)
+    if turn_id is not None:
+        return records.get(turn_id)
+    if not records:
         return None
-    return _turn_from_dict(data)
+    return records[max(records)]
 
 
-def _identity_of(pid: int) -> tuple[_PidState, str, str]:
+def _write_turn_records(run_dir: Path, name: str, records: Mapping[int, TurnResult]) -> None:
+    payload: dict[str, Any] = {
+        "turns": {
+            str(turn_id): _turn_to_dict(result) for turn_id, result in sorted(records.items())
+        },
+        "latest_turn_id": max(records) if records else 0,
+    }
+    _atomic_write_json(_turn_path(run_dir, name), payload)
+
+
+def _persist_turn_result(run_dir: Path, name: str, result: TurnResult) -> None:
+    records = _read_turn_records(run_dir, name)
+    records[result.turn_id] = result
+    _write_turn_records(run_dir, name, records)
+
+
+def _delete_turn_record(run_dir: Path, name: str, turn_id: int) -> bool:
+    records = _read_turn_records(run_dir, name)
+    if turn_id not in records:
+        return False
+    del records[turn_id]
+    if records:
+        _write_turn_records(run_dir, name, records)
+    else:
+        with suppress(FileNotFoundError):
+            _turn_path(run_dir, name).unlink()
+    return True
+
+
+def _identity_of(pid: int) -> tuple[_PidState, str, str, int]:
     proc = Path("/proc")
     if proc.is_dir():
         stat_path = proc / str(pid) / "stat"
         try:
             raw_stat = stat_path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            return ("dead", "", "")
+            return ("dead", "", "", 0)
         except (PermissionError, OSError):
-            return ("unknown", "", "")
+            return ("unknown", "", "", 0)
         close = raw_stat.rfind(")")
         if close < 0:
-            return ("unknown", "", "")
+            return ("unknown", "", "", 0)
         fields = raw_stat[close + 1 :].strip().split()
         if len(fields) < 20:
-            return ("unknown", "", "")
+            return ("unknown", "", "", 0)
         state = fields[0]
+        try:
+            pgid = int(fields[2])
+        except ValueError:
+            pgid = 0
         if state in ("Z", "X", "x"):
-            return ("dead", "", "")
+            return ("dead", "", "", pgid)
         starttime = fields[19]
         try:
             raw_cmd = (proc / str(pid) / "cmdline").read_bytes()
         except FileNotFoundError:
-            return ("dead", "", "")
+            return ("dead", "", "", pgid)
         except (PermissionError, OSError):
-            return ("unknown", "", "")
+            return ("unknown", "", "", 0)
         cmdline = raw_cmd.decode("utf-8", errors="replace").replace("\0", " ").strip()
-        return ("alive", starttime, cmdline)
+        return ("alive", starttime, cmdline, pgid)
     try:
         completed = subprocess.run(
-            ["ps", "-o", "lstart=,command=", "-p", str(pid)],
+            ["ps", "-o", "lstart=,pgid=,command=", "-p", str(pid)],
             capture_output=True,
             text=True,
             timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
-        return ("unknown", "", "")
+        return ("unknown", "", "", 0)
     if completed.returncode != 0 or not completed.stdout.strip():
-        return ("dead", "", "")
+        return ("dead", "", "", 0)
     line = completed.stdout.strip()
-    parts = line.split(None, 5)
-    if len(parts) < 6:
-        return ("unknown", "", "")
+    parts = line.split(None, 6)
+    if len(parts) < 7:
+        return ("unknown", "", "", 0)
     starttime = " ".join(parts[:5])
-    return ("alive", starttime, parts[5])
+    try:
+        pgid = int(parts[5])
+    except ValueError:
+        pgid = 0
+    return ("alive", starttime, parts[6], pgid)
+
+
+def _verified_identity(pid: int) -> tuple[_PidState, str, str, int]:
+    result = _identity_of(pid)
+    for _ in range(20):
+        state, starttime, cmdline, pgid = result
+        if state == "alive" and starttime and cmdline:
+            return result
+        if state == "dead":
+            return result
+        time.sleep(0.01)
+        result = _identity_of(pid)
+    return result
 
 
 def _pid_state(
     pid: int | None,
     recorded_start: str | None,
     recorded_cmd: str | None,
+    recorded_pgid: int | None = None,
 ) -> _PidState:
     if pid is None:
         return "absent"
     if pid <= 0:
-        return "dead"
-    state, starttime, cmdline = _identity_of(pid)
+        return "unknown"
+    if not recorded_start:
+        return "unknown"
+    state, starttime, cmdline, pgid = _identity_of(pid)
     if state != "alive":
         return state
-    if recorded_start and starttime != recorded_start:
+    if starttime != recorded_start:
         return "dead"
+    if recorded_pgid is not None and (recorded_pgid <= 0 or pgid != recorded_pgid):
+        return "unknown"
     if (
         recorded_cmd
         and cmdline != recorded_cmd
         and recorded_cmd not in cmdline
         and cmdline not in recorded_cmd
     ):
-        return "dead"
+        return "alive" if recorded_pgid is not None else "unknown"
     return "alive"
+
+
+def _meta_pgid(meta: Mapping[str, Any], key: str) -> int | None:
+    value = meta.get(key)
+    if type(value) is int and value > 0:
+        return value
+    return None
+
+
+def _holder_pgid_from_meta(meta: Mapping[str, Any]) -> int | None:
+    pgid = _meta_pgid(meta, "holder_pgid")
+    if pgid is not None:
+        return pgid
+    holder_pid = _meta_int(meta, "holder_pid")
+    if holder_pid is not None and holder_pid > 0:
+        return holder_pid
+    return None
 
 
 def _pid_states_from_meta(meta: Mapping[str, Any]) -> tuple[_PidState, _PidState]:
@@ -422,92 +577,163 @@ def _pid_states_from_meta(meta: Mapping[str, Any]) -> tuple[_PidState, _PidState
         _meta_int(meta, "holder_pid"),
         _meta_str(meta, "holder_starttime"),
         _meta_str(meta, "holder_cmd"),
+        _meta_pgid(meta, "holder_pgid"),
     )
     pi_state = _pid_state(
         _meta_int(meta, "pi_pid"),
         _meta_str(meta, "pi_starttime"),
         _meta_str(meta, "pi_cmd"),
+        _meta_pgid(meta, "pi_pgid"),
     )
     return holder_state, pi_state
 
 
-def _cmdline_of(pid: int) -> str:
+def _meta_identity_incomplete(meta: Mapping[str, Any]) -> bool:
+    for pid_key, start_key in (
+        ("holder_pid", "holder_starttime"),
+        ("pi_pid", "pi_starttime"),
+    ):
+        pid_value = meta.get(pid_key)
+        if pid_value is None:
+            continue
+        if type(pid_value) is not int or pid_value <= 0:
+            return True
+        start_value = meta.get(start_key)
+        if not isinstance(start_value, str) or not start_value:
+            return True
+    return False
+
+
+def _ancestor_pids() -> set[int]:
+    result: set[int] = set()
+    pid = os.getpid()
+    result.add(pid)
     proc = Path("/proc")
-    if proc.is_dir():
-        try:
-            return (
-                (proc / str(pid) / "cmdline")
-                .read_bytes()
-                .decode("utf-8", errors="replace")
-                .replace("\0", " ")
-                .strip()
-            )
-        except OSError:
-            return ""
-    try:
-        completed = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        return completed.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    while pid > 1:
+        parent = 0
+        if proc.is_dir():
+            try:
+                raw_stat = (proc / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                break
+            close = raw_stat.rfind(")")
+            if close < 0:
+                break
+            fields = raw_stat[close + 1 :].strip().split()
+            if len(fields) < 2:
+                break
+            try:
+                parent = int(fields[1])
+            except ValueError:
+                break
+        else:
+            try:
+                completed = subprocess.run(
+                    ["ps", "-o", "ppid=", "-p", str(pid)],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                parent = int(completed.stdout.strip())
+            except (OSError, subprocess.SubprocessError, ValueError):
+                break
+        if parent <= 1:
+            break
+        result.add(parent)
+        pid = parent
+    return result
 
 
-def _session_orphan_pids(session_file: str) -> list[int]:
-    if not session_file:
-        return []
+def _process_group_pids(pgid: int) -> list[int] | None:
+    if pgid <= 1 or pgid == os.getpgid(0):
+        return None
+    ancestors = _ancestor_pids()
     found: list[int] = []
     proc = Path("/proc")
     if proc.is_dir():
         try:
             entries = list(proc.iterdir())
         except OSError:
-            return []
+            return None
         for entry in entries:
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
-            if pid == os.getpid():
+            if pid in ancestors:
                 continue
             try:
-                raw = (entry / "cmdline").read_bytes()
+                raw_stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            tokens = [item.decode("utf-8", errors="replace") for item in raw.split(b"\0") if item]
-            if session_file not in tokens:
+            close = raw_stat.rfind(")")
+            if close < 0:
                 continue
-            ok = False
-            for index, token in enumerate(tokens):
-                if token == "--mode" and index + 1 < len(tokens) and tokens[index + 1] == "rpc":
-                    ok = True
-                if token == "--mode=rpc":
-                    ok = True
-            if ok:
+            fields = raw_stat[close + 1 :].strip().split()
+            if len(fields) < 3:
+                continue
+            if fields[0] in ("Z", "X", "x"):
+                continue
+            try:
+                member_pgid = int(fields[2])
+            except ValueError:
+                continue
+            if member_pgid == pgid:
                 found.append(pid)
         return sorted(found)
     try:
         completed = subprocess.run(
-            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=3
+            ["ps", "-axo", "pid=,pgid=,state="], capture_output=True, text=True, timeout=3
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     for line in completed.stdout.splitlines():
-        stripped = line.strip()
-        if not stripped:
+        parts = line.split()
+        if len(parts) < 3:
             continue
-        head, _, rest = stripped.partition(" ")
         try:
-            pid = int(head)
+            pid = int(parts[0])
+            member_pgid = int(parts[1])
         except ValueError:
             continue
-        if pid == os.getpid():
-            continue
-        if session_file in rest and "--mode" in rest and "rpc" in rest:
+        if member_pgid == pgid and pid not in ancestors and "Z" not in parts[2]:
             found.append(pid)
     return sorted(found)
+
+
+def _terminate_pgid(pgid: int | None, timeout_s: float) -> bool:
+    if pgid is None:
+        return False
+    members = _process_group_pids(pgid)
+    if members is None:
+        return False
+    if not members:
+        return True
+
+    def live_members() -> list[int] | None:
+        return _process_group_pids(pgid)
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        current = live_members()
+        if current is None:
+            return False
+        if not current:
+            return True
+        for pid in current:
+            _state, _start, _cmd, member_pgid = _identity_of(pid)
+            if member_pgid != pgid:
+                continue
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.kill(pid, sig)
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while time.monotonic() < deadline:
+            remaining = live_members()
+            if remaining is not None and not remaining:
+                return True
+            if remaining is None:
+                return False
+            time.sleep(0.02)
+    remaining = live_members()
+    return remaining is not None and not remaining
 
 
 def _terminate_pid(
@@ -515,28 +741,13 @@ def _terminate_pid(
     recorded_start: str | None,
     recorded_cmd: str | None,
     timeout_s: float,
-    *,
-    session_file: str | None = None,
+    recorded_pgid: int | None = None,
 ) -> bool:
     def confirmed_dead() -> bool:
-        if session_file is not None:
-            cmdline = _cmdline_of(pid)
-            if session_file in cmdline.split():
-                return False
-            state, _, _ = _identity_of(pid)
-            return state == "dead"
-        return _pid_state(pid, recorded_start, recorded_cmd) == "dead"
+        return _pid_state(pid, recorded_start, recorded_cmd, recorded_pgid) == "dead"
 
     def is_alive() -> bool | None:
-        if session_file is not None:
-            cmdline = _cmdline_of(pid)
-            if session_file in cmdline.split():
-                return True
-            state, _, _ = _identity_of(pid)
-            if state == "dead":
-                return False
-            return None
-        state = _pid_state(pid, recorded_start, recorded_cmd)
+        state = _pid_state(pid, recorded_start, recorded_cmd, recorded_pgid)
         if state == "alive":
             return True
         if state == "dead":
@@ -617,11 +828,48 @@ def _socket_from_meta(meta: Mapping[str, Any] | None, run_dir: Path, name: str) 
     if meta is not None:
         value = meta.get("sock_path")
         if isinstance(value, str) and value:
-            return Path(value)
+            candidate = _absolute(Path(value))
+            if candidate in _expected_socket_paths(run_dir, name):
+                return candidate
     return _socket_path(run_dir, name)
 
 
+def _require_valid_socket_meta(meta: Mapping[str, Any], run_dir: Path, name: str) -> Path:
+    raw_value = meta.get("sock_path")
+    if raw_value is None:
+        return _socket_path(run_dir, name)
+    if not isinstance(raw_value, str) or not raw_value:
+        raise HdError(f"invalid sock_path in metadata for {name}")
+    candidate = _absolute(Path(raw_value))
+    if candidate not in _expected_socket_paths(run_dir, name):
+        raise HdError(f"invalid sock_path in metadata for {name}: {raw_value}")
+    return candidate
+
+
+def _is_socket_path(path: Path) -> bool | None:
+    try:
+        entry_stat = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    return stat.S_ISSOCK(entry_stat.st_mode)
+
+
+def _unlink_expected_socket(path: Path) -> bool:
+    is_socket = _is_socket_path(path)
+    if is_socket is None:
+        return True
+    if not is_socket:
+        return False
+    with suppress(OSError):
+        path.unlink()
+    return _is_socket_path(path) is None
+
+
 def _ping_socket(sock_path: Path, timeout_s: float = 0.4) -> tuple[str, int | None]:
+    if _is_socket_path(sock_path) is False:
+        return ("error", None)
     try:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     except OSError:
@@ -687,6 +935,8 @@ def _ping_socket(sock_path: Path, timeout_s: float = 0.4) -> tuple[str, int | No
 def _request_socket(
     sock_path: Path, payload: Mapping[str, Any], timeout_s: float
 ) -> dict[str, Any]:
+    if _is_socket_path(sock_path) is False:
+        raise HdError(f"worker socket path is not a socket: {sock_path}")
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         client.settimeout(timeout_s)
@@ -730,14 +980,28 @@ def _cleanup_if_generation(run_dir: Path, name: str, generation: int) -> bool:
         return False
     if _meta_generation(meta) != generation:
         return False
-    sock_path = _socket_from_meta(meta, run_dir, name)
-    for path in (sock_path, _meta_path(run_dir, name), _launch_path(run_dir, name)):
-        try:
+    try:
+        sock_path = _require_valid_socket_meta(meta, run_dir, name)
+    except HdError:
+        return False
+    if not _unlink_expected_socket(sock_path):
+        return False
+    for path in (_meta_path(run_dir, name), _launch_path(run_dir, name)):
+        with suppress(FileNotFoundError, OSError):
             path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+    return True
+
+
+def _remove_launch_if_generation(run_dir: Path, name: str, generation: int) -> bool:
+    launch_path = _launch_path(run_dir, name)
+    try:
+        data = _read_json_file(launch_path)
+    except (FileNotFoundError, _CorruptMeta):
+        return False
+    if data.get("generation") != generation:
+        return False
+    with suppress(OSError):
+        launch_path.unlink()
     return True
 
 
@@ -827,13 +1091,8 @@ class _RpcWaitHandle:
         while True:
             if self._cancelled.is_set():
                 return None
-            result = _read_turn_file(self._run_dir, self._name)
-            if (
-                result is not None
-                and result.turn_id == self._turn_id
-                and (self._generation == 0 or result.generation == self._generation)
-                and result.status != "blocked_ui"
-            ):
+            result = _read_turn_file(self._run_dir, self._name, self._turn_id)
+            if result is not None and result.status != "blocked_ui":
                 return result
             remaining: float | None = None
             if deadline is not None:
@@ -849,13 +1108,6 @@ class _RpcWaitHandle:
             meta_generation = _meta_generation(meta) if meta is not None else 0
             if meta_generation:
                 generation = meta_generation
-            if (
-                result is not None
-                and result.turn_id == self._turn_id
-                and (generation == 0 or result.generation == generation)
-                and result.status != "blocked_ui"
-            ):
-                return result
             sock_path = _socket_from_meta(meta, self._run_dir, self._name)
             chunk = 0.4
             if remaining is not None:
@@ -872,32 +1124,23 @@ class _RpcWaitHandle:
             if self._cancelled.is_set():
                 return None
             if response is not None and response.get("ok"):
-                kind = str(response.get("kind", ""))
                 raw_result = response.get("result")
                 if isinstance(raw_result, dict):
                     candidate = _turn_from_dict(cast(dict[str, Any], raw_result))
                     if candidate.turn_id == self._turn_id:
                         return candidate
-                if kind == "terminal":
-                    again = _read_turn_file(self._run_dir, self._name)
-                    if again is not None and again.turn_id == self._turn_id:
+                if str(response.get("kind", "")) == "terminal":
+                    again = _read_turn_file(self._run_dir, self._name, self._turn_id)
+                    if again is not None:
                         return again
             else:
-                result2 = _read_turn_file(self._run_dir, self._name)
-                if (
-                    result2 is not None
-                    and result2.turn_id == self._turn_id
-                    and (generation == 0 or result2.generation == generation)
-                ):
+                result2 = _read_turn_file(self._run_dir, self._name, self._turn_id)
+                if result2 is not None:
                     return result2
                 liveness = self._transport.probe(self._run_dir, self._name)
                 if liveness == "dead":
-                    again = _read_turn_file(self._run_dir, self._name)
-                    if (
-                        again is not None
-                        and again.turn_id == self._turn_id
-                        and (generation == 0 or again.generation == generation)
-                    ):
+                    again = _read_turn_file(self._run_dir, self._name, self._turn_id)
+                    if again is not None:
                         return again
                     session_file: str | None = None
                     if meta is not None:
@@ -916,8 +1159,8 @@ class _RpcWaitHandle:
                         session_file=session_file,
                     )
             if deadline is not None and time.monotonic() >= deadline:
-                result3 = _read_turn_file(self._run_dir, self._name)
-                if result3 is not None and result3.turn_id == self._turn_id:
+                result3 = _read_turn_file(self._run_dir, self._name, self._turn_id)
+                if result3 is not None:
                     return result3
                 return None
             if self._cancelled.is_set():
@@ -952,9 +1195,19 @@ class RpcTransport:
                 return "unknown"
             return "dead"
         generation = _meta_generation(meta)
-        if generation == 0 and meta.get("generation") is not None:
+        if generation <= 0:
+            return "unknown"
+        if not isinstance(meta.get("state"), str) or not meta.get("state"):
+            return "unknown"
+        try:
+            sock_path = _require_valid_socket_meta(meta, run, name)
+        except HdError:
             return "unknown"
         holder_state, pi_state = _pid_states_from_meta(meta)
+        # A fully verified pi can still prove the worker is alive; the
+        # incomplete pid below remains "unknown" and fails closed there.
+        if _meta_identity_incomplete(meta) and pi_state != "alive":
+            return "unknown"
         sock_path = _socket_from_meta(meta, run, name)
         ping_kind, ping_generation = _ping_socket(sock_path)
         if ping_kind == "ok":
@@ -1100,9 +1353,9 @@ class RpcTransport:
             initial_next_turn_id = stored_next_turn_id
             if old_meta is not None:
                 old_generation = _meta_generation(old_meta)
-                if old_generation == 0 and old_meta.get("generation") is not None:
+                if old_generation <= 0:
                     raise HdError(f"corrupt metadata for {name}")
-                old_sock = _socket_from_meta(old_meta, run_dir, name)
+                old_sock = _require_valid_socket_meta(old_meta, run_dir, name)
                 ping_kind, ping_generation = _ping_socket(old_sock)
                 if ping_kind == "ok" and (
                     ping_generation is None or ping_generation == old_generation
@@ -1133,16 +1386,10 @@ class RpcTransport:
                 token = uuid.uuid4().hex[:8]
                 session_file = session_dir / f"{name}-{generation}-{token}.jsonl"
                 _private_touch(session_file)
-            sock_parent = sock_path.parent
-            _ensure_private_dir(sock_parent)
-            if sock_parent != run_dir:
-                _ensure_private_dir(sock_parent.parent)
-                _ensure_private_dir(sock_parent)
+            _ensure_socket_dir(run_dir, sock_path)
             _private_touch(_log_path(run_dir, name))
-            with suppress(FileNotFoundError):
-                _turn_path(run_dir, name).unlink()
-            with suppress(FileNotFoundError):
-                sock_path.unlink()
+            if not _unlink_expected_socket(sock_path):
+                raise HdError(f"refusing to replace non-socket file at {sock_path}")
             progress_target = (
                 None if launch.progress_target is None else launch.progress_target.to_dict()
             )
@@ -1200,7 +1447,6 @@ class RpcTransport:
             }
             _record_counters(run_dir, name, generation, initial_next_turn_id)
             _atomic_write_json(_launch_path(run_dir, name), launch_config)
-            _atomic_write_json(_meta_path(run_dir, name), meta)
             skill_root = Path(__file__).resolve().parents[1]
             holder_env = dict(os.environ)
             existing_pythonpath = holder_env.get("PYTHONPATH", "")
@@ -1226,13 +1472,26 @@ class RpcTransport:
                     start_new_session=True,
                 )
             except OSError as error:
-                _cleanup_if_generation(run_dir, name, generation)
+                _remove_launch_if_generation(run_dir, name, generation)
                 raise HdError(f"cannot start holder for {name}: {error}") from error
             _register_local_holder(run_dir, name, generation, holder_process)
-            _, holder_start, holder_cmd = _identity_of(holder_process.pid)
+            identity_state, holder_start, holder_cmd, holder_pgid_value = _verified_identity(
+                holder_process.pid
+            )
+            if identity_state != "alive" or not holder_start:
+                with suppress(subprocess.TimeoutExpired):
+                    holder_process.terminate()
+                    try:
+                        holder_process.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        holder_process.kill()
+                        holder_process.wait(timeout=1.0)
+                _remove_launch_if_generation(run_dir, name, generation)
+                raise HdError(f"cannot record holder identity for {name}")
             meta["holder_pid"] = holder_process.pid
-            meta["holder_starttime"] = holder_start or None
+            meta["holder_starttime"] = holder_start
             meta["holder_cmd"] = holder_cmd or None
+            meta["holder_pgid"] = holder_pgid_value if holder_pgid_value > 0 else holder_process.pid
             _atomic_write_json(_meta_path(run_dir, name), meta)
         deadline = time.monotonic() + self._startup_timeout_s + self._stop_timeout_s + 3.0
         while True:
@@ -1268,6 +1527,10 @@ class RpcTransport:
                     state2 = str(after2.get("state", ""))
                     if state2 in ("idle", "working", "blocked_ui"):
                         return self.status(run_dir, name)
+                    if _meta_int(after2, "pi_pid") is None:
+                        self._rollback_failed_spawn(run_dir, name, generation)
+                elif after2 is None:
+                    self._rollback_failed_spawn(run_dir, name, generation)
                 raise HdError(f"worker {name} failed to start")
             if time.monotonic() >= deadline:
                 break
@@ -1275,63 +1538,79 @@ class RpcTransport:
         self._rollback_failed_spawn(run_dir, name, generation)
         raise HdError(f"worker {name} did not become ready")
 
-    def _rollback_failed_spawn(self, run_dir: Path, name: str, generation: int) -> None:
+    def _rollback_failed_spawn(self, run_dir: Path, name: str, generation: int) -> bool:
         try:
             with _worker_lock(run_dir, name, self._lock_timeout_s):
                 try:
                     meta = _read_meta(run_dir, name)
                 except _CorruptMeta:
-                    return
-                if meta is None or _meta_generation(meta) != generation:
-                    return
+                    return False
+                if meta is None:
+                    return True
+                if _meta_generation(meta) != generation:
+                    return False
+                if _meta_identity_incomplete(meta):
+                    return False
                 holder_pid = _meta_int(meta, "holder_pid")
                 pi_pid = _meta_int(meta, "pi_pid")
                 holder_start = _meta_str(meta, "holder_starttime")
                 holder_cmd = _meta_str(meta, "holder_cmd")
+                holder_pgid = _meta_pgid(meta, "holder_pgid")
                 pi_start = _meta_str(meta, "pi_starttime")
                 pi_cmd = _meta_str(meta, "pi_cmd")
-                if holder_pid is not None:
-                    _terminate_pid(holder_pid, holder_start, holder_cmd, self._stop_timeout_s)
-                if pi_pid is not None:
-                    _terminate_pid(pi_pid, pi_start, pi_cmd, self._stop_timeout_s)
-                session_file = _meta_str(meta, "session_file")
-                if session_file:
-                    for orphan_pid in _session_orphan_pids(session_file):
-                        _terminate_pid(
-                            orphan_pid,
-                            None,
-                            None,
-                            self._stop_timeout_s,
-                            session_file=session_file,
-                        )
+                pi_pgid = _meta_pgid(meta, "pi_pgid")
+                holder_state, pi_state = _pid_states_from_meta(meta)
+                if holder_state == "unknown" or pi_state == "unknown":
+                    return False
+                if (
+                    holder_pid is not None
+                    and holder_state == "alive"
+                    and not _terminate_pid(
+                        holder_pid, holder_start, holder_cmd, self._stop_timeout_s, holder_pgid
+                    )
+                ):
+                    return False
+                if (
+                    pi_pid is not None
+                    and pi_state == "alive"
+                    and not _terminate_pid(pi_pid, pi_start, pi_cmd, self._stop_timeout_s, pi_pgid)
+                ):
+                    return False
+                for pgid in {
+                    value for value in (_holder_pgid_from_meta(meta), pi_pgid) if value is not None
+                }:
+                    if not _terminate_pgid(pgid, self._stop_timeout_s):
+                        return False
+                _holder_dead, _pi_dead = _pid_states_from_meta(meta)
+                if _holder_dead == "alive" or _pi_dead == "alive":
+                    return False
                 _record_counters_from_meta(run_dir, name, meta)
-                _cleanup_if_generation(run_dir, name, generation)
+                return _cleanup_if_generation(run_dir, name, generation)
         except HdError:
-            return
+            return False
 
     def _reap_stale_locked(self, run_dir: Path, name: str, old_meta: Mapping[str, Any]) -> None:
+        if _meta_identity_incomplete(old_meta):
+            raise HdError(f"cannot verify stale worker identity for {name}")
         pi_pid = _meta_int(old_meta, "pi_pid")
         pi_start = _meta_str(old_meta, "pi_starttime")
         pi_cmd = _meta_str(old_meta, "pi_cmd")
-        pi_state = _pid_state(pi_pid, pi_start, pi_cmd)
+        pi_pgid = _meta_pgid(old_meta, "pi_pgid")
+        _holder_state, pi_state = _pid_states_from_meta(old_meta)
         if pi_state == "unknown":
             raise HdError(f"cannot verify stale pi identity for {name}")
         failed = False
         if (
             pi_pid is not None
             and pi_state == "alive"
-            and not _terminate_pid(pi_pid, pi_start, pi_cmd, self._stop_timeout_s)
+            and not _terminate_pid(pi_pid, pi_start, pi_cmd, self._stop_timeout_s, pi_pgid)
         ):
             failed = True
-        session_file = _meta_str(old_meta, "session_file")
-        if session_file:
-            for orphan_pid in _session_orphan_pids(session_file):
-                if orphan_pid == pi_pid:
-                    continue
-                if not _terminate_pid(
-                    orphan_pid, None, None, self._stop_timeout_s, session_file=session_file
-                ):
-                    failed = True
+        for pgid in {
+            value for value in (_holder_pgid_from_meta(old_meta), pi_pgid) if value is not None
+        }:
+            if not _terminate_pgid(pgid, self._stop_timeout_s):
+                failed = True
         if failed:
             raise HdError(f"cannot confirm stale pi for {name} is dead")
 
@@ -1344,7 +1623,7 @@ class RpcTransport:
             raise HdError(f"corrupt metadata for {name}") from error
         if meta is None:
             raise HdError(f"no worker {name}")
-        sock_path = _socket_from_meta(meta, run, name)
+        sock_path = _require_valid_socket_meta(meta, run, name)
         response = _request_socket(sock_path, {"op": "prompt", "text": text}, timeout_s=5.0)
         if not response.get("ok"):
             raise HdError(str(response.get("error") or "prompt rejected"))
@@ -1362,10 +1641,9 @@ class RpcTransport:
             generation = _meta_generation(meta)
         except _CorruptMeta:
             generation = 0
-        if generation == 0:
-            result = _read_turn_file(run, name)
-            if result is not None:
-                generation = result.generation
+        result = _read_turn_file(run, name, turn_id)
+        if result is not None:
+            generation = result.generation
         return _RpcWaitHandle(self, run, name, turn_id, generation)
 
     def ack_turn(self, run_dir: Path, name: str, turn_id: int) -> None:
@@ -1375,7 +1653,6 @@ class RpcTransport:
             meta = _read_meta(run, name)
         except _CorruptMeta:
             meta = None
-        generation = _meta_generation(meta) if meta is not None else 0
         if meta is not None:
             sock_path = _socket_from_meta(meta, run, name)
             with suppress(HdError):
@@ -1385,13 +1662,7 @@ class RpcTransport:
                     timeout_s=1.0,
                 )
         with _worker_lock(run, name, self._lock_timeout_s):
-            result = _read_turn_file(run, name)
-            if result is None or result.turn_id != turn_id:
-                return
-            if generation and result.generation != generation:
-                return
-            with suppress(FileNotFoundError):
-                _turn_path(run, name).unlink()
+            _delete_turn_record(run, name, turn_id)
 
     def abort(self, run_dir: Path, name: str) -> None:
         _validate_name(name)
@@ -1402,7 +1673,7 @@ class RpcTransport:
             raise HdError(f"corrupt metadata for {name}") from error
         if meta is None:
             raise HdError(f"no worker {name}")
-        sock_path = _socket_from_meta(meta, run, name)
+        sock_path = _require_valid_socket_meta(meta, run, name)
         response = _request_socket(sock_path, {"op": "abort"}, timeout_s=5.0)
         if not response.get("ok"):
             raise HdError(str(response.get("error") or "abort failed"))
@@ -1410,133 +1681,159 @@ class RpcTransport:
     def stop(self, run_dir: Path, name: str) -> None:
         _validate_name(name)
         run = _absolute(run_dir)
-        _ensure_private_dir(run)
-        try:
-            meta = _read_meta(run, name)
-        except _CorruptMeta as error:
-            raise HdError(f"corrupt metadata for {name}") from error
-        if meta is None:
-            if _lock_held(run, name):
-                raise HdError(f"worker {name} startup is in progress")
-            return
-        captured = dict(meta)
+        captured: dict[str, Any]
+        with _worker_lock(run, name, self._lock_timeout_s):
+            try:
+                meta = _read_meta(run, name)
+            except _CorruptMeta as error:
+                raise HdError(f"corrupt metadata for {name}") from error
+            if meta is None:
+                return
+            captured = dict(meta)
         generation = _meta_generation(captured)
-        holder_pid = _meta_int(captured, "holder_pid")
-        holder_start = _meta_str(captured, "holder_starttime")
-        holder_cmd = _meta_str(captured, "holder_cmd")
-        pi_pid = _meta_int(captured, "pi_pid")
-        pi_start = _meta_str(captured, "pi_starttime")
-        pi_cmd = _meta_str(meta, "pi_cmd")
-        sock_path = _socket_from_meta(captured, run, name)
+        if generation <= 0:
+            raise HdError(f"incomplete metadata for {name}")
+        sock_path = _require_valid_socket_meta(captured, run, name)
         meta_stop_timeout = captured.get("stop_timeout_s")
         holder_stop_timeout = self._stop_timeout_s
         if isinstance(meta_stop_timeout, (int, float)):
             holder_stop_timeout = max(holder_stop_timeout, float(meta_stop_timeout))
         shutdown_sent = False
         try:
-            response = _request_socket(sock_path, {"op": "shutdown"}, timeout_s=2.0)
+            response = _request_socket(
+                sock_path,
+                {"op": "shutdown", "generation": generation},
+                timeout_s=2.0,
+            )
             shutdown_sent = bool(response.get("ok"))
         except HdError:
             shutdown_sent = False
         deadline = time.monotonic() + holder_stop_timeout + 3.0
-        holder_dead = False
-        pi_dead = False
 
-        def refresh_dead_flags() -> tuple[bool, bool]:
-            h_state = _pid_state(holder_pid, holder_start, holder_cmd)
-            p_state = _pid_state(pi_pid, pi_start, pi_cmd)
-            h_dead = holder_pid is None or h_state == "dead"
-            p_dead = pi_pid is None or p_state == "dead"
-            if holder_pid is not None and generation:
-                local_exit = _poll_local_holder(run, name, generation)
-                if local_exit is not None:
-                    h_dead = True
-            return h_dead, p_dead
+        def dead_flags(source: Mapping[str, Any]) -> tuple[bool, bool]:
+            state_value = str(source.get("state", ""))
+            source_holder_pid = _meta_int(source, "holder_pid")
+            source_pi_pid = _meta_int(source, "pi_pid")
+            holder_state, pi_state = _pid_states_from_meta(source)
+            if source_holder_pid is None:
+                holder_is_dead = state_value != "starting"
+            else:
+                holder_is_dead = holder_state == "dead"
+            source_generation = _meta_generation(source)
+            if (
+                source_holder_pid is not None
+                and source_generation
+                and _poll_local_holder(run, name, source_generation) is not None
+            ):
+                holder_is_dead = True
+            pi_is_dead = state_value != "starting" if source_pi_pid is None else pi_state == "dead"
+            return holder_is_dead, pi_is_dead
 
+        holder_dead, pi_dead = dead_flags(captured)
         while time.monotonic() < deadline:
-            holder_dead, pi_dead = refresh_dead_flags()
+            holder_dead, pi_dead = dead_flags(captured)
             if holder_dead and pi_dead:
-                try:
-                    current_meta = _read_meta(run, name)
-                except _CorruptMeta:
-                    current_meta = None
-                if current_meta is None or _meta_generation(current_meta) != generation:
-                    break
-                if shutdown_sent:
-                    break
-            try:
-                current_meta2 = _read_meta(run, name)
-            except _CorruptMeta:
-                current_meta2 = None
-            if current_meta2 is None:
                 break
-            if _meta_generation(current_meta2) != generation:
+            try:
+                current_meta = _read_meta(run, name)
+            except _CorruptMeta:
+                current_meta = None
+            if current_meta is None:
+                break
+            if _meta_generation(current_meta) != generation:
+                break
+            if holder_dead and not shutdown_sent:
                 break
             time.sleep(0.03)
-        holder_dead, pi_dead = refresh_dead_flags()
+        holder_dead, pi_dead = dead_flags(captured)
         if holder_dead and pi_dead:
             if generation:
                 _poll_local_holder(run, name, generation)
             with _worker_lock(run, name, self._lock_timeout_s):
                 try:
-                    current_meta3 = _read_meta(run, name)
+                    current_meta = _read_meta(run, name)
                 except _CorruptMeta:
-                    current_meta3 = None
-                if current_meta3 is not None and _meta_generation(current_meta3) == generation:
+                    current_meta = None
+                if current_meta is None or _meta_generation(current_meta) != generation:
+                    if generation:
+                        _forget_local_holder(run, name, generation)
+                    return
+                current_dead = dead_flags(current_meta)
+                if not (current_dead[0] and current_dead[1]):
+                    # Publication raced the captured snapshot; fall through
+                    # to locked recovery below by clearing the flags.
+                    holder_dead, pi_dead = current_dead
+                else:
                     self._clear_worker_quietly(captured, run, name)
-                    _record_counters_from_meta(run, name, current_meta3)
+                    _record_counters_from_meta(run, name, current_meta)
                     _cleanup_if_generation(run, name, generation)
+                    if generation:
+                        _forget_local_holder(run, name, generation)
+                    return
             if generation:
                 _forget_local_holder(run, name, generation)
-            return
+            # Locked recovery below re-reads current metadata.
+            if holder_dead and pi_dead:
+                return
         with _worker_lock(run, name, self._lock_timeout_s):
             try:
-                current_meta4 = _read_meta(run, name)
-            except _CorruptMeta:
-                current_meta4 = None
-            same_generation = (
-                current_meta4 is not None and _meta_generation(current_meta4) == generation
-            )
-            effective_meta = captured if same_generation else captured
-            if pi_pid is not None:
-                p_state_now = _pid_state(pi_pid, pi_start, pi_cmd)
-                if p_state_now == "unknown":
-                    raise HdError(f"cannot verify pi identity for {name}")
-                if p_state_now == "alive" and not _terminate_pid(
-                    pi_pid, pi_start, pi_cmd, self._stop_timeout_s
-                ):
-                    raise HdError(f"cannot confirm pi for {name} is dead")
-            session_file = _meta_str(effective_meta, "session_file")
-            if session_file:
-                for orphan_pid in _session_orphan_pids(session_file):
-                    if orphan_pid == pi_pid:
-                        continue
-                    if not _terminate_pid(
-                        orphan_pid,
-                        None,
-                        None,
-                        self._stop_timeout_s,
-                        session_file=session_file,
-                    ):
-                        raise HdError(f"cannot confirm stale pi for {name} is dead")
+                current_meta = _read_meta(run, name)
+            except _CorruptMeta as error:
+                raise HdError(f"corrupt metadata for {name}") from error
+            if current_meta is None:
+                return
+            if _meta_generation(current_meta) != generation:
+                return
+            if _meta_identity_incomplete(current_meta):
+                raise HdError(f"cannot verify worker identity for {name}")
+            holder_pid = _meta_int(current_meta, "holder_pid")
+            holder_start = _meta_str(current_meta, "holder_starttime")
+            holder_cmd = _meta_str(current_meta, "holder_cmd")
+            holder_pgid = _meta_pgid(current_meta, "holder_pgid")
+            pi_pid = _meta_int(current_meta, "pi_pid")
+            pi_start = _meta_str(current_meta, "pi_starttime")
+            pi_cmd = _meta_str(current_meta, "pi_cmd")
+            pi_pgid = _meta_pgid(current_meta, "pi_pgid")
+            holder_state, pi_state = _pid_states_from_meta(current_meta)
+            if holder_state == "unknown" or pi_state == "unknown":
+                raise HdError(f"cannot verify worker identity for {name}")
+            pgids = {
+                value
+                for value in (_holder_pgid_from_meta(current_meta), pi_pgid)
+                if value is not None
+            }
+            if str(current_meta.get("state", "")) == "starting" and pi_pid is None and not pgids:
+                raise HdError(f"cannot verify pre-publication pi for {name}")
+            if (
+                pi_pid is not None
+                and pi_state == "alive"
+                and not _terminate_pid(pi_pid, pi_start, pi_cmd, self._stop_timeout_s, pi_pgid)
+            ):
+                raise HdError(f"cannot confirm pi for {name} is dead")
+            for pgid in pgids:
+                if not _terminate_pgid(pgid, self._stop_timeout_s):
+                    raise HdError(f"cannot confirm worker process group for {name} is dead")
             if holder_pid is not None:
-                h_state_now = _pid_state(holder_pid, holder_start, holder_cmd)
-                if h_state_now == "unknown":
+                refreshed_holder_state = _pid_state(
+                    holder_pid, holder_start, holder_cmd, holder_pgid
+                )
+                if refreshed_holder_state == "unknown":
                     raise HdError(f"cannot verify holder identity for {name}")
-                if h_state_now == "alive" and not _terminate_pid(
-                    holder_pid, holder_start, holder_cmd, self._stop_timeout_s
+                if refreshed_holder_state == "alive" and not _terminate_pid(
+                    holder_pid, holder_start, holder_cmd, self._stop_timeout_s, holder_pgid
                 ):
                     raise HdError(f"cannot confirm holder for {name} is dead")
             if generation:
                 _poll_local_holder(run, name, generation)
-            try:
-                current_meta5 = _read_meta(run, name)
-            except _CorruptMeta:
-                current_meta5 = None
-            if current_meta5 is not None and _meta_generation(current_meta5) == generation:
-                self._clear_worker_quietly(captured, run, name)
-                _record_counters_from_meta(run, name, current_meta5)
-                _cleanup_if_generation(run, name, generation)
+            final_holder_state, final_pi_state = _pid_states_from_meta(current_meta)
+            if final_holder_state == "alive":
+                raise HdError(f"cannot confirm holder for {name} is dead")
+            if final_pi_state == "alive":
+                raise HdError(f"cannot confirm pi for {name} is dead")
+            _record_counters_from_meta(run, name, current_meta)
+            self._clear_worker_quietly(captured, run, name)
+            if not _cleanup_if_generation(run, name, generation):
+                raise HdError(f"cannot clean up metadata for {name}")
         if generation:
             _forget_local_holder(run, name, generation)
 
@@ -1601,7 +1898,8 @@ class _Holder:
         self._lock_timeout_s = DEFAULT_LOCK_TIMEOUT_S
         self._current_turn_id: int | None = None
         self._current_prompt_cmd_id: str | None = None
-        self._persisted_result: TurnResult | None = None
+        self._persisted_results: dict[int, TurnResult] = {}
+        self._termination_failed = False
         self._blocked_ui: BlockedUi | None = None
         self._tool: str | None = None
         self._ctx = ""
@@ -1807,13 +2105,9 @@ class _Holder:
         return argv, env
 
     def _bind_socket(self) -> None:
-        parent = self._sock_path.parent
-        _ensure_private_dir(parent)
-        if parent != self._run_dir:
-            _ensure_private_dir(parent.parent)
-            _ensure_private_dir(parent)
-        with suppress(FileNotFoundError):
-            self._sock_path.unlink()
+        _ensure_socket_dir(self._run_dir, self._sock_path)
+        if not _unlink_expected_socket(self._sock_path):
+            raise HdError(f"refusing to replace non-socket file at {self._sock_path}")
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(self._sock_path))
         with suppress(OSError):
@@ -1909,13 +2203,13 @@ class _Holder:
             turn_value2 = request.get("turn_id")
             ack_id = turn_value2 if isinstance(turn_value2, int) else 0
             with self._cond:
-                if self._persisted_result is not None and self._persisted_result.turn_id == ack_id:
-                    self._persisted_result = None
+                self._persisted_results.pop(ack_id, None)
             return {"ok": True}
         if op == "abort":
             return self._op_abort()
         if op == "shutdown":
-            return self._op_shutdown()
+            generation_value = request.get("generation")
+            return self._op_shutdown(generation_value if type(generation_value) is int else None)
         return {"ok": False, "error": f"unknown op {op}"}
 
     def _op_prompt(self, text: str) -> dict[str, Any]:
@@ -1931,6 +2225,8 @@ class _Holder:
             with self._meta_lock:
                 next_value = self._meta.get("next_turn_id")
                 turn_id = next_value if isinstance(next_value, int) and next_value > 0 else 1
+                if self._persisted_results:
+                    turn_id = max(turn_id, max(self._persisted_results) + 1)
                 self._meta["next_turn_id"] = turn_id + 1
                 self._meta["current_turn_id"] = turn_id
                 self._meta["state"] = "working"
@@ -1972,15 +2268,12 @@ class _Holder:
         deadline = time.monotonic() + max(0.0, timeout_s)
         with self._cond:
             while True:
-                if (
-                    self._persisted_result is not None
-                    and self._persisted_result.turn_id == turn_id
-                    and self._persisted_result.status != "blocked_ui"
-                ):
+                persisted = self._persisted_results.get(turn_id)
+                if persisted is not None and persisted.status != "blocked_ui":
                     return {
                         "ok": True,
                         "kind": "terminal",
-                        "result": _turn_to_dict(self._persisted_result),
+                        "result": _turn_to_dict(persisted),
                     }
                 if self._current_turn_id == turn_id:
                     if self._blocked_ui is not None:
@@ -1999,24 +2292,16 @@ class _Holder:
                             "kind": "blocked",
                             "result": _turn_to_dict(blocked_result),
                         }
-                elif (
-                    self._persisted_result is not None and self._persisted_result.turn_id == turn_id
-                ):
-                    return {
-                        "ok": True,
-                        "kind": "terminal",
-                        "result": _turn_to_dict(self._persisted_result),
-                    }
-                elif self._current_turn_id is not None:
-                    return {"ok": True, "kind": "unknown", "result": None}
                 else:
-                    with self._meta_lock:
-                        next_value = self._meta.get("next_turn_id")
-                    next_turn = next_value if isinstance(next_value, int) else 1
-                    if turn_id < next_turn and self._persisted_result is None:
-                        return {"ok": True, "kind": "unknown", "result": None}
-                    if turn_id >= next_turn:
-                        return {"ok": True, "kind": "unknown", "result": None}
+                    # Persisted record (any generation), an acked/unknown
+                    # turn, or a turn belonging to another in-flight prompt:
+                    # report unknown so the client re-reads durable records.
+                    if persisted is not None:
+                        return {
+                            "ok": True,
+                            "kind": "terminal",
+                            "result": _turn_to_dict(persisted),
+                        }
                     return {"ok": True, "kind": "unknown", "result": None}
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -2050,7 +2335,9 @@ class _Holder:
             pass
         return {"ok": True}
 
-    def _op_shutdown(self) -> dict[str, Any]:
+    def _op_shutdown(self, generation: int | None) -> dict[str, Any]:
+        if generation is None or generation != self._generation:
+            return {"ok": False, "error": "generation mismatch"}
         with self._cond:
             if self._shutdown_thread is not None and self._shutdown_thread.is_alive():
                 return {"ok": True}
@@ -2156,10 +2443,19 @@ class _Holder:
                 self._dispatch_line(line)
         exit_code = process.poll()
         if exit_code is None:
-            try:
-                exit_code = process.wait(timeout=2)
-            except (subprocess.SubprocessError, OSError):
-                exit_code = process.poll()
+            # Stdout EOF alone is not verified child exit: the child may
+            # have closed stdout and stayed alive. Terminate it (bounded
+            # EOF -> SIGTERM -> SIGKILL waits) before signalling exit.
+            terminated = self._terminate_pi()
+            exit_code = process.poll()
+            if not terminated or exit_code is None:
+                self._termination_failed = True
+                self._pi_exit_code = None
+                if not self._ready:
+                    self._startup_failed = True
+                self._startup_event.set()
+                self._pi_exited.set()
+                return
         self._pi_exit_code = exit_code
         if not self._ready:
             self._startup_failed = True
@@ -2361,12 +2657,12 @@ class _Holder:
         return ""
 
     def _settled_status(self, payload: Mapping[str, Any]) -> tuple[str, str | None]:
+        if self._aborted_candidate or payload.get("aborted") is True:
+            return ("cancelled", "aborted")
         if self._fatal_extension_error is not None:
             return ("local_error", self._fatal_extension_error)
         if self._provider_candidate is not None:
             return ("provider_error", self._provider_candidate)
-        if self._aborted_candidate or payload.get("aborted") is True:
-            return ("cancelled", "aborted")
         return ("done", None)
 
     def _finish_turn_locked(self, status: str, text: str, error: str | None) -> TurnResult | None:
@@ -2383,8 +2679,8 @@ class _Holder:
             blocked_ui=self._blocked_ui if status == "blocked_ui" else None,
             session_file=self._session_file or None,
         )
-        _atomic_write_json(_turn_path(self._run_dir, self._name), _turn_to_dict(result))
-        self._persisted_result = result
+        _persist_turn_result(self._run_dir, self._name, result)
+        self._persisted_results[result.turn_id] = result
         self._current_turn_id = None
         self._current_prompt_cmd_id = None
         self._blocked_ui = None
@@ -2452,6 +2748,7 @@ class _Holder:
         except Exception as error:
             self._startup_failed = True
             self._append_log_text(f"holder config failed: {error}\n")
+            self._cleanup_prelaunch_failure()
             return 2
         self._launch = launch
         try:
@@ -2460,12 +2757,14 @@ class _Holder:
             meta_on_disk = None
         if meta_on_disk is None:
             self._append_log_text("holder meta missing\n")
+            _remove_launch_if_generation(self._run_dir, self._name, self._generation)
             return 2
         if _meta_generation(meta_on_disk) != self._generation:
             return 2
         holder_pid_value = _meta_int(meta_on_disk, "holder_pid")
-        if holder_pid_value is not None and holder_pid_value != os.getpid():
+        if holder_pid_value != os.getpid():
             return 2
+        self._persisted_results = _read_turn_records(self._run_dir, self._name)
         _ensure_private_dir(self._run_dir)
         argv, env = self._build_pi_argv_and_env(launch)
         server_thread: threading.Thread | None = None
@@ -2475,9 +2774,9 @@ class _Holder:
                     self._meta = dict(meta_on_disk)
                     if not self._session_file:
                         self._session_file = str(self._meta.get("session_file") or "")
-                    sock_value = self._meta.get("sock_path")
-                    if isinstance(sock_value, str) and sock_value:
-                        self._sock_path = Path(sock_value)
+                    self._sock_path = _require_valid_socket_meta(
+                        self._meta, self._run_dir, self._name
+                    )
                     stop_value = self._meta.get("stop_timeout_s")
                     if isinstance(stop_value, (int, float)):
                         self._stop_timeout_s = float(stop_value)
@@ -2503,14 +2802,22 @@ class _Holder:
                     raise
                 self._pi = process
                 self._pi_pid = process.pid
-                _, pi_start, pi_cmd = _identity_of(process.pid)
-                try:
-                    pi_pgid = os.getpgid(process.pid)
-                except OSError:
-                    pi_pgid = process.pid
+                identity_state, pi_start, pi_cmd, pi_pgid_identity = _verified_identity(process.pid)
+                if identity_state != "alive" or not pi_start:
+                    self._startup_failed = True
+                    terminated = self._terminate_pi()
+                    if not terminated or process.poll() is None:
+                        self._termination_failed = True
+                    raise HdError("cannot record pi identity")
+                pi_pgid = pi_pgid_identity
+                if pi_pgid <= 0:
+                    with suppress(OSError):
+                        pi_pgid = os.getpgid(process.pid)
+                    if pi_pgid <= 0:
+                        pi_pgid = process.pid
                 with self._meta_lock:
                     self._meta["pi_pid"] = process.pid
-                    self._meta["pi_starttime"] = pi_start or None
+                    self._meta["pi_starttime"] = pi_start
                     self._meta["pi_cmd"] = pi_cmd or None
                     self._meta["pi_pgid"] = pi_pgid
                     self._meta["state"] = "starting"
@@ -2537,16 +2844,41 @@ class _Holder:
             self._startup_event.set()
         ready = self._startup_event.wait(timeout=max(0.0, self._startup_timeout_s))
         if not ready or self._startup_failed:
-            self._terminate_pi()
+            terminated = self._terminate_pi()
             if self._reader_thread is not None:
                 self._reader_thread.join(timeout=2.0)
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=1.0)
+            if (
+                self._termination_failed
+                or not terminated
+                or (self._pi is not None and self._pi.poll() is None)
+            ):
+                self._close_server(server_thread)
+                with self._meta_lock:
+                    snapshot = dict(self._meta)
+                if snapshot:
+                    _record_counters_from_meta(self._run_dir, self._name, snapshot)
+                self._close_log()
+                return 1
             self._cleanup_after_failure(server_thread)
             return 1
         self._ready = True
-        self._update_meta(state="idle")
+        refresh_updates: dict[str, Any] = {}
+        if self._pi is not None:
+            refreshed_state, refreshed_start, refreshed_cmd, refreshed_pgid = _identity_of(
+                self._pi.pid
+            )
+            if refreshed_state == "alive" and refreshed_start:
+                refresh_updates["pi_starttime"] = refreshed_start
+                if refreshed_cmd:
+                    refresh_updates["pi_cmd"] = refreshed_cmd
+                if refreshed_pgid > 0:
+                    refresh_updates["pi_pgid"] = refreshed_pgid
+        self._update_meta(state="idle", **refresh_updates)
         self._refresh_sink(self._status_snapshot(state="idle"))
+        if self._shutting_down:
+            self._terminate_pi()
         while True:
             if self._pi_exited.wait(timeout=0.1):
                 break
@@ -2557,6 +2889,14 @@ class _Holder:
             self._reader_thread.join(timeout=2.0)
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=1.0)
+        if self._termination_failed:
+            self._close_server(server_thread)
+            with self._meta_lock:
+                snapshot = dict(self._meta)
+            if snapshot:
+                _record_counters_from_meta(self._run_dir, self._name, snapshot)
+            self._close_log()
+            return 1
         with self._cond:
             current_turn = self._current_turn_id is not None
             shutting_down = self._shutting_down
@@ -2589,8 +2929,26 @@ class _Holder:
             _record_counters_from_meta(self._run_dir, self._name, meta_snapshot)
         _cleanup_if_generation(self._run_dir, self._name, self._generation)
 
+    def _cleanup_prelaunch_failure(self) -> None:
+        try:
+            meta_data = _read_meta(self._run_dir, self._name)
+        except _CorruptMeta:
+            meta_data = None
+        if meta_data is not None and _meta_generation(meta_data) == self._generation:
+            _record_counters_from_meta(self._run_dir, self._name, meta_data)
+            _cleanup_if_generation(self._run_dir, self._name, self._generation)
+        else:
+            _remove_launch_if_generation(self._run_dir, self._name, self._generation)
+
     def _cleanup_after_failure(self, server_thread: threading.Thread | None) -> None:
         self._close_server(server_thread)
+        if self._termination_failed:
+            with self._meta_lock:
+                snapshot = dict(self._meta)
+            if snapshot:
+                _record_counters_from_meta(self._run_dir, self._name, snapshot)
+            self._close_log()
+            return
         self._cleanup_and_record()
         self._close_log()
 
