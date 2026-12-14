@@ -1535,7 +1535,10 @@ class RpcTransport:
                     "thinking": launch.thinking,
                     "tools": list(launch.tools),
                     "system_prompts": [str(_absolute(item)) for item in launch.system_prompts],
-                    "extensions": [str(_absolute(item)) for item in launch.extensions],
+                    "extensions": [
+                        str(item) if str(item).startswith("builtin:") else str(_absolute(item))
+                        for item in launch.extensions
+                    ],
                     "session_dir": str(_absolute(launch.session_dir)),
                     "resume_session": (
                         None

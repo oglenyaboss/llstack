@@ -9,7 +9,7 @@ from pathlib import Path
 
 import hdlib.brief as briefs
 import hdlib.config as config
-import hdlib.herdr as herdr
+import hdlib.gitops as gitops
 import hdlib.reply as reply
 import hdlib.state as hd_state
 import hdlib.verify as verify
@@ -52,12 +52,12 @@ def spawn_ok(hd_env: HdEnv, *args: str, executable: Path | None = None) -> str:
 
 
 def done_turn(hd_env: HdEnv, *, payload: bool = True, extra: str = "") -> None:
-    body = "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+    body = ""
     if payload:
         body += "write_payload(target)\n"
     body += extra
     body += "turn(session, 'did it\\nSTATUS: done')\n"
-    hd_env.hook("on-prompt", body)
+    hd_env.hook("on-rpc-prompt", body)
 
 
 def last_rejected(hd_env: HdEnv) -> dict[str, object]:
@@ -176,7 +176,7 @@ def test_require_non_primary_worktree(hd_env: HdEnv) -> None:
 
 
 def test_diff_changed_strict(hd_env: HdEnv) -> None:
-    base = herdr.snapshot_tree(hd_env.repo)
+    base = gitops.snapshot_tree(hd_env.repo)
     assert base
     assert verify.diff_changed_strict(hd_env.repo, base) == []
     with pytest.raises(HdError):
@@ -299,10 +299,10 @@ def test_designer_tree_exclusivity_blocks_worker_and_critic(hd_env: HdEnv) -> No
     spawn_ok(hd_env, "uc", "uc", "--cwd", str(linked))
     spawn_ok(hd_env, "w2", "worker")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "fake = Path(os.environ['FAKE_DIR'])\n"
-        "if target.startswith('d1-'):\n"
+        "if target == 'd1':\n"
         "    for name, brief in (\n"
         "        ('w1', 'Do the work.'),\n"
         "        ('uc', 'Critique the screen.'),\n"
@@ -316,7 +316,7 @@ def test_designer_tree_exclusivity_blocks_worker_and_critic(hd_env: HdEnv) -> No
         "        (fake / f'{name}.excl-out').write_text(\n"
         "            run.stdout + run.stderr, encoding='utf-8')\n"
         "    write_payload(target)\n"
-        "elif target.startswith('w2-'):\n"
+        "elif target == 'w2':\n"
         "    write_payload(target)\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
     )
@@ -378,8 +378,7 @@ def test_ui_critic_needs_decision_without_payload_preserves_status(hd_env: HdEnv
     ui_config(hd_env)
     spawn_ok(hd_env, "uc", "uc")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'STATUS: needs_decision\\nQUESTION: missing screenshot')\n",
     )
     answered = hd_env.hd("ask", "uc", "Critique the screen.")
@@ -564,8 +563,8 @@ def test_ui_critic_needs_decision_edit_rewrites_status(hd_env: HdEnv) -> None:
     ui_config(hd_env)
     spawn_ok(hd_env, "uc", "uc")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
         "Path('src/evil.txt').write_text('evil\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: needs_decision\\nQUESTION: q?')\n",
@@ -580,7 +579,7 @@ def test_ui_critic_needs_decision_edit_rewrites_status(hd_env: HdEnv) -> None:
 
 def test_diff_changed_strict_subdir_relative_and_quote(hd_env: HdEnv) -> None:
     assert hd_env.git("config", "diff.relative", "true").returncode == 0
-    base = herdr.snapshot_tree(hd_env.repo)
+    base = gitops.snapshot_tree(hd_env.repo)
     assert base
     (hd_env.repo / "src" / "a.txt").write_text("changed\n", encoding="utf-8")
     assert verify.diff_changed_strict(hd_env.repo / "src", base) == ["src/a.txt"]
@@ -698,8 +697,8 @@ def test_ui_critic_provider_error_journals_and_flags_edit(hd_env: HdEnv) -> None
     ui_config(hd_env)
     spawn_ok(hd_env, "uc", "uc")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/evil.txt').write_text('evil\\n', encoding='utf-8')\n"
         "turn(session, 'partial', 'error', 'overloaded')\n",
     )
@@ -830,6 +829,7 @@ def test_fresh_spawn_restores_interrupted_red(hd_env: HdEnv) -> None:
     (red / "files" / "src" / "a.txt").write_text("uncommitted\n", encoding="utf-8")
     (red / "list").write_text("modified\tsrc/a.txt\n", encoding="utf-8")
     assert (hd_env.repo / "src" / "a.txt").read_text(encoding="utf-8") == "base\n"
+    assert hd_env.hd("stop", "w1").returncode == 0
     spawned = spawn_ok(hd_env, "w1", "worker")
     assert "role=worker" in spawned
     assert (hd_env.repo / "src" / "a.txt").read_text(encoding="utf-8") == "uncommitted\n"
@@ -846,6 +846,7 @@ def test_fresh_spawn_refuses_interrupted_red_without_recorded_cwd(hd_env: HdEnv)
         str(hd_env.root / "missing-cwd") + "\n", encoding="utf-8"
     )
     panes_before = hd_env.pane_calls()
+    assert hd_env.hd("stop", "w1").returncode == 0
     refused = hd_env.hd("spawn", "w1", "worker")
     assert refused.returncode != 0, refused.output
     assert "backup left intact" in refused.output
@@ -871,7 +872,9 @@ def test_designer_spawn_relative_session_resolves_once_against_caller_cwd(hd_env
     )
     assert result.returncode == 0, result.output
     expected = str((lead / "prior.jsonl").resolve())
-    assert f"--session {expected}" in hd_env.start_args("d1")
+    assert hd_env.state_file("d1.session").read_text(encoding="utf-8").strip() == expected
+    argv = json.loads((hd_env.fake / "agents" / "prior" / "argv.json").read_text(encoding="utf-8"))
+    assert argv[argv.index("--session") + 1] == expected
 
 
 def test_designer_spawn_rejects_session_in_subdirectory_of_requested_cwd(hd_env: HdEnv) -> None:
@@ -965,8 +968,7 @@ def test_ui_critic_clean_provider_error_replays_as_provider_error(hd_env: HdEnv)
     ui_config(hd_env)
     spawn_ok(hd_env, "uc", "uc")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'partial\\nSTATUS: done', 'error', 'overloaded')\n",
     )
     answered = hd_env.hd("ask", "uc", "Critique the screen.")
@@ -1025,8 +1027,8 @@ def test_ui_critic_provider_error_non_utf8_path_fails_closed(hd_env: HdEnv) -> N
     ui_config(hd_env)
     spawn_ok(hd_env, "uc", "uc")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path(os.fsdecode(b'src/caf\\xe9.md')).write_text('evil\\n', encoding='utf-8')\n"
         "turn(session, 'partial', 'error', 'overloaded')\n",
     )
@@ -1063,10 +1065,10 @@ def test_reused_designer_name_critic_provider_error_has_no_stale_check(hd_env: H
     assert answered.returncode == 0, answered.output
     assert "exit=0" in answered.output
     assert hd_env.has_state("d1.check-exit")
+    assert hd_env.hd("stop", "d1").returncode == 0
     spawn_ok(hd_env, "d1", "uc")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'partial\\nSTATUS: done', 'error', 'overloaded')\n",
     )
     critic = hd_env.hd("ask", "d1", "Critique the screen.")

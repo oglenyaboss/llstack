@@ -16,8 +16,9 @@ from typing import Any
 
 from . import env
 from .errors import HdError
-from .herdr import HerdrClient, _git, git_toplevel
+from .gitops import _git, git_toplevel
 from .locks import FileLock
+from .transport import WorkerTransport
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 HOOK_TIMEOUT_S = 600
@@ -572,13 +573,6 @@ def cmd_setup(name: str) -> str:
         lock.release()
 
 
-def endpoint() -> str:
-    return json.dumps(
-        [os.environ.get("HERDR_SESSION", ""), os.environ.get("HERDR_SOCKET", "")],
-        separators=(",", ":"),
-    )
-
-
 def _read(file: Path) -> str:
     try:
         return file.read_text(encoding="utf-8").rstrip("\n")
@@ -595,46 +589,14 @@ def _inside(path: str, root: str) -> bool:
         return False
 
 
-def _probe(directory: Path, name: str, client: HerdrClient) -> str:
-    saved = _read(directory / f"{name}.herdr-endpoint")
-    if saved != endpoint():
-        return "unknown"
-    pane = _read(directory / f"{name}.pane")
-    target = _read(directory / f"{name}.target")
-    if not pane and not target:
-        return "unknown"
-    unknown = False
-    for kind, value in (("pane", pane), ("agent", target)):
-        if not value:
-            continue
-        try:
-            result = (
-                client.pane_get(value, timeout=5)
-                if kind == "pane"
-                else client.agent_get(value, timeout=5)
-            )
-            if result.returncode == 0:
-                return "alive"
-            payload: Any = json.loads(result.stderr or result.stdout)
-            code = (
-                payload.get("error", {}).get("code")
-                if isinstance(payload, dict) and isinstance(payload.get("error"), dict)
-                else None
-            )
-            if code not in ("agent_not_found", "pane_not_found"):
-                unknown = True
-        except Exception:
-            unknown = True
-    return "unknown" if unknown else "dead"
+def _probe(directory: Path, name: str, transport: WorkerTransport) -> str:
+    return transport.probe(directory, name)
 
 
 def agents(
-    entry: dict[str, Any], client: HerdrClient, *, current: bool = False
+    entry: dict[str, Any], transport: WorkerTransport, *, current: bool = False
 ) -> list[tuple[str, str]]:
-    root = env.run_root()
-    if not root.is_dir():
-        return []
-    directories = [env.run_dir()] if current else [p for p in root.iterdir() if p.is_dir()]
+    directories = [env.run_dir(create=False)] if current else env.session_dirs()
     result = []
     paths = [entry["path"], *entry.get("previous_paths", [])]
     for directory in directories:
@@ -646,13 +608,13 @@ def agents(
         for name in sorted(names):
             cwd = _read(directory / f"{name}.cwd")
             if cwd and any(_inside(cwd, path) for path in paths):
-                status = _probe(directory, name, client)
+                status = _probe(directory, name, transport)
                 if status != "dead":
                     result.append((name, status))
     return result
 
 
-def cmd_ls(*, client: HerdrClient) -> str:
+def cmd_ls(*, transport: WorkerTransport) -> str:
     main, common = main_root_and_common_dir()
     registry = registry_lock(common)
     registry.acquire()
@@ -665,7 +627,7 @@ def cmd_ls(*, client: HerdrClient) -> str:
             path = os.path.realpath(row["worktree"])
             entry = by_id.get(_identity(_git_dir(path)))
             branch = row.get("branch", "").removeprefix("refs/heads/") or "detached"
-            owners = agents(entry or {"path": path}, client, current=True)
+            owners = agents(entry or {"path": path}, transport, current=True)
             lines.append(
                 "\t".join(
                     (
@@ -683,7 +645,7 @@ def cmd_ls(*, client: HerdrClient) -> str:
         registry.release()
 
 
-def cmd_rm(name: str, *, force: bool, delete_branch: bool, client: HerdrClient) -> str:
+def cmd_rm(name: str, *, force: bool, delete_branch: bool, transport: WorkerTransport) -> str:
     validate_name(name)
     main, common = main_root_and_common_dir()
     lock = entry_lock(common, name)
@@ -710,7 +672,7 @@ def cmd_rm(name: str, *, force: bool, delete_branch: bool, client: HerdrClient) 
             path = entry["path"]
         else:
             raise _identity_error(entry, rows)
-        owners = agents(entry, client)
+        owners = agents(entry, transport)
         if owners:
             raise HdError(
                 f"worktree {name} busy: "

@@ -70,8 +70,12 @@ import sys
 from pathlib import Path
 
 fake = Path(os.environ["FAKE_DIR"])
-target, session = sys.argv[1], sys.argv[2]
-prompt = (fake / "agents" / target / "last-prompt").read_text(encoding="utf-8")
+raw = sys.stdin.read()
+try:
+    payload = json.loads(raw) if raw.strip() else {}
+except ValueError:
+    payload = {}
+prompt = payload.get("prompt") or payload.get("message") or ""
 values = [
     line[len("OUTPUT_FILE: "):]
     for line in prompt.splitlines()
@@ -81,17 +85,21 @@ if values:
     path = Path(values[-1])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("payload\\n", encoding="utf-8")
-record = {
-    "type": "message",
-    "message": {
-        "role": "assistant",
-        "content": [{"type": "text", "text": "did it\\nSTATUS: done"}],
-        "usage": {"input": 1000, "cacheRead": 2000, "cacheWrite": 0},
-        "stopReason": "stop",
-    },
+message = {
+    "role": "assistant",
+    "content": [{"type": "text", "text": "did it\\nSTATUS: done"}],
+    "usage": {"input": 1000, "cacheRead": 2000, "cacheWrite": 0},
+    "stopReason": "stop",
 }
-with Path(session).open("a", encoding="utf-8") as handle:
-    handle.write(json.dumps(record) + "\\n")
+for event in (
+    {"type": "message_start", "message": {"role": "assistant", "content": []}},
+    {"type": "message_end", "message": message},
+    {"type": "turn_end", "message": message, "toolResults": []},
+    {"type": "agent_end", "messages": [message]},
+    {"type": "agent_settled"},
+):
+    sys.stdout.write(json.dumps(event) + "\\n")
+    sys.stdout.flush()
 """
 
 
@@ -137,7 +145,6 @@ def child_environment(root: Path) -> dict[str, str]:
             "HERDR_PANE_ID": "test:p0",
             "HERDR_WORKSPACE_ID": "w1",
             "FAKE_DIR": str(root / "fake"),
-            "FAKE_SHELL_PID": str(os.getpid()),
         }
     )
     return environment
@@ -154,7 +161,7 @@ def test_issue_ready_template_passes_worker_brief_gate(tmp_path: Path) -> None:
     config.write_text(
         json.dumps({"default": {"harness": "pi", "model": "prov/m1"}}), encoding="utf-8"
     )
-    hook = root / "fake" / "on-prompt"
+    hook = root / "fake" / "on-rpc-prompt"
     hook.write_text(HOOK, encoding="utf-8")
     hook.chmod(0o755)
     repo = root / "work"
@@ -181,23 +188,32 @@ def test_issue_ready_template_passes_worker_brief_gate(tmp_path: Path) -> None:
     assert "<one sentence, the observable result>" not in brief
     brief_path = root / "issue-brief.md"
     brief_path.write_text(brief, encoding="utf-8")
-    spawned = subprocess.run(
-        [str(SKILL / "hd"), "spawn", "w1", "worker"],
-        cwd=repo,
-        env=environment,
-        capture_output=True,
-        text=True,
-    )
-    assert spawned.returncode == 0, spawned.stdout + spawned.stderr
-    result = subprocess.run(
-        [str(SKILL / "hd"), "ask", "w1", f"@{brief_path}"],
-        cwd=repo,
-        env=environment,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "STATUS: done" in result.stdout
+    try:
+        spawned = subprocess.run(
+            [str(SKILL / "hd"), "spawn", "w1", "worker"],
+            cwd=repo,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        assert spawned.returncode == 0, spawned.stdout + spawned.stderr
+        result = subprocess.run(
+            [str(SKILL / "hd"), "ask", "w1", f"@{brief_path}"],
+            cwd=repo,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "STATUS: done" in result.stdout
+    finally:
+        subprocess.run(
+            [str(SKILL / "hd"), "stop", "w1"],
+            cwd=repo,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
 
 
 def test_validate_filled_brief_offline_without_executing_commands(tmp_path: Path) -> None:

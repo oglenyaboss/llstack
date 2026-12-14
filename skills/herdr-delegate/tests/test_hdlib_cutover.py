@@ -12,7 +12,9 @@ import pytest
 from hdlib.errors import HdError
 
 SKILL = Path(__file__).resolve().parents[1]
-BANNER = "herdr-delegate: you are the lead; these agents are still running (name role status pane):"
+BANNER = (
+    "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):"
+)
 SHELLS = ("sh", "bash")
 SCRUBBED = (
     "HERDR_ENV",
@@ -68,23 +70,6 @@ def _copied_skill(tmp_path: Path) -> Path:
     return copy
 
 
-def _herdr_stub(directory: Path, shell_pid: int) -> Path:
-    bindir = directory / "bin"
-    bindir.mkdir(exist_ok=True)
-    script = bindir / "herdr"
-    script.write_text(
-        "#!/usr/bin/env sh\n"
-        'if [ "$1 $2" = "pane process-info" ]; then\n'
-        f'  printf \'%s\\n\' \'{{"result":{{"process_info":{{"shell_pid":{shell_pid}}}}}}}\'\n'
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return bindir
-
-
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("herdr_env", [None, "0"])
 def test_compact_hook_is_silent_outside_herdr(
@@ -101,7 +86,7 @@ def test_compact_hook_is_silent_outside_herdr(
 
 @pytest.mark.parametrize("shell", SHELLS)
 def test_compact_hook_prints_roster_then_skill(tmp_path: Path, shell: str) -> None:
-    roster = "w1 worker idle p1 ctx= model=prov/m1"
+    roster = "w1 worker idle ctx= model=prov/m1"
     root = _compact_tree(tmp_path, f"printf '%s\\n' '{roster}'\n")
     decoy = tmp_path / "decoy"
     decoy.mkdir()
@@ -131,24 +116,37 @@ def test_entrypoints_are_executable_python_shims(name: str) -> None:
     assert os.access(path, os.X_OK)
 
 
-def test_hd_refuses_outside_herdr(tmp_path: Path) -> None:
-    result = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path)
-    assert result.returncode == 1
-    assert "not inside Herdr" in result.stderr
-    assert "Traceback" not in result.stderr
-
-
-def test_hd_refuses_a_foreign_pane(tmp_path: Path) -> None:
-    bindir = _herdr_stub(tmp_path, 1)
-    env = {
-        "HERDR_ENV": "1",
-        "HERDR_PANE_ID": "test:p0",
-        "PATH": f"{bindir}:{os.environ['PATH']}",
+def test_hd_refuses_without_a_session(tmp_path: Path) -> None:
+    merged = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HD_SESSION", "HC_TERMINAL_ID", "HERDR_PANE_ID", "HERDR_ENV")
     }
-    result = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path, env=env)
+    merged["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+    merged["HOME"] = str(tmp_path)
+    result = subprocess.run(
+        [str(SKILL / "hd"), "ls"], cwd=tmp_path, env=merged, capture_output=True, text=True
+    )
     assert result.returncode == 1
-    assert "not this process's pane" in result.stderr
+    assert "HD_SESSION=<id>" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_hd_session_origins_do_not_collide(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    base = {"XDG_CACHE_HOME": str(cache), "HOME": str(tmp_path)}
+    for label, extra, expected in (
+        ("s", {"HD_SESSION": "hc_t2"}, "s_hc_t2"),
+        ("hc", {"HC_TERMINAL_ID": "t2"}, "hc_t2"),
+        ("h1", {"HERDR_PANE_ID": "wD:p1"}, "h1_wD_p1"),
+    ):
+        result = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path, env={**base, **extra})
+        assert result.returncode == 0, (label, result.stderr)
+        assert (cache / "herdr-delegate" / "sessions" / expected).is_dir(), label
+    invalid = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path, env={**base, "HD_SESSION": "a..b"})
+    assert invalid.returncode == 1
+    assert "invalid HD_SESSION" in invalid.stderr
+    assert not (cache / "herdr-delegate" / "sessions" / "s_a..b").exists()
 
 
 @pytest.mark.parametrize("mode", ["copy", "symlink"])
@@ -157,7 +155,7 @@ def test_a_copied_skill_uses_its_own_hdlib_and_roles(tmp_path: Path, mode: str) 
     sentinel = "local hdlib sentinel"
     env_source = copy / "hdlib" / "env.py"
     env_source.write_text(
-        env_source.read_text(encoding="utf-8").replace("not inside Herdr (HERDR_ENV!=1)", sentinel),
+        env_source.read_text(encoding="utf-8").replace("no hd session configured", sentinel),
         encoding="utf-8",
     )
     entry = copy
@@ -181,12 +179,11 @@ def test_a_copied_skill_uses_its_own_hdlib_and_roles(tmp_path: Path, mode: str) 
         ),
         encoding="utf-8",
     )
-    bindir = _herdr_stub(tmp_path, os.getpid())
     env = {
-        "HERDR_ENV": "1",
-        "HERDR_PANE_ID": "test:p0",
+        "HD_SESSION": "copied-test",
         "HD_CONFIG": str(config_path),
-        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "HOME": str(tmp_path),
     }
     spawn = _run([str(entry / "hd"), "spawn", "w1", "custom"], cwd=work, env=env)
     assert spawn.returncode == 1

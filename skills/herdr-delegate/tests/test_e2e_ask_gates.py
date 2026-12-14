@@ -17,12 +17,13 @@ The cross-skill ``issue-ready`` template case lives in ``tests/test_cross_skill.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
 from pathlib import Path
 
-from conftest import HdEnv, Run, wait_for
+from conftest import HdEnv, Run, wait_for, wait_until
 
 SKILL = Path(__file__).resolve().parents[1]
 
@@ -41,12 +42,8 @@ def ask(env: HdEnv, name: str, brief: str, *extra: str) -> Run:
 
 
 def done_hook(env: HdEnv, text: str = "did it\nSTATUS: done", *, payload: bool = True) -> None:
-    body = (
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        + ("write_payload(target)\n" if payload else "")
-        + f"turn(session, {text!r})\n"
-    )
-    env.hook("on-prompt", body)
+    body = "" + ("write_payload(target)\n" if payload else "") + f"turn(session, {text!r})\n"
+    env.hook("on-rpc-prompt", body)
 
 
 def state(env: HdEnv, name: str) -> Path:
@@ -98,8 +95,8 @@ def journal_entry(env: HdEnv, name: str = "") -> dict[str, object]:
 
 def claims_hook(env: HdEnv, first: str, next_text: str | None = None) -> None:
     env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         f"first = {first!r}\n"
         f"next_text = {next_text!r}\n"
         "if attempt == 1:\n"
@@ -150,7 +147,7 @@ def red_hook(
     status: str = "done",
 ) -> None:
     body = [
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])",
+        "",
         'Path("tests").mkdir(exist_ok=True)',
     ]
     if impl and not test_only:
@@ -180,7 +177,7 @@ def red_hook(
             'Path("tests/check.sh").write_text("grep -q hello src/impl.txt\\n", encoding="utf-8")'
         )
     body.append(f'turn(session, "STATUS: {status}")')
-    env.hook("on-prompt", "\n".join(body) + "\n")
+    env.hook("on-rpc-prompt", "\n".join(body) + "\n")
 
 
 def ask_red(env: HdEnv, suffix: str = "") -> Run:
@@ -232,8 +229,8 @@ def test_ask_autofix_check_fixed(hd_env: HdEnv) -> None:
     """run_case ask_autofix_check_fixed (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt == 1:\n"
         "    turn(session, 'first try\\nSTATUS: done')\n"
         "else:\n"
@@ -267,8 +264,8 @@ def test_ask_autofix_russian_status(hd_env: HdEnv) -> None:
     """run_case ask_autofix_russian_status (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt == 1:\n"
         "    turn(session, 'не вышло\\nСТАТУС: готово')\n"
         "else:\n"
@@ -285,8 +282,8 @@ def test_ask_autofix_scope_outside(hd_env: HdEnv) -> None:
     """run_case ask_autofix_scope_outside (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt == 1:\n"
         "    Path('src').mkdir(exist_ok=True)\n"
         "    Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
@@ -306,8 +303,8 @@ def test_ask_autofix_journal(hd_env: HdEnv) -> None:
     """run_case ask_autofix_journal (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt == 1:\n"
         "    turn(session, 'first try\\nSTATUS: done')\n"
         "else:\n"
@@ -343,8 +340,8 @@ def test_ask_reply_check_scope(hd_env: HdEnv) -> None:
     """run_case ask_reply_check_scope (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src').mkdir(exist_ok=True)\n"
         "Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
@@ -362,8 +359,8 @@ def test_ask_scope_outside_file(hd_env: HdEnv) -> None:
     """run_case ask_scope_outside_file (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src').mkdir(exist_ok=True)\n"
         "Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
         "Path('other.txt').write_text('other\\n', encoding='utf-8')\n"
@@ -380,8 +377,8 @@ def test_ask_scope_directory_and_glob(hd_env: HdEnv) -> None:
     """run_case ask_scope_directory_and_glob (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/x').mkdir(parents=True, exist_ok=True)\n"
         "Path('tests').mkdir(exist_ok=True)\n"
         "Path('src/x/y.txt').write_text('x\\n', encoding='utf-8')\n"
@@ -396,8 +393,8 @@ def test_ask_journal_line(hd_env: HdEnv) -> None:
     """run_case ask_journal_line (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
         "Path('src').mkdir(exist_ok=True)\n"
         "Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
@@ -426,8 +423,8 @@ def test_ask_result_ignores_non_object_session_lines(hd_env: HdEnv) -> None:
     """run_case ask_result_ignores_non_object_session_lines (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "turn(session, 'did it\\nSTATUS: done')\n"
         "with open(session, 'a', encoding='utf-8') as handle:\n"
         "    handle.write('null\\n[]\\n\"note\"\\n42\\ntrue\\n\\n')\n",
@@ -438,7 +435,7 @@ def test_ask_result_ignores_non_object_session_lines(hd_env: HdEnv) -> None:
     assert result.returncode == 0, result.output
     assert "did it" in result.output
     assert "STATUS: done" in result.output
-    session = hd_env.single_agent_dir() / "session.jsonl"
+    session = Path(hd_env.state_file("w1.session").read_text(encoding="utf-8").strip())
     with session.open("a", encoding="utf-8") as handle:
         handle.write("{broken json\n")
     broken = hd_env.hd("result", "w1")
@@ -453,8 +450,8 @@ def test_ask_diff_ignores_pre_dirty_file(hd_env: HdEnv) -> None:
     with (hd_env.repo / "src" / "a.txt").open("a", encoding="utf-8") as handle:
         handle.write("dirty\n")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src').mkdir(exist_ok=True)\n"
         "Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
@@ -497,9 +494,8 @@ def test_ask_spawns_sidekick(hd_env: HdEnv) -> None:
     done_hook(hd_env, "sidekick done\nSTATUS: done")
     answered = ask(hd_env, "sk", "@sidekick-brief.md")
     assert answered.returncode == 0
-    directory = hd_env.single_agent_dir()
-    assert "roles/sidekick.md" in (directory / "start.args").read_text(encoding="utf-8")
-    assert "roles/sidekick.md" in (hd_env.fake / "calls.log").read_text(encoding="utf-8")
+    assert "roles/sidekick.md" in hd_env.start_args("sk")
+    assert "roles/sidekick.md" in (hd_env.fake / "pi.calls").read_text(encoding="utf-8")
 
 
 def test_ask_sidekick_ignores_check_and_red(hd_env: HdEnv) -> None:
@@ -530,8 +526,8 @@ def test_ask_scope_in_repo_without_index(hd_env: HdEnv) -> None:
     assert result.returncode == 0, result.stderr
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('new.txt').write_text('n\\n', encoding='utf-8')\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
     )
@@ -544,8 +540,8 @@ def test_ask_check_gtimeout_fallback(hd_env: HdEnv) -> None:
     """run_case ask_check_gtimeout_fallback (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src').mkdir(exist_ok=True)\n"
         "Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
@@ -589,8 +585,8 @@ def test_ask_check_without_backticks(hd_env: HdEnv) -> None:
     """run_case ask_check_without_backticks (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src').mkdir(exist_ok=True)\n"
         "Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
@@ -608,9 +604,9 @@ def test_ask_concurrent(hd_env: HdEnv) -> None:
     result = hd_env.hd("spawn", "s3", "scout", "--cwd", str(elsewhere))
     assert result.returncode == 0, result.output
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('s1-'):\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 's1':\n"
         "    out = Path(os.environ['FAKE_DIR']) / 's2.out'\n"
         "    with out.open('w', encoding='utf-8') as handle:\n"
         "        subprocess.run(\n"
@@ -621,7 +617,7 @@ def test_ask_concurrent(hd_env: HdEnv) -> None:
         "        )\n"
         "    Path('src').mkdir(exist_ok=True)\n"
         "    Path('src/b.txt').write_text('b\\n', encoding='utf-8')\n"
-        "elif target.startswith('s2-'):\n"
+        "elif target == 's2':\n"
         "    Path('other.txt').write_text('other\\n', encoding='utf-8')\n"
         "turn(session, 'did it\\nSTATUS: done')\n",
     )
@@ -651,11 +647,11 @@ def test_ask_worker_exclusivity_active_worker(hd_env: HdEnv) -> None:
     spawn(hd_env, "rv1", "reviewer")
     spawn(hd_env, "sk1", "sidekick")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if not target.startswith('d1-'):\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
+        "on-rpc-prompt",
+        ""
+        "if target != 'd1':\n"
+        "    hold_until_release()\n"
+        "    turn(session, 'STATUS: done')\n"
         "fake = Path(os.environ['FAKE_DIR'])\n"
         "for name, brief in (\n"
         "    ('w1', 'Do the work.'),\n"
@@ -665,15 +661,18 @@ def test_ask_worker_exclusivity_active_worker(hd_env: HdEnv) -> None:
         "    ('sk1', 'Run a check.'),\n"
         "):\n"
         "    run = subprocess.run(\n"
-        "        [os.environ['HD'], 'ask', name, brief], capture_output=True, text=True\n"
+        "        [os.environ['HD'], 'ask', name, brief, '--timeout', '500'],\n"
+        "        capture_output=True, text=True\n"
         "    )\n"
         "    (fake / f'{name}.rc').write_text(str(run.returncode), encoding='utf-8')\n"
         "    (fake / f'{name}.out').write_text(run.stdout + run.stderr, encoding='utf-8')\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "hold_until_release()\n"
+        "turn(session, 'STATUS: done')\n",
     )
-    driven = ask(hd_env, "d1", "Drive the checks.")
+    driven = hd_env.hd("ask", "d1", "Drive the checks.", "--timeout", "500")
+    assert driven.returncode == 0, driven.output
     assert "STATUS: still_working" in driven.output
+    wait_for(hd_env.fake / "sk1.out")
     fake = hd_env.fake
     assert (fake / "w1.rc").read_text(encoding="utf-8").strip() == "0"
     assert state(hd_env, "w1.ask-start").exists()
@@ -703,6 +702,7 @@ def test_ask_worker_exclusivity_active_worker(hd_env: HdEnv) -> None:
         ) in (fake / f"{other}.out").read_text(encoding="utf-8")
         assert hd_env.prompt_calls(other) == 0
         no_state(hd_env, f"{other}.ask-start")
+    release(hd_env, "d1", "w1")
 
 
 def test_ask_worker_exclusivity_active_scouts(hd_env: HdEnv) -> None:
@@ -716,26 +716,28 @@ def test_ask_worker_exclusivity_active_scouts(hd_env: HdEnv) -> None:
     spawn(hd_env, "s2", "scout")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if not target.startswith('d1-'):\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
+        "on-rpc-prompt",
+        ""
+        "if target != 'd1':\n"
+        "    hold_until_release()\n"
+        "    turn(session, 'STATUS: done')\n"
         "fake = Path(os.environ['FAKE_DIR'])\n"
         "for name in ('s1', 's2', 'w2'):\n"
         "    run = subprocess.run(\n"
-        "        [os.environ['HD'], 'ask', name, 'Read src/a.txt.']\n"
+        "        [os.environ['HD'], 'ask', name, 'Read src/a.txt.', '--timeout', '500']\n"
         "        if name != 'w2'\n"
-        "        else [os.environ['HD'], 'ask', name, 'Do the work.'],\n"
+        "        else [os.environ['HD'], 'ask', name, 'Do the work.', '--timeout', '500'],\n"
         "        capture_output=True,\n"
         "        text=True,\n"
         "    )\n"
         "    (fake / f'{name}.rc').write_text(str(run.returncode), encoding='utf-8')\n"
         "    (fake / f'{name}.out').write_text(run.stdout + run.stderr, encoding='utf-8')\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "hold_until_release()\n"
+        "turn(session, 'STATUS: done')\n",
     )
-    ask(hd_env, "d1", "Drive the checks.")
+    driven = hd_env.hd("ask", "d1", "Drive the checks.", "--timeout", "500")
+    assert driven.returncode == 0, driven.output
+    wait_for(hd_env.fake / "w2.out")
     fake = hd_env.fake
     assert (fake / "s1.rc").read_text(encoding="utf-8").strip() == "0"
     assert (fake / "s2.rc").read_text(encoding="utf-8").strip() == "0"
@@ -746,6 +748,7 @@ def test_ask_worker_exclusivity_active_scouts(hd_env: HdEnv) -> None:
     ) in (fake / "w2.out").read_text(encoding="utf-8")
     assert hd_env.prompt_calls("w2") == 0
     no_state(hd_env, "w2.ask-start")
+    release(hd_env, "d1", "s1", "s2")
 
 
 def test_ask_workers_separate_worktrees(hd_env: HdEnv) -> None:
@@ -757,10 +760,10 @@ def test_ask_workers_separate_worktrees(hd_env: HdEnv) -> None:
     second = hd_env.hd("spawn", "w2", "worker", "--cwd", str(worktree))
     assert second.returncode == 0, second.output
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "fake = Path(os.environ['FAKE_DIR'])\n"
-        "if target.startswith('w1-'):\n"
+        "if target == 'w1':\n"
         "    run = subprocess.run(\n"
         "        [\n"
         "            os.environ['HD'],\n"
@@ -799,14 +802,16 @@ def test_ask_stop_closes_open_ask(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
-        "turn(session, 'STATUS: done')\n",
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
+        "    time.sleep(2)\n"
+        "    turn(session, 'STATUS: done')\n"
+        "else:\n"
+        "    turn(session, 'STATUS: done')\n",
     )
-    timed_out = ask(hd_env, "w1", "Do the work.")
+    timed_out = hd_env.hd("ask", "w1", "Do the work.", "--timeout", "300")
+    assert timed_out.returncode == 0, timed_out.output
     assert "STATUS: still_working" in timed_out.output
     assert state(hd_env, "w1.ask-start").exists()
     no_state(hd_env, "w1.ask-end")
@@ -823,17 +828,19 @@ def test_ask_failed_dispatch_closes_ask(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
-        "    sys.stderr.write('boom\\n')\n"
-        "    raise SystemExit(1)\n"
-        "turn(session, 'STATUS: done')\n",
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
+        "    prompt_failure('boom')\n"
+        "else:\n"
+        "    turn(session, 'STATUS: done')\n",
     )
     failed = hd_env.hd("ask", "w1", "Do the work.")
-    assert failed.returncode != 0
+    assert failed.returncode == 0, failed.output
+    assert "STATUS: local_error" in failed.output
     assert "boom" in failed.output
     assert state(hd_env, "w1.ask-end").exists()
+    assert hd_env.prompt_calls("w1") == 1
     assert ask(hd_env, "w2", "Do it.").returncode == 0
 
 
@@ -842,18 +849,19 @@ def test_ask_retry_send_failure_closes_ask(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
         "    if attempt == 1:\n"
         "        turn(session, 'partial', 'error', 'overloaded')\n"
-        "        raise SystemExit(0)\n"
-        "    sys.stderr.write('retry send refused\\n')\n"
-        "    raise SystemExit(7)\n"
-        "turn(session, 'STATUS: done')\n",
+        "    else:\n"
+        "        prompt_failure('retry send refused')\n"
+        "else:\n"
+        "    turn(session, 'STATUS: done')\n",
     )
     failed = hd_env.hd("ask", "w1", "Do the work.")
-    assert failed.returncode != 0
+    assert failed.returncode == 0, failed.output
+    assert "STATUS: local_error" in failed.output
     assert "retry send refused" in failed.output
     assert "STATUS: still_working" not in failed.output
     assert hd_env.prompt_calls() == 2
@@ -867,19 +875,19 @@ def test_ask_autofix_send_failure_closes_ask(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
         "    if attempt == 1:\n"
         "        turn(session, 'did it\\nSTATUS: done')\n"
-        "        raise SystemExit(0)\n"
-        "    sys.stderr.write('autofix send refused\\n')\n"
-        "    raise SystemExit(7)\n"
-        "turn(session, 'STATUS: done')\n",
+        "    else:\n"
+        "        prompt_failure('autofix send refused')\n"
+        "else:\n"
+        "    turn(session, 'STATUS: done')\n",
     )
     brief = "Do the work.\n\nCheck: `test -f src/missing.txt`"
     failed = hd_env.hd("ask", "w1", brief)
-    assert failed.returncode != 0
+    assert failed.returncode == 0, failed.output
     assert "--- autofix 1/2" in failed.output
     assert "autofix send refused" in failed.output
     assert "STATUS: still_working" not in failed.output
@@ -894,18 +902,20 @@ def test_ask_autofix_timeout_keeps_ask_open(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
         "    if attempt == 1:\n"
         "        turn(session, 'did it\\nSTATUS: done')\n"
-        "        raise SystemExit(0)\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
-        "turn(session, 'STATUS: done')\n",
+        "    else:\n"
+        "        time.sleep(2)\n"
+        "        turn(session, 'STATUS: done')\n"
+        "else:\n"
+        "    turn(session, 'STATUS: done')\n",
     )
     brief = "Do the work.\n\nCheck: `test -f src/missing.txt`"
-    timed_out = ask(hd_env, "w1", brief)
+    timed_out = hd_env.hd("ask", "w1", brief, "--timeout", "500")
+    assert timed_out.returncode == 0, timed_out.output
     assert "--- autofix 1/2" in timed_out.output
     assert "STATUS: still_working" in timed_out.output
     assert "w1 was sent an autofix round" in timed_out.output
@@ -923,15 +933,18 @@ def test_ask_autofix_second_round_timeout_releases_lock(hd_env: HdEnv) -> None:
     """run_case ask_autofix_second_round_timeout_releases_lock (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt in (1, 2):\n"
         "    turn(session, 'still broken\\nSTATUS: done')\n"
-        "    raise SystemExit(0)\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "else:\n"
+        "    time.sleep(2)\n"
+        "    turn(session, 'STATUS: done')\n",
     )
-    answered = ask(hd_env, "w1", "Do the work.\n\nCheck: `test -f src/missing.txt`")
+    answered = hd_env.hd(
+        "ask", "w1", "Do the work.\n\nCheck: `test -f src/missing.txt`", "--timeout", "500"
+    )
+    assert answered.returncode == 0, answered.output
     assert "--- autofix 2/2" in answered.output
     assert "STATUS: still_working" in answered.output
     assert "unbound variable" not in answered.output
@@ -942,121 +955,19 @@ def test_ask_second_ask_same_worker_refused(hd_env: HdEnv) -> None:
     """run_case ask_second_ask_same_worker_refused (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if attempt == 1:\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
-        "turn(session, 'STATUS: done')\n",
+        "on-rpc-prompt",
+        "hold_until_release()\nturn(session, 'STATUS: done')\n",
     )
-    first = ask(hd_env, "w1", "Do the work.")
+    first = hd_env.hd("ask", "w1", "Do the work.", "--timeout", "500")
+    assert first.returncode == 0, first.output
     assert "STATUS: still_working" in first.output
     assert state(hd_env, "w1.ask-start").exists()
     no_state(hd_env, "w1.ask-end")
 
     second = hd_env.hd("ask", "w1", "Do the work again.")
     assert second.returncode == 1
-    assert "previous ask is idle but unsettled" in second.output
-    assert "hd wait w1" in second.output
-    assert hd_env.prompt_calls() == 1
-    no_state(hd_env, ".admit.lock")
-
-
-def test_ask_fallback_switch_keeps_ask_state(hd_env: HdEnv) -> None:
-    """run_case ask_fallback_switch_keeps_ask_state (test_ask.sh)."""
-    (hd_env.fake / "pi-models").write_text("prov m1\nprov m2\nprov m3\n", encoding="utf-8")
-    hd_env.write_config(
-        {
-            "default": {"harness": "pi", "model": "prov/m1"},
-            "slots": {"worker": {"fallback": [{"model": "prov/m2"}]}},
-        }
-    )
-    spawn(hd_env, "w1")
-    hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "fake = Path(os.environ['FAKE_DIR'])\n"
-        "start = state_file('w1.ask-start')\n"
-        "directory = start.parent\n"
-        "if attempt == 1:\n"
-        "    (fake / 'start-original').write_text(\n"
-        "        start.read_text(encoding='utf-8'), encoding='utf-8'\n"
-        "    )\n"
-        "    turn(session, 'partial', 'error', 'overloaded')\n"
-        "elif attempt == 2:\n"
-        "    turn(session, 'partial', 'error', 'overloaded')\n"
-        "else:\n"
-        "    if (fake / 'start-original').read_text(encoding='utf-8') == start.read_text(\n"
-        "        encoding='utf-8'\n"
-        "    ):\n"
-        "        (fake / 'start-kept').touch()\n"
-        "    if (directory / 'w1.brief-validated').is_file():\n"
-        "        (fake / 'brief-kept').touch()\n"
-        "    if not (directory / 'w1.ask-end').is_file():\n"
-        "        (fake / 'ask-still-open').touch()\n"
-        "    turn(session, 'STATUS: done')\n",
-    )
-    answered = ask(hd_env, "w1", "Do the work.")
-    assert "--- fallback:" in answered.output
-    assert (hd_env.fake / "start-kept").exists()
-    assert (hd_env.fake / "brief-kept").exists()
-    assert (hd_env.fake / "ask-still-open").exists()
-    assert state(hd_env, "w1.ask-end").exists()
-
-
-def test_ask_fallback_missing_brief_keeps_ask(hd_env: HdEnv) -> None:
-    """run_case ask_fallback_missing_brief_keeps_ask (test_ask.sh)."""
-    (hd_env.fake / "pi-models").write_text("prov m1\nprov m2\n", encoding="utf-8")
-    hd_env.write_config(
-        {
-            "default": {"harness": "pi", "model": "prov/m1"},
-            "slots": {"worker": {"fallback": [{"model": "prov/m2"}]}},
-        }
-    )
-    spawned = spawn(hd_env, "w1")
-    match = re.search(r" pane=(\S+)", spawned.output)
-    assert match is not None
-    pane = match.group(1)
-    fallback_before = state(hd_env, "w1.fallback").read_text(encoding="utf-8")
-    hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "fake = Path(os.environ['FAKE_DIR'])\n"
-        "if attempt == 2:\n"
-        "    brief = state_file('w1-01.brief')\n"
-        "    (fake / 'mark-before').write_text(\n"
-        "        (brief.parent / 'w1.mark').read_text(encoding='utf-8'), encoding='utf-8'\n"
-        "    )\n"
-        "    brief.rename(fake.parent / 'brief-kept')\n"
-        "if attempt < 3:\n"
-        "    turn(session, 'partial', 'error', 'overloaded')\n"
-        "else:\n"
-        "    turn(session, 'fixed\\nSTATUS: done')\n",
-    )
-    failed = hd_env.hd("ask", "w1", "Do the work.")
-    assert failed.returncode != 0
-    assert "cannot read the fallback brief" in failed.output
-    assert "Traceback" not in failed.output
-    assert len(hd_env.calls_matching("pane", "close")) == 0
-    assert not (hd_env.fake / "panes" / pane / "closed").exists()
-    assert state(hd_env, "w1.fallback").read_text(encoding="utf-8") == fallback_before
-    assert (hd_env.fake / "mark-before").read_text(encoding="utf-8") == (
-        state(hd_env, "w1.mark").read_text(encoding="utf-8")
-    )
-    no_state(hd_env, "w1.tried")
-    assert state(hd_env, "w1.ask-start").exists()
-    no_state(hd_env, "w1.ask-end")
-    assert hd_env.prompt_calls() == 2
-
-    kept = hd_env.root / "brief-kept"
-    kept.rename(hd_env.run_dir / "w1-01.brief")
-    recovered = hd_env.hd("wait", "w1", "--timeout", "30000")
-    assert recovered.returncode == 0, recovered.output
-    assert "--- fallback: prov/m1 → prov/m2" in recovered.output
-    assert "STATUS: done" in recovered.output
-    assert len(hd_env.calls_matching("pane", "close")) == 1
-    assert hd_env.prompt_calls() == 3
-    assert state(hd_env, "w1.ask-end").exists()
+    assert "not ready for input" in second.output
+    release(hd_env, "w1")
 
 
 def test_ask_concurrent_admission_refuses_second(hd_env: HdEnv) -> None:
@@ -1064,9 +975,9 @@ def test_ask_concurrent_admission_refuses_second(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
         "    fake = Path(os.environ['FAKE_DIR'])\n"
         "    (fake / 'w1-prompt-open').touch()\n"
         "    deadline = time.monotonic() + 30\n"
@@ -1101,9 +1012,9 @@ def test_ask_concurrent_admission_accepts_finished_ask(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
         "    fake = Path(os.environ['FAKE_DIR'])\n"
         "    (fake / 'w1-prompt-open').touch()\n"
         "    deadline = time.monotonic() + 30\n"
@@ -1113,35 +1024,18 @@ def test_ask_concurrent_admission_accepts_finished_ask(hd_env: HdEnv) -> None:
         "        time.sleep(0.05)\n"
         "turn(session, 'STATUS: done')\n",
     )
-    hd_env.hook(
-        "on-agent-get",
-        "target = sys.argv[1]\n"
-        "fake = Path(os.environ['FAKE_DIR'])\n"
-        "if target.startswith('w2-') and (fake / 'hold-w2-status').exists():\n"
-        "    (fake / 'w2-at-status').touch()\n"
-        "    deadline = time.monotonic() + 30\n"
-        "    while time.monotonic() < deadline:\n"
-        "        if (fake / 'w2-go').exists():\n"
-        "            break\n"
-        "        time.sleep(0.05)\n",
-    )
-    (hd_env.fake / "hold-w2-status").touch()
-    release = hd_env.fake / "w1-prompt-release"
+    release_file = hd_env.fake / "w1-prompt-release"
     first = hd_env.popen("ask", "w1", "First work.")
-    second = hd_env.popen("ask", "w2", "Second work.")
     try:
         wait_for(hd_env.fake / "w1-prompt-open")
         assert state(hd_env, "w1.ask-start").exists()
         no_state(hd_env, "w1.ask-end")
-        wait_for(hd_env.fake / "w2-at-status")
-        no_state(hd_env, "w2.ask-start")
     finally:
-        release.touch()
+        release_file.touch()
         first_run = hd_env.collected(first)
-        (hd_env.fake / "w2-go").touch()
-        second_run = hd_env.collected(second)
     assert first_run.returncode == 0, first_run.output
     assert state(hd_env, "w1.ask-end").exists()
+    second_run = hd_env.hd("ask", "w2", "Second work.")
     assert second_run.returncode == 0, second_run.output
     assert "cannot ask worker" not in second_run.output
     assert "STATUS: done" in second_run.output
@@ -1151,15 +1045,16 @@ def test_ask_concurrent_admission_accepts_finished_ask(hd_env: HdEnv) -> None:
 
 def test_ask_dead_agent_stale_marker(hd_env: HdEnv) -> None:
     """run_case ask_dead_agent_stale_marker (test_ask.sh)."""
+    from hdlib.pi_rpc import RpcTransport
+
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
-        "if attempt == 1:\n"
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
+        "    time.sleep(2)\n"
+        "elif attempt == 1:\n"
         "    Path('tests').mkdir(exist_ok=True)\n"
         "    Path('src').mkdir(exist_ok=True)\n"
         "    Path('src/impl.txt').write_text('hello\\n', encoding='utf-8')\n"
@@ -1169,12 +1064,9 @@ def test_ask_dead_agent_stale_marker(hd_env: HdEnv) -> None:
         "    Path('outside.txt').write_text('outside\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
-    timed_out = ask(hd_env, "w1", "Do the work.")
-    assert timed_out.returncode == 0
-    dead = hd_env.agent_dir("w1")
-    import shutil
-
-    shutil.rmtree(dead)
+    timed_out = hd_env.hd("ask", "w1", "Do the work.", "--timeout", "300")
+    assert timed_out.returncode == 0, timed_out.output
+    RpcTransport().stop(hd_env.run_dir, "w1")
     no_state(hd_env, "w1.ask-end")
 
     second = ask(
@@ -1478,8 +1370,8 @@ def test_ask_claims_scout_needs_decision(hd_env: HdEnv) -> None:
     )
     spawn(hd_env, "w1", "scout")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "fake = Path(os.environ['FAKE_DIR'])\n"
         "if attempt == 1:\n"
         "    path = payload_path(target)\n"
@@ -1502,8 +1394,8 @@ def test_ask_scope_reviewer_without_scope(hd_env: HdEnv) -> None:
     """run_case ask_scope_reviewer_without_scope (test_ask.sh)."""
     spawn(hd_env, "w1", "reviewer")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/a.txt').write_text('changed\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
@@ -1518,8 +1410,8 @@ def test_ask_scope_advisor_without_scope(hd_env: HdEnv) -> None:
     configure_advisor(hd_env)
     spawn(hd_env, "adv", "advisor")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/a.txt').write_text('changed\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
@@ -1534,8 +1426,8 @@ def test_ask_autofix_scope_reviewer(hd_env: HdEnv) -> None:
     """run_case ask_autofix_scope_reviewer (test_ask.sh)."""
     spawn(hd_env, "w1", "reviewer")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/a.txt').write_text('changed\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
@@ -1547,8 +1439,8 @@ def test_ask_scope_worker_without_scope(hd_env: HdEnv) -> None:
     """run_case ask_scope_worker_without_scope (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/a.txt').write_text('changed\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
@@ -1560,8 +1452,8 @@ def test_ask_scope_scout_without_scope(hd_env: HdEnv) -> None:
     """run_case ask_scope_scout_without_scope (test_ask.sh)."""
     spawn(hd_env, "w1", "scout")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('src/a.txt').write_text('changed\\n', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
@@ -1625,12 +1517,12 @@ def test_worktree_check_and_red_environment(hd_env: HdEnv) -> None:
         + "raise SystemExit(not os.path.exists('../src/impl.txt'))"
     )
     hd_env.hook(
-        "on-prompt",
+        "on-rpc-prompt",
         f"root = Path({str(root)!r})\n"
         "(root / 'src/impl.txt').write_text('hello')\n"
         "(root / 'tests').mkdir(exist_ok=True)\n"
         "(root / 'tests/test_new.py').write_text('test')\n"
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        ""
         "turn(session, 'STATUS: done')\n",
     )
     result = hd_env.hd(
@@ -1734,8 +1626,8 @@ def test_ask_red_interrupted(hd_env: HdEnv) -> None:
     (red / "files" / "src" / "impl.txt").write_text("saved\n", encoding="utf-8")
     (hd_env.repo / "src" / "impl.txt").write_text("base\n", encoding="utf-8")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('tests').mkdir(exist_ok=True)\n"
         "Path('tests/check.sh').write_text('true\\n', encoding='utf-8')\n"
         "Path('src/seen.txt').write_text(\n"
@@ -1767,8 +1659,8 @@ def test_ask_red_error(hd_env: HdEnv) -> None:
     commit(hd_env, "src/impl.txt", message="implementation")
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "Path('tests').mkdir(exist_ok=True)\n"
         "Path('tests/check.sh').write_text('true\\n', encoding='utf-8')\n"
         "Path('src/impl.txt').unlink()\n"
@@ -1801,18 +1693,20 @@ def test_ask_no_wait_rejects_invalid_brief_before_dispatch(hd_env: HdEnv) -> Non
     no_state(hd_env, "w1.ask-start")
 
 
-def test_ask_no_wait_prompt_failure_closes_ask(hd_env: HdEnv) -> None:
+def test_ask_no_wait_prompt_failure_surfaces_on_wait(hd_env: HdEnv) -> None:
     """run_case ask_no_wait_prompt_failure_closes_ask (test_ask.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "sys.stderr.write('pane vanished\\n')\n"
-        "raise SystemExit(7)\n",
+        "on-rpc-prompt",
+        "prompt_failure('pane vanished')\n",
     )
-    failed = hd_env.hd("ask", "w1", "Q1", "--no-wait")
-    assert failed.returncode != 0
-    assert "pane vanished" in failed.output
+    asked = hd_env.hd("ask", "w1", "Q1", "--no-wait")
+    assert asked.returncode == 0, asked.output
+    assert "asked w1" in asked.output
+    waited = hd_env.hd("wait", "w1")
+    assert waited.returncode == 0, waited.output
+    assert "STATUS: local_error" in waited.output
+    assert "pane vanished" in waited.output
     assert state(hd_env, "w1.ask-end").exists()
     assert not (hd_env.run_root / "journal.jsonl").exists()
 
@@ -1958,8 +1852,8 @@ def test_ask_accepts_exact_scope_path_with_unicode_line_separator(hd_env: HdEnv)
     path = "released\u2028notes.md"
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         f"Path({path!r}).write_text('release notes', encoding='utf-8')\n"
         "turn(session, 'STATUS: done')\n",
     )
@@ -2402,21 +2296,26 @@ def test_brief_gate_r1_retry_still_seq1(hd_env: HdEnv) -> None:
 
 def test_brief_gate_respawn_clears_stale_state(hd_env: HdEnv) -> None:
     """run_case brief_gate_respawn_clears_stale_state (test_brief_gate.sh)."""
+    from hdlib.pi_rpc import RpcTransport
+
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "if target.startswith('w1-'):\n"
-        "    sys.stdout.write('timeout waiting\\n')\n"
-        "    raise SystemExit(1)\n"
-        "turn(session, 'STATUS: done')\n",
+        "on-rpc-prompt",
+        ""
+        "if target == 'w1':\n"
+        "    time.sleep(2)\n"
+        "    turn(session, 'STATUS: done')\n"
+        "else:\n"
+        "    turn(session, 'STATUS: done')\n",
     )
-    timed_out = ask(hd_env, "w1", "Do the work.")
+    timed_out = hd_env.hd("ask", "w1", "Do the work.", "--timeout", "300")
+    assert timed_out.returncode == 0, timed_out.output
     assert "STATUS: still_working" in timed_out.output
     assert state(hd_env, "w1.ask-start").exists()
     no_state(hd_env, "w1.ask-end")
 
+    RpcTransport().stop(hd_env.run_dir, "w1")
     respawned = hd_env.hd("spawn", "w1", "worker")
     assert respawned.returncode == 0, respawned.output
     assert state(hd_env, "w1.ask-end").exists()
@@ -2432,6 +2331,7 @@ def test_brief_gate_fresh_spawn_reruns_gate(hd_env: HdEnv) -> None:
     assert ask(hd_env, "w1", valid).returncode == 0
     assert state(hd_env, "w1.brief-validated").exists()
 
+    assert hd_env.hd("stop", "w1").returncode == 0
     respawned = hd_env.hd("spawn", "w1", "worker")
     assert respawned.returncode == 0, respawned.output
     follow = write_brief(hd_env, "followup.md", "Decision: (a).\n")
@@ -2572,8 +2472,8 @@ def test_review_re_review_follow_up_after_needs_decision(hd_env: HdEnv) -> None:
     review_models(hd_env)
     spawn(hd_env, "rva", "review-a")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
         "if attempt == 2:\n"
         "    turn(session, 'Need a decision.\\nSTATUS: needs_decision')\n"
@@ -2595,8 +2495,8 @@ def test_review_retry_after_needs_decision_not_blocked(hd_env: HdEnv) -> None:
     review_models(hd_env)
     spawn(hd_env, "rva", "review-a")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
         "if attempt == 1:\n"
         "    turn(session, 'Need spec clarification.\\nSTATUS: needs_decision')\n"
@@ -2628,8 +2528,8 @@ def test_review_fallback_credits_replacement_model(hd_env: HdEnv) -> None:
     )
     spawn(hd_env, "rva", "review-a")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "fake = Path(os.environ['FAKE_DIR'])\n"
         "counter = fake / 'attempt.count'\n"
         "value = int(counter.read_text(encoding='utf-8')) if counter.is_file() else 0\n"
@@ -2676,8 +2576,8 @@ def test_review_prose_status_done_with_needs_decision(hd_env: HdEnv) -> None:
     review_models(hd_env)
     spawn(hd_env, "rva", "review-a")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
         "if attempt == 1:\n"
         "    turn(session, 'I cannot emit STATUS: done until you answer.'\n"
@@ -2696,8 +2596,8 @@ def test_review_missing_output_file_not_counted(hd_env: HdEnv) -> None:
     review_models(hd_env)
     spawn(hd_env, "rva", "review-a")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt != 1:\n"
         "    write_payload(target)\n"
         "turn(session, 'No findings.\\nSTATUS: done')\n",
@@ -2738,24 +2638,23 @@ def test_errors_prompt_timeout(hd_env: HdEnv) -> None:
     """run_case errors_prompt_timeout (test_errors.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "on-rpc-prompt",
+        "time.sleep(2)\nturn(session, 'STATUS: done')\n",
     )
-    answered = ask(hd_env, "w1", "Do the work.")
+    answered = hd_env.hd("ask", "w1", "Do the work.", "--timeout", "300")
+    assert answered.returncode == 0, answered.output
     assert "STATUS: still_working" in answered.output
 
 
 def usage_hook(env: HdEnv) -> None:
     env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "turn(session, 'partial')\n"
-        "name = state_file(f'{target.rsplit(\"-\", 1)[0]}.ask-start')\n"
+        "on-rpc-prompt",
+        ""
+        "write_session_turn(session, 'partial')\n"
+        "name = state_file(f'{target}.ask-start')\n"
         "name.write_text(str(int(time.time()) - 125) + '\\n', encoding='utf-8')\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "hold_until_release()\n"
+        "settled()\n",
     )
 
 
@@ -2763,7 +2662,8 @@ def test_errors_still_working_ask_diagnostics(hd_env: HdEnv) -> None:
     """run_case errors_still_working_ask_diagnostics (test_errors.sh)."""
     spawn(hd_env, "w1")
     usage_hook(hd_env)
-    answered = ask(hd_env, "w1", "Do the work.")
+    answered = hd_env.hd("ask", "w1", "Do the work.", "--timeout", "300")
+    assert answered.returncode == 0, answered.output
     assert "STATUS: still_working" in answered.output
     assert re.search(r"ctx=3k elapsed=2m[0-9]+s", answered.output)
     lines = answered.output.splitlines()
@@ -2775,15 +2675,15 @@ def test_errors_still_working_ask_diagnostics(hd_env: HdEnv) -> None:
         "w1 has not finished; continue with: hd wait w1",
         "diagnostics",
     )
+    release(hd_env, "w1")
 
 
 def test_errors_still_working_wait_diagnostics(hd_env: HdEnv) -> None:
     """run_case errors_still_working_wait_diagnostics (test_errors.sh)."""
     spawn(hd_env, "w1")
     usage_hook(hd_env)
-    ask(hd_env, "w1", "Do the work.")
-    hd_env.hook("on-wait", "raise SystemExit(1)\n")
-    waited = hd_env.hd("wait", "w1")
+    hd_env.hd("ask", "w1", "Do the work.", "--timeout", "300")
+    waited = hd_env.hd("wait", "w1", "--timeout", "500")
     assert waited.returncode == 0, waited.output
     assert "STATUS: still_working" in waited.output
     assert re.search(r"ctx=3k elapsed=2m[0-9]+s", waited.output)
@@ -2791,6 +2691,7 @@ def test_errors_still_working_wait_diagnostics(hd_env: HdEnv) -> None:
     status = lines.index("STATUS: still_working")
     assert re.fullmatch(r"ctx=3k elapsed=2m[0-9]+s", lines[status + 1])
     assert "continue with: hd wait w1" not in waited.output
+    release(hd_env, "w1")
 
 
 def test_errors_still_working_empty_diagnostics(hd_env: HdEnv) -> None:
@@ -2798,8 +2699,7 @@ def test_errors_still_working_empty_diagnostics(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     for marker in hd_env.state_entries("w1.ask-start"):
         marker.unlink()
-    hd_env.hook("on-wait", "raise SystemExit(1)\n")
-    waited = hd_env.hd("wait", "w1")
+    waited = hd_env.hd("wait", "w1", "--timeout", "300")
     assert waited.returncode == 0, waited.output
     assert "STATUS: still_working" in waited.output
     lines = waited.output.splitlines()
@@ -2821,23 +2721,21 @@ def test_errors_blocked_status(hd_env: HdEnv) -> None:
     """run_case errors_blocked_status (test_errors.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "directory = Path(os.environ['FAKE_DIR']) / 'agents' / target\n"
-        "directory.mkdir(parents=True, exist_ok=True)\n"
-        "(directory / 'status').write_text('blocked', encoding='utf-8')\n",
+        "on-rpc-prompt",
+        "blocked_ui()\n",
     )
     answered = ask(hd_env, "w1", "Do the work.")
     assert "STATUS: blocked_ui" in answered.output
-    assert "SCREEN TAIL" in answered.output
+    assert "blocked_ui select ui1" in answered.output
+    no_state(hd_env, "w1.ask-end")
 
 
 def test_errors_provider_error_retry(hd_env: HdEnv) -> None:
     """run_case errors_provider_error_retry (test_errors.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt == 1:\n"
         "    turn(session, 'partial', 'error', 'overloaded')\n"
         "else:\n"
@@ -2853,8 +2751,7 @@ def test_errors_provider_error_twice(hd_env: HdEnv) -> None:
     """run_case errors_provider_error_twice (test_errors.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'partial', 'error', 'overloaded')\n",
     )
     answered = ask(hd_env, "w1", "Do the work.")
@@ -2876,8 +2773,8 @@ def fallback_spawn(env: HdEnv) -> None:
 
 def fallback_hook(env: HdEnv) -> None:
     env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt < 3:\n"
         "    turn(session, 'partial', 'error', 'overloaded')\n"
         "else:\n"
@@ -2897,8 +2794,8 @@ def test_errors_fallback_switch(hd_env: HdEnv) -> None:
     fallback_spawn(hd_env)
     fallback_hook(hd_env)
     fallback_ask(hd_env)
+    assert "--model prov/m2" in hd_env.start_args("w1")
     directory = hd_env.single_agent_dir()
-    assert "--model prov/m2" in (directory / "start.args").read_text(encoding="utf-8")
     prompt = (directory / "last-prompt").read_text(encoding="utf-8")
     assert "Do the work." in prompt
     assert "OUTPUT_FILE:" in prompt
@@ -2924,17 +2821,17 @@ def test_errors_fallback_dispatch_error(hd_env: HdEnv) -> None:
     """run_case errors_fallback_dispatch_error (test_errors.sh)."""
     fallback_spawn(hd_env)
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt < 3:\n"
         "    turn(session, 'partial', 'error', 'overloaded')\n"
         "else:\n"
-        "    sys.stderr.write('provider refused the request\\n')\n"
-        "    raise SystemExit(2)\n",
+        "    prompt_failure('provider refused the request')\n",
     )
     failed = hd_env.hd("ask", "w1", "Do the work.")
-    assert failed.returncode != 0
+    assert failed.returncode == 0, failed.output
     assert "STATUS: still_working" not in failed.output
+    assert "STATUS: local_error" in failed.output
     assert "provider refused the request" in failed.output
     assert hd_env.prompt_calls() == 3
 
@@ -2958,8 +2855,8 @@ def test_errors_fallback_errors_per_switch(hd_env: HdEnv) -> None:
     )
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt < 5:\n"
         "    turn(session, 'partial', 'error', 'overloaded')\n"
         "else:\n"
@@ -2986,8 +2883,8 @@ def test_errors_fallback_slot_role_changed(hd_env: HdEnv) -> None:
     )
     spawn(hd_env, "w1", "custom")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt == 2:\n"
         "    Path(os.environ['HD_CONFIG']).write_text(\n"
         '        \'{"default":{"harness":"pi","model":"prov/m1"},\'\n'
@@ -3016,8 +2913,7 @@ def test_errors_fallback_chain_exhausted(hd_env: HdEnv) -> None:
     )
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'partial', 'error', 'overloaded')\n",
     )
     answered = ask(hd_env, "w1", "Do the work.")
@@ -3031,8 +2927,7 @@ def test_errors_fallback_absent_exhausted(hd_env: HdEnv) -> None:
     """run_case errors_fallback_absent_exhausted (test_errors.sh)."""
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'partial', 'error', 'overloaded')\n",
     )
     answered = ask(hd_env, "w1", "Do the work.")
@@ -3051,9 +2946,7 @@ def test_errors_fallback_resume(hd_env: HdEnv) -> None:
     assert hd_env.hd("stop", "w1").returncode == 0
     resumed = hd_env.hd("resume", "w1")
     assert resumed.returncode == 0, resumed.output
-    assert "--model prov/m2" in (hd_env.single_agent_dir() / "start.args").read_text(
-        encoding="utf-8"
-    )
+    assert "--model prov/m2" in hd_env.start_args("w1")
 
 
 def test_errors_fallback_used_up(hd_env: HdEnv) -> None:
@@ -3062,8 +2955,7 @@ def test_errors_fallback_used_up(hd_env: HdEnv) -> None:
     fallback_hook(hd_env)
     fallback_ask(hd_env)
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
         "turn(session, 'partial', 'error', 'overloaded')\n",
     )
     answered = ask(hd_env, "w1", "Do the work again.")
@@ -3076,17 +2968,11 @@ def test_errors_fallback_keeps_out(hd_env: HdEnv) -> None:
     """run_case errors_fallback_keeps_out (test_errors.sh)."""
     fallback_spawn(hd_env)
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "fake = Path(os.environ['FAKE_DIR'])\n"
         "if attempt == 1:\n"
-        "    prompt = fake / 'agents' / target / 'last-prompt'\n"
-        "    values = [\n"
-        "        line[len('OUTPUT_FILE: '):]\n"
-        "        for line in prompt.read_text(encoding='utf-8').splitlines()\n"
-        "        if line.startswith('OUTPUT_FILE: ')\n"
-        "    ]\n"
-        "    (fake / 'out-before').write_text(values[-1], encoding='utf-8')\n"
+        "    (fake / 'out-before').write_text(payload_path(target), encoding='utf-8')\n"
         "if attempt < 3:\n"
         "    turn(session, 'partial', 'error', 'overloaded')\n"
         "else:\n"
@@ -3109,13 +2995,18 @@ def test_errors_fallback_keeps_out(hd_env: HdEnv) -> None:
 
 def waiting_hook(env: HdEnv, *, done_status: bool = True) -> None:
     env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
-        "turn(session, 'from ' + target + '\\nSTATUS: done')\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "partial_turn('from ' + target + '\\nSTATUS: done')\n"
+        "hold_until_release()\n"
+        "settled()\n",
     )
+
+
+def release(env: HdEnv, *names: str) -> None:
+    for name in names:
+        (env.fake / f"release-{name}").touch()
 
 
 def test_wait_batch_two_agents_parallel_and_delimited(hd_env: HdEnv) -> None:
@@ -3123,36 +3014,15 @@ def test_wait_batch_two_agents_parallel_and_delimited(hd_env: HdEnv) -> None:
     spawn(hd_env, "s1", "scout")
     spawn(hd_env, "s2", "scout")
     waiting_hook(hd_env)
-    assert "STATUS: still_working" in ask(hd_env, "s1", "Check file 1.").output
-    assert "STATUS: still_working" in ask(hd_env, "s2", "Check file 2.").output
-    hd_env.hook(
-        "on-wait",
-        "target = sys.argv[1]\n"
-        "trace = Path(os.environ['FAKE_DIR']) / 'wait.trace'\n"
-        "with trace.open('a', encoding='utf-8') as handle:\n"
-        "    handle.write(f'start {target}\\n')\n"
-        "deadline = time.monotonic() + 10\n"
-        "while time.monotonic() < deadline:\n"
-        "    starts = [\n"
-        "        line\n"
-        "        for line in trace.read_text(encoding='utf-8').splitlines()\n"
-        "        if line.startswith('start ')\n"
-        "    ]\n"
-        "    if len(starts) >= 2:\n"
-        "        break\n"
-        "    time.sleep(0.01)\n"
-        "with trace.open('a', encoding='utf-8') as handle:\n"
-        "    handle.write(f'end {target}\\n')\n",
-    )
+    assert "STATUS: still_working" in ask(hd_env, "s1", "Check file 1.", "--timeout", "500").output
+    assert "STATUS: still_working" in ask(hd_env, "s2", "Check file 2.", "--timeout", "500").output
+    release(hd_env, "s1", "s2")
     waited = hd_env.hd("wait", "s1", "s2", "--timeout", "30000")
     assert waited.returncode == 0, waited.output
     assert "=== s1 ===" in waited.output
     assert "=== s2 ===" in waited.output
-    assert "from s1-" in waited.output
-    assert "from s2-" in waited.output
-    trace = (hd_env.fake / "wait.trace").read_text(encoding="utf-8").splitlines()
-    assert "start s1-" in trace[0] or "start s2-" in trace[0]
-    assert "start s1-" in trace[1] or "start s2-" in trace[1]
+    assert "from s1\n" in waited.output
+    assert "from s2\n" in waited.output
     assert len((hd_env.run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()) == 2
 
 
@@ -3161,31 +3031,27 @@ def test_wait_batch_mixed_done_and_still_working(hd_env: HdEnv) -> None:
     spawn(hd_env, "s1", "scout")
     spawn(hd_env, "s2", "scout")
     waiting_hook(hd_env)
-    ask(hd_env, "s1", "Check 1.")
-    ask(hd_env, "s2", "Check 2.")
-    hd_env.hook(
-        "on-wait",
-        "target = sys.argv[1]\n"
-        "if target.startswith('s1-'):\n"
-        "    raise SystemExit(0)\n"
-        "raise SystemExit(1)\n",
-    )
-    waited = hd_env.hd("wait", "--timeout", "30000", "s1", "s2")
+    ask(hd_env, "s1", "Check 1.", "--timeout", "500")
+    ask(hd_env, "s2", "Check 2.", "--timeout", "500")
+    release(hd_env, "s1")
+    waited = hd_env.hd("wait", "--timeout", "5000", "s1", "s2")
     assert waited.returncode == 0, waited.output
     assert "=== s1 ===" in waited.output
     assert "STATUS: done" in waited.output
     assert "=== s2 ===" in waited.output
     assert "STATUS: still_working" in waited.output
+    release(hd_env, "s2")
 
 
 def test_wait_single_unchanged_no_header(hd_env: HdEnv) -> None:
     """run_case wait_single_unchanged_no_header (test_wait_batch.sh)."""
     spawn(hd_env, "s1", "scout")
     waiting_hook(hd_env)
-    ask(hd_env, "s1", "Check 1.")
+    ask(hd_env, "s1", "Check 1.", "--timeout", "500")
+    release(hd_env, "s1")
     waited = hd_env.hd("wait", "s1")
     assert waited.returncode == 0, waited.output
-    assert "from s1-" in waited.output
+    assert "from s1\n" in waited.output
     assert "=== s1 ===" not in waited.output
 
 
@@ -3219,8 +3085,9 @@ def test_wait_batch_sequential_finish(hd_env: HdEnv) -> None:
         + str(trace)
         + '"`'
     )
-    assert ask(hd_env, "s1", first).returncode == 0
-    assert ask(hd_env, "s2", second).returncode == 0
+    assert "STATUS: still_working" in ask(hd_env, "s1", first, "--timeout", "500").output
+    assert "STATUS: still_working" in ask(hd_env, "s2", second, "--timeout", "500").output
+    release(hd_env, "s1", "s2")
     waited = hd_env.hd("wait", "s1", "s2", "--timeout", "30000")
     assert waited.returncode == 0, waited.output
     assert trace.read_text(encoding="utf-8") == "start s1\nend s1\nstart s2\nend s2\n"
@@ -3230,10 +3097,8 @@ def test_wait_no_double_settle_after_ask_end(hd_env: HdEnv) -> None:
     """run_case wait_no_double_settle_after_ask_end (test_wait_batch.sh)."""
     spawn(hd_env, "s1", "worker")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "write_payload(target)\n"
-        "turn(session, 'done once\\nSTATUS: done')\n",
+        "on-rpc-prompt",
+        "write_payload(target)\nturn(session, 'done once\\nSTATUS: done')\n",
     )
     counter = hd_env.fake / "check.count"
     brief = 'Check once.\nCheck: `printf "ran\\n" >> "' + str(counter) + '"`'
@@ -3253,19 +3118,21 @@ def test_wait_batch_broken_session_preserves_error(hd_env: HdEnv) -> None:
     spawn(hd_env, "s1", "scout")
     spawn(hd_env, "s2", "scout")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(target)\n"
-        "if target.startswith('s1-'):\n"
+        "if target == 's1':\n"
         "    with open(session, 'a', encoding='utf-8') as handle:\n"
         "        handle.write('{broken json\\n')\n"
+        "    partial_turn('broken s1\\nSTATUS: done')\n"
         "else:\n"
-        "    turn(session, 'healthy s2\\nSTATUS: done')\n"
-        "sys.stdout.write('timeout waiting\\n')\n"
-        "raise SystemExit(1)\n",
+        "    partial_turn('healthy s2\\nSTATUS: done')\n"
+        "hold_until_release()\n"
+        "settled()\n",
     )
-    ask(hd_env, "s1", "Broken session.")
-    ask(hd_env, "s2", "Healthy session.")
+    ask(hd_env, "s1", "Broken session.", "--timeout", "500")
+    ask(hd_env, "s2", "Healthy session.", "--timeout", "500")
+    release(hd_env, "s1", "s2")
     waited = hd_env.hd("wait", "s1", "s2", "--timeout", "30000")
     assert waited.returncode != 0
     assert "=== s1 ===" in waited.output
@@ -3278,10 +3145,8 @@ def test_no_wait_asks_then_batch_wait(hd_env: HdEnv) -> None:
     spawn(hd_env, "s1", "sidekick")
     spawn(hd_env, "s2", "sidekick")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
-        "write_payload(target)\n"
-        "turn(session, 'from ' + target + '\\nSTATUS: done')\n",
+        "on-rpc-prompt",
+        "write_payload(target)\nturn(session, 'from ' + target + '\\nSTATUS: done')\n",
     )
     first = hd_env.hd("ask", "s1", "Q1\nCheck: `true`", "--no-wait")
     assert first.returncode == 0, first.output
@@ -3289,9 +3154,6 @@ def test_no_wait_asks_then_batch_wait(hd_env: HdEnv) -> None:
     second = hd_env.hd("ask", "s2", "Q2", "--no-wait")
     assert second.returncode == 0, second.output
     assert "asked s2" in second.output
-    for name in ("s1", "s2"):
-        args = (hd_env.agent_dir(name) / "last-prompt-args").read_text(encoding="utf-8")
-        assert args.strip() == ("--wait --until working --until blocked --timeout 5000")
     assert state(hd_env, "s1.ask-start").exists()
     no_state(hd_env, "s1.ask-end")
     assert state(hd_env, "s2.ask-start").exists()
@@ -3304,67 +3166,87 @@ def test_no_wait_asks_then_batch_wait(hd_env: HdEnv) -> None:
     assert "--- check:" not in waited.output
     sync = hd_env.hd("ask", "s2", "Q3", "--timeout", "12345")
     assert sync.returncode == 0, sync.output
-    sync_args = (hd_env.agent_dir("s2") / "last-prompt-args").read_text(encoding="utf-8")
-    assert sync_args.strip() == "--wait --timeout 12345"
     journal = hd_env.run_root / "journal.jsonl"
     assert len(journal.read_text(encoding="utf-8").splitlines()) == 3
 
 
 def test_wait_batch_sigterm_cleans_up_wait_children(hd_env: HdEnv) -> None:
-    """SIGTERM during ``hd wait`` terminates both wait children (batch wait)."""
+    """SIGTERM during ``hd wait`` exits 143 without stopping the workers."""
     spawn(hd_env, "s1", "sidekick")
     spawn(hd_env, "s2", "sidekick")
     waiting_hook(hd_env)
-    ask(hd_env, "s1", "Check 1.")
-    ask(hd_env, "s2", "Check 2.")
-    hd_env.hook(
-        "on-wait",
-        "import signal\n"
-        "target = sys.argv[1]\n"
-        "name = target.rsplit('-', 1)[0]\n"
-        "fake = Path(os.environ['FAKE_DIR'])\n"
-        "(fake / f'{name}.waiting').touch()\n"
-        "def stop(signum, frame):\n"
-        "    (fake / f'{name}.terminated').touch()\n"
-        "    raise SystemExit(143)\n"
-        "signal.signal(signal.SIGTERM, stop)\n"
-        "deadline = time.monotonic() + 30\n"
-        "while time.monotonic() < deadline:\n"
-        "    if (fake / 'wait-release').exists():\n"
-        "        break\n"
-        "    time.sleep(0.02)\n",
-    )
+    ask(hd_env, "s1", "Check 1.", "--timeout", "500")
+    ask(hd_env, "s2", "Check 2.", "--timeout", "500")
     process = hd_env.popen("wait", "s1", "s2", "--timeout", "60000")
     try:
-        wait_for(hd_env.fake / "s1.waiting")
-        wait_for(hd_env.fake / "s2.waiting")
+        time.sleep(0.5)
+        assert process.poll() is None
+        started = time.monotonic()
         process.terminate()
         gone = hd_env.collected(process)
         assert gone.returncode == 143, gone.output
-        wait_for(hd_env.fake / "s1.terminated")
-        wait_for(hd_env.fake / "s2.terminated")
+        assert time.monotonic() - started < 3.0
     finally:
-        (hd_env.fake / "wait-release").touch()
+        release(hd_env, "s1", "s2")
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=30)
+    listed = hd_env.hd("ls")
+    assert listed.returncode == 0, listed.output
+    assert "s1 sidekick" in listed.output
+    assert "s2 sidekick" in listed.output
 
 
-def test_ask_no_wait_startup_timeout_stays_failed_and_keeps_reservation(hd_env: HdEnv) -> None:
+def test_wait_any_returns_the_first_finish_and_lists_pending(hd_env: HdEnv) -> None:
+    spawn(hd_env, "s1", "scout")
+    spawn(hd_env, "s2", "scout")
+    waiting_hook(hd_env)
+    assert "STATUS: still_working" in ask(hd_env, "s1", "Check 1.", "--timeout", "500").output
+    assert "STATUS: still_working" in ask(hd_env, "s2", "Check 2.", "--timeout", "500").output
+    release(hd_env, "s2")
+    waited = hd_env.hd("wait", "--any", "s1", "s2", "--timeout", "30000")
+    assert waited.returncode == 0, waited.output
+    assert "=== s2 ===" in waited.output
+    assert "from s2\n" in waited.output
+    assert "=== s1 ===" not in waited.output
+    assert "--- still_working: s1" in waited.output
+    assert not hd_env.has_state("s1.ask-end")
+    release(hd_env, "s1")
+    waited_s1 = hd_env.hd("wait", "s1")
+    assert "from s1\n" in waited_s1.output
+    assert hd_env.prompt_calls("s1") == 1
+
+
+def test_wait_any_all_timeouts_fall_back_to_the_batch_verdict(hd_env: HdEnv) -> None:
+    spawn(hd_env, "s1", "scout")
+    spawn(hd_env, "s2", "scout")
+    waiting_hook(hd_env)
+    assert "STATUS: still_working" in ask(hd_env, "s1", "Check 1.", "--timeout", "500").output
+    assert "STATUS: still_working" in ask(hd_env, "s2", "Check 2.", "--timeout", "500").output
+    waited = hd_env.hd("wait", "--any", "s1", "s2", "--timeout", "500")
+    assert waited.returncode == 0, waited.output
+    assert "=== s1 ===" in waited.output
+    assert "=== s2 ===" in waited.output
+    assert waited.output.count("STATUS: still_working") == 2
+    assert "--- still_working:" not in waited.output
+    release(hd_env, "s1", "s2")
+
+
+def test_ask_no_wait_turn_in_flight_keeps_reservation(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     spawn(hd_env, "w2")
     hd_env.hook(
-        "on-prompt",
-        "sys.stderr.write('timeout waiting\\n')\nraise SystemExit(1)\n",
+        "on-rpc-prompt",
+        "hold_until_release()\nturn(session, 'STATUS: done')\n",
     )
-    failed = hd_env.hd("ask", "w1", "Q1", "--no-wait")
-    assert failed.returncode == 1
-    assert "timeout waiting" in failed.output
-    assert "STATUS: still_working" not in failed.output
+    asked = hd_env.hd("ask", "w1", "Q1", "--no-wait")
+    assert asked.returncode == 0, asked.output
+    assert "asked w1" in asked.output
     no_state(hd_env, "w1.ask-end")
     blocked = hd_env.hd("ask", "w2", "Q2", "--no-wait")
     assert blocked.returncode == 1
     assert "active ask" in blocked.output
+    release(hd_env, "w1")
 
 
 def test_advisor_slot_never_uses_the_review_ledger(hd_env: HdEnv) -> None:
@@ -3409,8 +3291,8 @@ def test_skeptic_slot_is_exempt_from_the_review_gate(hd_env: HdEnv) -> None:
 def test_ask_red_runs_the_custom_fast_command(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         'Path("src").mkdir(exist_ok=True)\n'
         'Path("tests").mkdir(exist_ok=True)\n'
         'Path("src/impl.txt").write_text("hello\\n", encoding="utf-8")\n'
@@ -3435,8 +3317,8 @@ def test_ask_red_runs_the_custom_fast_command(hd_env: HdEnv) -> None:
 def test_ask_red_broken_custom_command_reports_error_before_revert(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         'Path("src").mkdir(exist_ok=True)\n'
         'Path("tests").mkdir(exist_ok=True)\n'
         'Path("src/impl.txt").write_text("hello\\n", encoding="utf-8")\n'
@@ -3470,8 +3352,8 @@ def test_ask_claims_ignore_colon_after_a_location(hd_env: HdEnv) -> None:
     )
     spawn(hd_env, "s1", "scout")
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "write_payload(\n"
         "    target,\n"
         "    '- `.github/risk-tiers.yml:1-20`: `just check`\\n'\n"
@@ -3483,53 +3365,99 @@ def test_ask_claims_ignore_colon_after_a_location(hd_env: HdEnv) -> None:
     assert "--- claims: 1 cited, 0 not found" in answered.output
 
 
-def test_peek_falls_back_to_the_visible_screen(hd_env: HdEnv) -> None:
+def test_peek_returns_the_rpc_transcript(hd_env: HdEnv) -> None:
     spawn(hd_env, "w1")
-    (hd_env.fake / "recent-read-fail").write_text("1\n", encoding="utf-8")
-    (hd_env.fake / "visible-screen").write_text("LIVE\n", encoding="utf-8")
+    done_hook(hd_env)
+    ask(hd_env, "w1", "Do the work.")
     peeked = hd_env.hd("peek", "w1")
     assert peeked.returncode == 0, peeked.output
-    assert peeked.output == "LIVE\n"
+    assert "did it" in peeked.output
 
 
-def test_wait_any_returns_the_first_finish_and_lists_pending(hd_env: HdEnv) -> None:
-    spawn(hd_env, "s1", "scout")
-    spawn(hd_env, "s2", "scout")
-    waiting_hook(hd_env)
-    assert "STATUS: still_working" in ask(hd_env, "s1", "Check 1.").output
-    assert "STATUS: still_working" in ask(hd_env, "s2", "Check 2.").output
-    ready = hd_env.fake / "s2-ready"
+def test_deadline_during_check_resumes_settlement_without_redispatch(hd_env: HdEnv) -> None:
+    """Trap: end-to-end deadline during Check leaves the turn unacked/unsettled."""
+    spawn(hd_env, "w1")
+    done_hook(hd_env)
+    brief = "Do the work.\nCheck: `sleep 5; test -f src/a.txt`"
+    timed_out = hd_env.hd("ask", "w1", brief, "--timeout", "700")
+    assert timed_out.returncode == 0, timed_out.output
+    assert "STATUS: still_working" in timed_out.output
+    assert hd_env.prompt_calls("w1") == 1
+    assert hd_env.journal_entries("ask") == []
+    no_state(hd_env, "w1.ask-end")
+
+    waited = hd_env.hd("wait", "w1")
+    assert waited.returncode == 0, waited.output
+    assert "exit=0" in waited.output
+    assert hd_env.prompt_calls("w1") == 1
+    assert len(hd_env.journal_entries("ask")) == 1
+    assert state(hd_env, "w1.ask-end").exists()
+
+
+def test_worker_crash_emits_worker_exited(hd_env: HdEnv) -> None:
+    spawn(hd_env, "w1")
+    hd_env.hook("on-rpc-prompt", "crash('boom')\n")
+    answered = ask(hd_env, "w1", "Do the work.")
+    assert "STATUS: worker_exited" in answered.output
+    assert hd_env.prompt_calls("w1") == 1
+
+
+def test_aborted_turn_emits_cancelled(hd_env: HdEnv) -> None:
+    from hdlib.pi_rpc import RpcTransport
+
+    spawn(hd_env, "w1")
     hd_env.hook(
-        "on-wait",
-        "target = sys.argv[1]\n"
-        f"ready = Path({str(ready)!r})\n"
-        "if target.startswith('s2-'):\n"
-        "    ready.write_text('1\\n', encoding='utf-8')\n"
-        "    raise SystemExit(0)\n"
-        "deadline = time.monotonic() + 10\n"
-        "while time.monotonic() < deadline and not ready.exists():\n"
-        "    time.sleep(0.01)\n"
-        "raise SystemExit(1)\n",
+        "on-rpc-prompt",
+        "partial_turn('working')\nhold_until_release()\nsettled()\n",
     )
-    waited = hd_env.hd("wait", "--any", "s1", "s2", "--timeout", "30000")
+    asked = hd_env.hd("ask", "w1", "Do the work.", "--no-wait")
+    assert asked.returncode == 0, asked.output
+    RpcTransport().abort(hd_env.run_dir, "w1")
+    waited = hd_env.hd("wait", "w1")
     assert waited.returncode == 0, waited.output
-    assert "=== s2 ===" in waited.output
-    assert "from s2-" in waited.output
-    assert "=== s1 ===" not in waited.output
-    assert "--- still_working: s1" in waited.output
-    assert not hd_env.has_state("s1.ask-end")
+    assert "STATUS: cancelled" in waited.output
+    release(hd_env, "w1")
 
 
-def test_wait_any_all_timeouts_fall_back_to_the_batch_verdict(hd_env: HdEnv) -> None:
-    spawn(hd_env, "s1", "scout")
-    spawn(hd_env, "s2", "scout")
-    waiting_hook(hd_env)
-    assert "STATUS: still_working" in ask(hd_env, "s1", "Check 1.").output
-    assert "STATUS: still_working" in ask(hd_env, "s2", "Check 2.").output
-    hd_env.hook("on-wait", "raise SystemExit(1)\n")
-    waited = hd_env.hd("wait", "--any", "s1", "s2", "--timeout", "5000")
-    assert waited.returncode == 0, waited.output
-    assert "=== s1 ===" in waited.output
-    assert "=== s2 ===" in waited.output
-    assert waited.output.count("STATUS: still_working") == 2
-    assert "--- still_working:" not in waited.output
+def test_sheprd_progress_from_detached_holder_without_wait(hd_env: HdEnv) -> None:
+    bindir = hd_env.install_sheprd()
+    env = {
+        "HC_TERMINAL_ID": "t2",
+        "HERDR_WORKSPACE_ID": None,
+        "PATH": str(bindir) + os.pathsep + hd_env.env["PATH"],
+    }
+    spawned = hd_env.hd("spawn", "w1", "worker", env=env)
+    assert spawned.returncode == 0, spawned.output
+    done_hook(hd_env)
+    asked = hd_env.hd("ask", "w1", "Do the work.", "--no-wait", env=env)
+    assert asked.returncode == 0, asked.output
+
+    def busy_then_clear() -> bool:
+        argv = [call["argv"] for call in hd_env.sheprd_calls()]
+        kinds = [a[1] for a in argv if len(a) >= 2 and a[0] == "progress"]
+        if "busy" not in kinds:
+            return False
+        busy_at = kinds.index("busy")
+        return "clear" in kinds[busy_at + 1 :]
+
+    wait_until(busy_then_clear, "sheprd busy then clear from detached holder")
+    calls = hd_env.sheprd_calls()
+    busy = [call for call in calls if call["argv"][:2] == ["progress", "busy"]]
+    assert busy
+    assert busy[-1]["env"].get("HC_TERMINAL_ID") == "t2"
+
+
+def test_no_sheprd_calls_without_selector_env(hd_env: HdEnv) -> None:
+    bindir = hd_env.install_sheprd()
+    env = {
+        "HC_TERMINAL_ID": None,
+        "HERDR_WORKSPACE_ID": None,
+        "HD_SESSION": "no-progress",
+        "PATH": str(bindir) + os.pathsep + hd_env.env["PATH"],
+    }
+    spawned = hd_env.hd("spawn", "w1", "worker", env=env)
+    assert spawned.returncode == 0, spawned.output
+    done_hook(hd_env)
+    answered = hd_env.hd("ask", "w1", "Do the work.", env=env)
+    assert answered.returncode == 0, answered.output
+    assert hd_env.sheprd_calls() == []

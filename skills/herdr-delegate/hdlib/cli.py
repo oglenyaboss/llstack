@@ -11,7 +11,8 @@ from . import env as hd_env
 from . import inspect as inspector
 from . import spawn, wt
 from .errors import HdError
-from .herdr import HerdrClient, SubprocessHerdr
+from .pi_rpc import RpcTransport
+from .transport import WorkerTransport
 
 USAGE = (
     "\n".join(
@@ -41,7 +42,7 @@ USAGE = (
     + "\n"
 )
 
-CommandHandler = Callable[[Sequence[str], HerdrClient], str]
+CommandHandler = Callable[[Sequence[str], WorkerTransport], str]
 
 SPAWN_FLAGS = ("--agent", "--cwd", "--wt", "--model", "--thinking", "--session")
 RESUME_FLAGS = ("--cwd", "--model", "--thinking")
@@ -70,14 +71,14 @@ def _flags(arguments: Sequence[str], allowed: Sequence[str]) -> dict[str, str]:
     return values
 
 
-def _spawn(arguments: Sequence[str], *, client: HerdrClient) -> str:
+def _spawn(arguments: Sequence[str], *, transport: WorkerTransport) -> str:
     if len(arguments) < 2 or not arguments[0] or not arguments[1]:
         usage()
     options = _flags(arguments[2:], SPAWN_FLAGS)
     return spawn.cmd_spawn(
         arguments[0],
         arguments[1],
-        client=client,
+        transport=transport,
         agent=options.get("agent"),
         cwd=options.get("cwd"),
         worktree=options.get("wt"),
@@ -87,20 +88,20 @@ def _spawn(arguments: Sequence[str], *, client: HerdrClient) -> str:
     )
 
 
-def _resume(arguments: Sequence[str], *, client: HerdrClient) -> str:
+def _resume(arguments: Sequence[str], *, transport: WorkerTransport) -> str:
     if not arguments or not arguments[0]:
         usage()
     options = _flags(arguments[1:], RESUME_FLAGS)
     return spawn.cmd_resume(
         arguments[0],
-        client=client,
+        transport=transport,
         cwd=options.get("cwd"),
         model=options.get("model"),
         thinking=options.get("thinking"),
     )
 
 
-def _peek(arguments: Sequence[str], *, client: HerdrClient) -> str:
+def _peek(arguments: Sequence[str], *, transport: WorkerTransport) -> str:
     if not arguments or not arguments[0]:
         usage()
     lines = 40
@@ -108,7 +109,7 @@ def _peek(arguments: Sequence[str], *, client: HerdrClient) -> str:
         if not arguments[1].isdigit():
             usage()
         lines = int(arguments[1])
-    return inspector.cmd_peek(arguments[0], lines, client=client)
+    return inspector.cmd_peek(arguments[0], lines, transport=transport)
 
 
 def _validate(arguments: Sequence[str]) -> None:
@@ -127,7 +128,7 @@ def _validate(arguments: Sequence[str]) -> None:
 def dispatch(
     argv: Sequence[str],
     *,
-    client: HerdrClient,
+    transport: WorkerTransport,
     ask: CommandHandler,
     wait: CommandHandler,
 ) -> str | subprocess.CompletedProcess[bytes]:
@@ -140,7 +141,7 @@ def dispatch(
             usage()
         sub, rest = arguments[0], arguments[1:]
         if sub == "ls" and not rest:
-            return wt.cmd_ls(client=client)
+            return wt.cmd_ls(transport=transport)
         if sub == "create" and rest and rest[0] and not rest[0].startswith("--"):
             flags = list(rest[1:])
             no_setup = "--no-setup" in flags
@@ -170,29 +171,29 @@ def dispatch(
                 rest[0],
                 force="--force" in flags,
                 delete_branch="--delete-branch" in flags,
-                client=client,
+                transport=transport,
             )
         usage()
     if command == "spawn":
-        return _spawn(arguments, client=client)
+        return _spawn(arguments, transport=transport)
     if command == "ask":
-        return ask(arguments, client)
+        return ask(arguments, transport)
     if command == "wait":
-        return wait(arguments, client)
+        return wait(arguments, transport)
     if command == "result":
-        return inspector.print_result(_one(arguments), client=client)
+        return inspector.print_result(_one(arguments), transport=transport)
     if command == "diff":
         if not arguments or not arguments[0]:
             usage()
         return inspector.cmd_diff(arguments[0], *arguments[1:])
     if command == "peek":
-        return _peek(arguments, client=client)
+        return _peek(arguments, transport=transport)
     if command == "ls":
-        return inspector.cmd_ls(client=client)
+        return inspector.cmd_ls(transport=transport)
     if command == "stop":
-        return spawn.cmd_stop(_one(arguments), client=client)
+        return spawn.cmd_stop(_one(arguments), transport=transport)
     if command == "resume":
-        return _resume(arguments, client=client)
+        return _resume(arguments, transport=transport)
     if command == "note":
         if len(arguments) < 2 or not arguments[0] or not arguments[1]:
             usage()
@@ -207,7 +208,7 @@ def dispatch(
 def main(
     argv: Sequence[str] | None = None,
     *,
-    client: HerdrClient | None = None,
+    transport: WorkerTransport | None = None,
     ask: CommandHandler | None = None,
     wait: CommandHandler | None = None,
 ) -> None:
@@ -224,18 +225,15 @@ def main(
                 ask = ask_module.cmd_ask
             if wait is None:
                 wait = wait_module.cmd_wait
-        active_client = SubprocessHerdr() if client is None else client
-        if client is None:
-            hd_env.require_herdr_env()
-            pane = hd_env.pane_id()
-            if not hd_env.in_own_pane(pane, active_client):
-                raise HdError(
-                    f"HERDR_PANE_ID={pane} is not this process's pane:"
-                    " run hd from the pane that owns its agents"
-                )
+        active_transport = RpcTransport() if transport is None else transport
+        if arguments and arguments[0] == "wt":
+            if len(arguments) > 1 and arguments[1] in ("create", "setup", "rm", "ls"):
+                hd_env.session_dir_name()
+        elif arguments:
+            hd_env.run_dir()
         output = dispatch(
             arguments,
-            client=active_client,
+            transport=active_transport,
             ask=ask,
             wait=wait,
         )
