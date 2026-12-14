@@ -208,7 +208,7 @@ class SheprdProgressSink:
     def _load_entries(self, state_path: Path) -> dict[str, dict[str, Any]]:
         try:
             text = state_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except (FileNotFoundError, UnicodeDecodeError):
             return {}
         try:
             data: Any = json.loads(text)
@@ -288,10 +288,7 @@ class SheprdProgressSink:
                         "ctx": status.ctx,
                         "started_at": started_at,
                     }
-                skip_key = key if status is not None and status.state in ACTIVE_STATES else None
                 for other_key in list(entries.keys()):
-                    if other_key == skip_key:
-                        continue
                     entry = entries[other_key]
                     try:
                         liveness = self._probe_fn(

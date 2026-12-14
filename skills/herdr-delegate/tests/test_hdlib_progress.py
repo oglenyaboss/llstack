@@ -700,9 +700,14 @@ def test_concurrent_final_clears_under_hung_sheprd_commit_all(
         starter.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
     assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 3
 
-    fake_sheprd.set_config(clear_sleep_s=5.0, clear_sleep_calls=999)
+    fake_sheprd.set_config(
+        busy_sleep_s=5.0,
+        busy_sleep_calls=999,
+        clear_sleep_s=5.0,
+        clear_sleep_calls=999,
+    )
     fake_sheprd.clear_calls()
-    sink = SheprdProgressSink(run_root, probe_fn=alive_probe, timeout_s=0.3)
+    sink = SheprdProgressSink(run_root, probe_fn=alive_probe, timeout_s=0.5, lock_timeout_s=0.35)
     errors: list[BaseException] = []
 
     def clear(run_dir: Path) -> None:
@@ -711,15 +716,29 @@ def test_concurrent_final_clears_under_hung_sheprd_commit_all(
         except BaseException as error:  # noqa: B036 - captured for assertion below
             errors.append(error)
 
-    threads = [threading.Thread(target=clear, args=(run_dir,)) for run_dir in run_dirs]
-    for thread in threads:
+    first = threading.Thread(target=clear, args=(run_dirs[0],))
+    first.start()
+    deadline = time.monotonic() + 2.0
+    while not fake_sheprd.calls() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert fake_sheprd.calls()
+
+    others = [threading.Thread(target=clear, args=(run_dir,)) for run_dir in run_dirs[1:]]
+    for thread in others:
         thread.start()
-    for thread in threads:
+    commit_deadline = time.monotonic() + 0.3
+    while (
+        workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))
+        and time.monotonic() < commit_deadline
+    ):
+        time.sleep(0.01)
+    assert workers_of(state_for_workspace(run_root, TARGET_A.workspace_key)) == {}
+
+    for thread in (first, *others):
         thread.join(timeout=10.0)
-    assert all(not thread.is_alive() for thread in threads)
+    assert all(not thread.is_alive() for thread in (first, *others))
     assert errors == []
     assert workers_of(state_for_workspace(run_root, TARGET_A.workspace_key)) == {}
-    assert "clear" in actions_for(fake_sheprd.calls(), "llstack")
 
 
 @pytest.mark.parametrize(
@@ -756,6 +775,51 @@ def test_unknown_refresh_probes_own_entry(
     assert actions_for(fake_sheprd.calls(), "llstack") == expected_actions
     workers = workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))
     assert len(workers) == expected_workers
+
+
+def test_working_refresh_prunes_own_entry_when_probe_dead(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    probe_state: list[transport.Liveness] = ["alive"]
+
+    def probe(_entry_run_dir: Path, _name: str) -> transport.Liveness:
+        return probe_state[0]
+
+    sink = make_sink(run_root, probe_fn=probe)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working"))
+    probe_state[0] = "dead"
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working"))
+    assert actions_for(fake_sheprd.calls(), "llstack") == ["busy", "clear"]
+    assert workers_of(state_for_workspace(run_root, TARGET_A.workspace_key)) == {}
+
+
+def test_transient_state_read_oserror_does_not_clear_active_worker(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working"))
+    assert actions_for(fake_sheprd.calls(), "llstack") == ["busy"]
+
+    original_read_text = Path.read_text
+    calls = {"state_reads": 0}
+
+    def flaky_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "state.json":
+            calls["state_reads"] += 1
+            if calls["state_reads"] == 2:
+                raise OSError("simulated EIO")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working", tool="edit"))
+    assert actions_for(fake_sheprd.calls(), "llstack") == ["busy"]
+    assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 1
 
 
 def test_detached_pipe_child_does_not_extend_timeout(
