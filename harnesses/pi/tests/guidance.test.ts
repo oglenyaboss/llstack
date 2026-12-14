@@ -19,7 +19,7 @@ const makePayload = () => ({
 	],
 });
 const cases = [
-	{ name: "astra", extension: astraGuidance, matching: ["gpt-6.2-astra", "gpt-6.2-astra-pro"], nonMatching: ["gpt-6.3-astra", "gpt-6.2-sol"] },
+	{ name: "astra", extension: astraGuidance, matching: ["gpt-6.2-astra", "gpt-6.2-astra-pro"], nonMatching: ["gpt-6.4-astra", "gpt-6.2-sol"] },
 	{ name: "sol", extension: solGuidance, matching: ["gpt-6.2-sol"], nonMatching: ["gpt-6.3-astra", "gpt-6.2-astra"] },
 ];
 describe("guidance extensions", () => {
@@ -62,4 +62,50 @@ describe("guidance extensions", () => {
 			});
 		}
 	}
+	test("astra gpt-6.3-astra sets GUIDANCE_63, strips concise rule, leaves verbosity low", () => {
+		const emit = emitFor(astraGuidance);
+		const guidance62Sections: Record<string, string> = {};
+		emit("before_agent_start", { systemPromptOptions: { sections: guidance62Sections } }, ctx("gpt-6.2-astra"));
+		expect(guidance62Sections.working_style).toContain("Write as a senior colleague");
+		const sections: Record<string, string> = { other_section: "keep-other" };
+		emit("before_agent_start", { systemPromptOptions: { sections } }, ctx("gpt-6.3-astra"));
+		expect(sections.working_style).toContain("User intent beats skill ceremony");
+		expect(sections.working_style).not.toBe(guidance62Sections.working_style);
+		expect(sections.other_section).toBe("keep-other");
+		const payload = makePayload();
+		const original = structuredClone(payload);
+		const result = emit("before_provider_request", { payload }, ctx("gpt-6.3-astra")) as ReturnType<typeof makePayload>;
+		expect(result.text.verbosity).toBe("low");
+		expect(result.input[0]?.content).toBe("Keep system rule");
+		expect(result.input[1]?.content).toBe("Keep developer rule");
+		expect(result.input[2]).toEqual(original.input[2]);
+		expect(payload).toEqual(original);
+	});
+	test("astra switching 6.2 to 6.3 to non-matching updates and clears working_style", () => {
+		const emit = emitFor(astraGuidance);
+		const sections: Record<string, string> = { other_section: "keep-other" };
+		const event = { systemPromptOptions: { sections } };
+		emit("before_agent_start", event, ctx("gpt-6.2-astra"));
+		const guidance62 = sections.working_style;
+		expect(guidance62).toContain("Write as a senior colleague");
+		emit("before_agent_start", event, ctx("gpt-6.3-astra"));
+		const guidance63 = sections.working_style;
+		expect(guidance63).toContain("User intent beats skill ceremony");
+		expect(guidance63).not.toBe(guidance62);
+		emit("before_agent_start", event, ctx("gpt-6.2-sol"));
+		expect(sections.working_style).toBeUndefined();
+		expect(sections.other_section).toBe("keep-other");
+		emit("before_agent_start", event, ctx("gpt-6.3-astra"));
+		expect(sections.working_style).toBe(guidance63);
+		emit("before_agent_start", event, ctx("gpt-6.4-astra"));
+		expect(sections.working_style).toBeUndefined();
+		sections.working_style = "foreign guidance";
+		emit("before_agent_start", event, ctx("gpt-6.2-sol"));
+		expect(sections.working_style).toBe("foreign guidance");
+		expect(sections.other_section).toBe("keep-other");
+		const payload = makePayload();
+		const original = structuredClone(payload);
+		expect(emit("before_provider_request", { payload }, ctx("gpt-6.4-astra"))).toBeUndefined();
+		expect(payload).toEqual(original);
+	});
 });
