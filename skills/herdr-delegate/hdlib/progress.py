@@ -422,10 +422,12 @@ class SheprdProgressSink:
         *,
         timeout_s: float | None = None,
         lock_timeout_s: float | None = None,
+        deadline: float | None = None,
     ) -> None:
         self._run_root = Path(run_root)
         self._probe_fn = probe_fn
         self._timeout_s = timeout_s
+        self._deadline = deadline
         if lock_timeout_s is not None:
             self._lock_timeout_s = lock_timeout_s
         elif timeout_s is None:
@@ -433,22 +435,27 @@ class SheprdProgressSink:
         else:
             self._lock_timeout_s = max(1.0, timeout_s + 1.0)
 
+    def _lock_budget(self) -> float:
+        if self._deadline is None:
+            return self._lock_timeout_s
+        rem = self._deadline - time.monotonic()
+        if rem <= 0.02:
+            raise HdError("progress deadline exceeded")
+        return min(self._lock_timeout_s, rem)
+
     def _workspace_dir(self, target: ProgressTarget) -> Path:
         return self._run_root / "_progress" / _workspace_digest(target.workspace_key)
 
-    def _load_state(
-        self, state_path: Path
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
-        try:
-            text = state_path.read_text(encoding="utf-8")
-        except (FileNotFoundError, UnicodeDecodeError):
-            return {}, None
+    @staticmethod
+    def _parse_state_text(
+        text: str,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str | None]:
         try:
             data: Any = json.loads(text)
         except ValueError:
-            return {}, None
+            return {}, None, None
         if not isinstance(data, dict):
-            return {}, None
+            return {}, None, None
         entries: dict[str, dict[str, Any]] = {}
         workers = data.get("workers")
         if isinstance(workers, dict):
@@ -466,10 +473,53 @@ class SheprdProgressSink:
                 "action": terminal_raw["action"],
                 "label": label_raw if isinstance(label_raw, str) else None,
             }
-        return entries, terminal
+        imported_raw: Any = data.get("imported_selector_digest")
+        imported = imported_raw if isinstance(imported_raw, str) else None
+        return entries, terminal, imported
+
+    def _load_state(
+        self, state_path: Path
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str | None]:
+        try:
+            text = state_path.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            return {}, None, None
+        return self._parse_state_text(text)
+
+    def _load_imported_selector_digest(self, state_path: Path) -> str | None:
+        try:
+            _entries, _terminal, imported = self._load_state(state_path)
+        except OSError:
+            return None
+        return imported
+
+    @staticmethod
+    def _selector_file_digest(selector_state_path: Path) -> str | None:
+        try:
+            data = selector_state_path.read_bytes()
+        except OSError:
+            return None
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _migrated_to_from_bytes(data_bytes: bytes) -> str | None:
+        try:
+            text = data_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        try:
+            data: Any = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        migrated: Any = data.get("migrated_to")
+        if isinstance(migrated, str) and migrated.startswith("sheprd:"):
+            return migrated
+        return None
 
     def _load_entries(self, state_path: Path) -> dict[str, dict[str, Any]]:
-        entries, _terminal = self._load_state(state_path)
+        entries, _terminal, _imported = self._load_state(state_path)
         return entries
 
     def _selector_migrated_to(self, selector_state_path: Path) -> str | None:
@@ -494,12 +544,14 @@ class SheprdProgressSink:
         state_path: Path,
         entries: dict[str, dict[str, Any]],
         terminal: dict[str, Any] | None = None,
+        imported_selector_digest: str | None = None,
     ) -> None:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "workspace_key": target.workspace_key,
             "workers": entries,
             "terminal": terminal,
+            "imported_selector_digest": imported_selector_digest,
         }
         tmp_path = state_path.with_name(f".state.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
@@ -569,6 +621,14 @@ class SheprdProgressSink:
     def _deliver(
         self, workspace_dir: Path, target: ProgressTarget, action: str, label: str | None
     ) -> None:
+        effective_timeout_s: float | None = self._timeout_s
+        if self._deadline is not None:
+            rem = self._deadline - time.monotonic()
+            if rem <= 0.02:
+                return
+            effective_timeout_s = rem / 1.5
+            if self._timeout_s is not None:
+                effective_timeout_s = min(self._timeout_s, effective_timeout_s)
         delivered_path = workspace_dir / "delivered.json"
         delivered = self._load_delivered(delivered_path)
         at_raw: Any = delivered.get("at")
@@ -582,7 +642,7 @@ class SheprdProgressSink:
         args = ["sheprd", "progress", action]
         if label is not None:
             args += ["--label", label]
-        result = _run_sheprd(args, target.env_var, target.value, self._timeout_s)
+        result = _run_sheprd(args, target.env_var, target.value, effective_timeout_s)
         if result is None:
             return
         returncode, _stdout = result
@@ -669,7 +729,7 @@ class SheprdProgressSink:
                 with ExitStack() as stack:
                     for lock_path in ordered_lock_paths:
                         stack.enter_context(
-                            _locked(lock_path, "progress lock busy", self._lock_timeout_s)
+                            _locked(lock_path, "progress lock busy", self._lock_budget())
                         )
                     if effective_target.workspace_key.startswith("selector:"):
                         upgraded = self._effective_target(target)
@@ -691,14 +751,46 @@ class SheprdProgressSink:
                     if retry:
                         completed = False
                     else:
-                        entries, existing_terminal = self._load_state(state_path)
+                        entries, existing_terminal, existing_imported = self._load_state(state_path)
+                        next_imported_digest = existing_imported
                         had_selector_file = (
                             selector_dir != workspace_dir and selector_state_path.is_file()
                         )
+                        selector_migrated_already = False
                         if had_selector_file:
-                            selector_entries = self._load_entries(selector_state_path)
-                            for entry_key, selector_entry in selector_entries.items():
-                                entries.setdefault(entry_key, selector_entry)
+                            try:
+                                selector_bytes = selector_state_path.read_bytes()
+                            except OSError:
+                                selector_bytes = None
+                            if selector_bytes is None:
+                                had_selector_file = False
+                            else:
+                                selector_migrated_already = (
+                                    self._migrated_to_from_bytes(selector_bytes) is not None
+                                )
+                                if not selector_migrated_already:
+                                    selector_digest = hashlib.sha256(selector_bytes).hexdigest()
+                                    if selector_digest != existing_imported:
+                                        try:
+                                            selector_text = selector_bytes.decode("utf-8")
+                                        except UnicodeDecodeError:
+                                            selector_text = ""
+                                        (
+                                            selector_entries,
+                                            selector_terminal,
+                                            _selector_imported,
+                                        ) = self._parse_state_text(selector_text)
+                                        for (
+                                            entry_key,
+                                            selector_entry,
+                                        ) in selector_entries.items():
+                                            entries.setdefault(entry_key, selector_entry)
+                                        if (
+                                            existing_terminal is None
+                                            and selector_terminal is not None
+                                        ):
+                                            existing_terminal = selector_terminal
+                                        next_imported_digest = selector_digest
                         key = _worker_key(run_dir, name)
                         existing = entries.get(key)
                         had_entry = existing is not None
@@ -797,13 +889,20 @@ class SheprdProgressSink:
                                 terminal = existing_terminal
                         else:
                             terminal = existing_terminal
-                        self._persist_entries(effective_target, state_path, entries, terminal)
-                        if had_selector_file:
-                            self._write_selector_migrated(
-                                selector_target,
-                                selector_state_path,
-                                effective_target.workspace_key,
-                            )
+                        self._persist_entries(
+                            effective_target,
+                            state_path,
+                            entries,
+                            terminal,
+                            next_imported_digest,
+                        )
+                        if had_selector_file and not selector_migrated_already:
+                            with contextlib.suppress(OSError):
+                                self._write_selector_migrated(
+                                    selector_target,
+                                    selector_state_path,
+                                    effective_target.workspace_key,
+                                )
                         completed = True
             except HdError:
                 return
@@ -814,18 +913,25 @@ class SheprdProgressSink:
         if not completed:
             return
         for _delivery_attempt in range(3):
-            delivery_lock_path = workspace_dir / ".delivery.flock"
             selector_target = self._selector_target(effective_target)
             selector_dir = self._workspace_dir(selector_target)
             selector_state_path = selector_dir / "state.json"
+            delivery_lock_paths = [workspace_dir / ".delivery.flock"]
+            if selector_dir != workspace_dir:
+                delivery_lock_paths.append(selector_dir / ".delivery.flock")
+            ordered_delivery_lock_paths = sorted(delivery_lock_paths, key=lambda path: str(path))
             switched = False
             try:
-                with _locked(delivery_lock_path, "progress lock busy", self._lock_timeout_s):
+                with ExitStack() as delivery_stack:
+                    for delivery_lock_path in ordered_delivery_lock_paths:
+                        delivery_stack.enter_context(
+                            _locked(delivery_lock_path, "progress lock busy", self._lock_budget())
+                        )
                     if effective_target.workspace_key.startswith("selector:"):
                         with _locked(
                             workspace_dir / ".progress.flock",
                             "progress lock busy",
-                            self._lock_timeout_s,
+                            self._lock_budget(),
                         ):
                             upgraded = self._effective_target(target)
                             migrated_to = (
@@ -837,7 +943,20 @@ class SheprdProgressSink:
                             if migrated_to is not None:
                                 canonical_key = migrated_to
                             elif upgraded.workspace_key.startswith("sheprd:"):
-                                canonical_key = upgraded.workspace_key
+                                canonical_target = ProgressTarget(
+                                    target.env_var, target.value, upgraded.workspace_key
+                                )
+                                canonical_state_path = (
+                                    self._workspace_dir(canonical_target) / "state.json"
+                                )
+                                imported = self._load_imported_selector_digest(canonical_state_path)
+                                current_digest = self._selector_file_digest(selector_state_path)
+                                if (
+                                    imported is not None
+                                    and current_digest is not None
+                                    and imported == current_digest
+                                ):
+                                    canonical_key = upgraded.workspace_key
                             if canonical_key is not None:
                                 effective_target = ProgressTarget(
                                     target.env_var, target.value, canonical_key
@@ -846,7 +965,11 @@ class SheprdProgressSink:
                                 state_path = workspace_dir / "state.json"
                                 switched = True
                             else:
-                                current_entries, current_terminal = self._load_state(state_path)
+                                (
+                                    current_entries,
+                                    current_terminal,
+                                    _current_imported,
+                                ) = self._load_state(state_path)
                         if not switched:
                             action, label = self._delivery_decision(
                                 current_entries, current_terminal
@@ -856,9 +979,13 @@ class SheprdProgressSink:
                         with _locked(
                             workspace_dir / ".progress.flock",
                             "progress lock busy",
-                            self._lock_timeout_s,
+                            self._lock_budget(),
                         ):
-                            current_entries, current_terminal = self._load_state(state_path)
+                            (
+                                current_entries,
+                                current_terminal,
+                                _current_imported,
+                            ) = self._load_state(state_path)
                         action, label = self._delivery_decision(current_entries, current_terminal)
                         self._deliver(workspace_dir, effective_target, action, label)
             except HdError:
@@ -884,6 +1011,7 @@ def report_phase(
     probe_fn: Callable[[Path, str], Liveness] | None = None,
     timeout_s: float | None = None,
     lock_timeout_s: float | None = None,
+    deadline: float | None = None,
 ) -> None:
     if target is None:
         return
@@ -893,6 +1021,7 @@ def report_phase(
             probe_fn=probe_fn or _unknown_probe,
             timeout_s=timeout_s,
             lock_timeout_s=lock_timeout_s,
+            deadline=deadline,
         )
         sink.set_phase(target, Path(run_dir), name, phase, owner=owner)
     except Exception:
@@ -910,6 +1039,7 @@ def report_outcome(
     probe_fn: Callable[[Path, str], Liveness] | None = None,
     timeout_s: float | None = None,
     lock_timeout_s: float | None = None,
+    deadline: float | None = None,
 ) -> None:
     if target is None:
         return
@@ -919,6 +1049,7 @@ def report_outcome(
             probe_fn=probe_fn or _unknown_probe,
             timeout_s=timeout_s,
             lock_timeout_s=lock_timeout_s,
+            deadline=deadline,
         )
         sink.finish_worker(target, Path(run_dir), name, outcome, owner=owner)
     except Exception:

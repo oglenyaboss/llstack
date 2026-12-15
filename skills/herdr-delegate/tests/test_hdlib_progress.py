@@ -1443,3 +1443,156 @@ def test_review_f6_failed_holder_delivery_retries_terminal(
     fake_sheprd.clear_calls()
     sink.finish_worker(TARGET_A, run_dir, "w1", "ok", owner="holder")
     assert progress_argv(fake_sheprd.calls()) == [["progress", "done", "--label", "w1 · ok"]]
+
+
+def test_review_r1_cache_only_does_not_redirect_selector_delivery(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "r1-root"
+    run1 = tmp_path / "r1-run1"
+    run1.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink = make_sink(run_root)
+    original_locked = locks._locked
+    paused = [False]
+
+    @contextmanager
+    def pause(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        if lock_path.name == ".delivery.flock" and not paused[0]:
+            paused[0] = True
+            monkeypatch.setattr(progress, "_locked", original_locked)
+            progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+        with original_locked(lock_path, *args, **kwargs) as locked:
+            yield locked
+
+    monkeypatch.setattr(progress, "_locked", pause)
+    sink.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+    argv = progress_argv(fake_sheprd.calls())
+    assert argv == [["progress", "busy", "--label", "w1 · bash"]]
+    assert ["progress", "clear"] not in argv
+
+
+def test_review_r2_canonical_delivery_serializes_after_inflight_selector(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "r2-root"
+    run1 = tmp_path / "r2-run1"
+    run2 = tmp_path / "r2-run2"
+    run1.mkdir()
+    run2.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink = make_sink(run_root)
+    original_deliver = sink._deliver
+    in_flight = threading.Event()
+    release = threading.Event()
+    deliver_calls = [0]
+
+    def delayed_deliver(*args: Any, **kwargs: Any) -> None:
+        deliver_calls[0] += 1
+        if deliver_calls[0] == 1:
+            in_flight.set()
+            release.wait(timeout=5)
+        original_deliver(*args, **kwargs)
+
+    monkeypatch.setattr(sink, "_deliver", delayed_deliver)
+    errors: list[BaseException] = []
+
+    def refresh_w1() -> None:
+        try:
+            sink.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+        except BaseException as error:  # noqa: B036 - captured for assertion below
+            errors.append(error)
+
+    def refresh_w2() -> None:
+        try:
+            sink.refresh(TARGET_A, run2, "w2", make_status("w2", tool="bash"))
+        except BaseException as error:  # noqa: B036 - captured for assertion below
+            errors.append(error)
+
+    w1_thread = threading.Thread(target=refresh_w1)
+    w1_thread.start()
+    assert in_flight.wait(timeout=5)
+    progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+    w2_thread = threading.Thread(target=refresh_w2)
+    w2_thread.start()
+    merge_deadline = time.monotonic() + 2.0
+    merged = False
+    while time.monotonic() < merge_deadline:
+        try:
+            names = {
+                str(entry.get("name"))
+                for entry in workers_of(
+                    state_for_workspace(run_root, TARGET_A.workspace_key)
+                ).values()
+                if isinstance(entry, dict)
+            }
+        except AssertionError:
+            names = set()
+        if names == {"w1", "w2"}:
+            merged = True
+            break
+        time.sleep(0.01)
+    assert merged
+    time.sleep(0.1)
+    assert progress_argv(fake_sheprd.calls()) == []
+    release.set()
+    w1_thread.join(timeout=10)
+    w2_thread.join(timeout=10)
+    assert not w1_thread.is_alive()
+    assert not w2_thread.is_alive()
+    assert errors == []
+    assert progress_argv(fake_sheprd.calls()) == [
+        ["progress", "busy", "--label", "w1 · bash"],
+        ["progress", "busy", "--label", "2× w1:bash, w2:bash"],
+    ]
+
+
+def test_review_r3_migration_preserves_pending_terminal_retry(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "r3-root"
+    run1 = tmp_path / "r3-run1"
+    run1.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink = make_sink(run_root)
+    sink.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_code=5)
+    sink.finish_worker(selector_target, run1, "w1", "ok")
+    fake_sheprd.set_config(exit_code=0)
+    fake_sheprd.clear_calls()
+    progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+    sink.finish_worker(selector_target, run1, "w1", "ok")
+    argv = progress_argv(fake_sheprd.calls())
+    assert argv == [["progress", "done", "--label", "w1 · ok"]]
+    assert ["progress", "clear"] not in argv
+
+
+def test_review_r4_failed_marker_write_does_not_resurrect_worker(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "r4-root"
+    run_dir = tmp_path / "r4-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink.refresh(selector_target, run_dir, "w1", make_status("w1", tool="bash"))
+    progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+    original_write = sink._write_selector_migrated
+
+    def failing_write(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sink, "_write_selector_migrated", failing_write)
+    sink.finish_worker(TARGET_A, run_dir, "w1", "fail", owner="gate")
+    monkeypatch.setattr(sink, "_write_selector_migrated", original_write)
+    sink.refresh(TARGET_A, run_dir, "w2", make_status("w2", tool="bash"))
+    argv = progress_argv(fake_sheprd.calls())
+    assert ["progress", "failed", "--label", "w1 · fail"] in argv
+    assert ["progress", "busy", "--label", "2× w1:bash, w2:bash"] not in argv
+    canonical = state_for_workspace(run_root, TARGET_A.workspace_key)
+    names = {
+        str(entry.get("name"))
+        for entry in workers_of(canonical).values()
+        if isinstance(entry, dict)
+    }
+    assert names == {"w2"}

@@ -284,14 +284,8 @@ def _prompt_turn(name: str, message: str, transport: WorkerTransport) -> int:
 def _report_phase(
     name: str, phase: str, transport: WorkerTransport, deadline: float | None = None
 ) -> None:
-    timeout_s: float | None = None
-    lock_timeout_s: float | None = None
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.02:
-            return
-        timeout_s = max(0.02, remaining * 0.45)
-        lock_timeout_s = max(0.02, remaining * 0.35)
+    if deadline is not None and deadline - time.monotonic() <= 0.02:
+        return
     try:
         run_dir = environment.run_dir()
         target = progress.resolve_cached_progress_target(
@@ -309,8 +303,7 @@ def _report_phase(
                 phase,
                 owner="gate",
                 probe_fn=transport.probe,
-                timeout_s=timeout_s,
-                lock_timeout_s=lock_timeout_s,
+                deadline=deadline,
             )
     except Exception:
         return
@@ -319,14 +312,8 @@ def _report_phase(
 def _report_outcome(
     name: str, outcome: str, transport: WorkerTransport, deadline: float | None = None
 ) -> None:
-    timeout_s: float | None = None
-    lock_timeout_s: float | None = None
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.02:
-            return
-        timeout_s = max(0.02, remaining * 0.45)
-        lock_timeout_s = max(0.02, remaining * 0.35)
+    if deadline is not None and deadline - time.monotonic() <= 0.02:
+        return
     try:
         run_dir = environment.run_dir()
         target = progress.resolve_cached_progress_target(
@@ -344,8 +331,7 @@ def _report_outcome(
                 outcome,
                 owner="gate",
                 probe_fn=transport.probe,
-                timeout_s=timeout_s,
-                lock_timeout_s=lock_timeout_s,
+                deadline=deadline,
             )
     except Exception:
         return

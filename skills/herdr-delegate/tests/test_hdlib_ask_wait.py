@@ -2422,3 +2422,66 @@ def test_review_f5_settle_cancelled_bounds_progress_by_deadline(
     elapsed = time.monotonic() - started
     assert result == ask.Settlement("STATUS: cancelled", True)
     assert elapsed < 0.25
+
+
+def test_review_r5_contended_locks_share_single_ask_deadline(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    import hdlib.progress as progress_module
+
+    setup_agent(paths, fake)
+    progress_module._write_selector_cache(
+        paths.run_root, "HERDR_WORKSPACE_ID", "w1", "sheprd:Local:llstack"
+    )
+    original_locked = locks._locked
+
+    @contextmanager
+    def contend(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        ready = threading.Event()
+
+        def hold() -> None:
+            with original_locked(lock_path, "progress lock busy", 5.0):
+                ready.set()
+                time.sleep(0.052)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        ready.wait(timeout=2)
+        try:
+            with original_locked(lock_path, *args, **kwargs) as locked:
+                yield locked
+        finally:
+            holder.join(timeout=2)
+
+    monkeypatch.setattr(progress_module, "_locked", contend)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+
+    def slow_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Any = None,
+    ) -> tuple[int, str]:
+        if timeout_s is not None:
+            time.sleep(timeout_s)
+        return 0, ""
+
+    monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
+    started = time.monotonic()
+    result = ask.settle_ask("w1", 200, transport=client_of(fake), turn=turn)
+    elapsed = time.monotonic() - started
+    assert result == ask.Settlement("STATUS: cancelled", True)
+    assert elapsed < 0.28
