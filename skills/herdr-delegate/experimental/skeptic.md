@@ -18,7 +18,7 @@ hd spawn sk-x skeptic                 # slot with "role": "reviewer", e.g. "harn
 hd ask sk-x @skeptic.md
 ```
 
-The skeptic runs headless as a `pi --mode rpc` worker; if `hd ask` returns `STATUS: blocked_ui`, the turn is paused on an interactive dialog — do not re-submit the brief, and ask the user before cancelling or stopping it. Strong reasoning models are slow: keep working while it runs. Verify each finding like a reviewer's (open its file:line), fix confirmed ones through the Loop, and `hd note sk-x` every false alarm.
+The skeptic runs headless as a `pi --mode rpc` worker; if `hd ask` returns `STATUS: blocked_ui`, the turn is paused on an interactive dialog — do not re-submit the brief, and ask the user before cancelling or stopping it. Strong reasoning models are slow: keep working while it runs. Verify each finding like a reviewer's (open its file:line), fix confirmed ones through the Loop, and `hd note sk-x` only recurring or systemic false-alarm patterns.
 
 ## Status
 

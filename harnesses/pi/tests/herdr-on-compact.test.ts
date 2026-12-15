@@ -70,6 +70,7 @@ function install(deps: Record<string, unknown>) {
 	const env = requested ? scrubbedEnv(requested) : { HERDR_ENV: "1" };
 	createHerdrOnCompactExtension({
 		readSkill: () => SKILL,
+		getGitBranch: () => "",
 		...deps,
 		env,
 	})(api as never);
@@ -144,6 +145,41 @@ describe("herdr-on-compact", () => {
 		expect(api.sent.length).toBe(1);
 		const content = api.sent[0]?.message.content as string;
 		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:\n\n")).toBe(true);
+		expect(content.endsWith(SKILL)).toBe(true);
+	});
+
+	test("R1 non-empty git branch is injected before the skill block", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER, getGitBranch: () => "feat/demo" });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).toContain("Branch: feat/demo");
+		expect(content.indexOf("Branch: feat/demo")).toBeLessThan(content.indexOf(`\n\n${SKILL}`));
+		expect(content).toBe(`herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\nBranch: feat/demo\n\n${SKILL}`);
+	});
+
+	test("R1 empty git branch preserves the legacy format without a Branch line", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER, getGitBranch: () => "" });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).not.toContain("Branch:");
+		expect(content).toBe(`herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`);
+	});
+
+	test("R1 throwing getGitBranch falls back to roster and skill without throwing", () => {
+		const api = install({
+			env: { HC_TERMINAL_ID: "t2" },
+			runHdLs: () => ROSTER,
+			getGitBranch: () => {
+				throw new Error("git failed");
+			},
+		});
+		expect(() => api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]))).not.toThrow();
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).not.toContain("Branch:");
+		expect(content).toContain(ROSTER);
 		expect(content.endsWith(SKILL)).toBe(true);
 	});
 

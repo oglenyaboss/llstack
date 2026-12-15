@@ -17,6 +17,7 @@ export interface HerdrOnCompactDeps {
 	skillDir?: string | null;
 	runHdLs?: (skillDir: string) => string;
 	readSkill?: (skillDir: string) => string;
+	getGitBranch?: (cwd: string) => string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -405,6 +406,20 @@ function defaultRunHdLs(skillDir: string): string {
 	}
 }
 
+function defaultGetGitBranch(cwd: string): string {
+	try {
+		const output = execFileSync("git", ["branch", "--show-current"], {
+			cwd,
+			timeout: 1000,
+			stdio: ["ignore", "pipe", "ignore"],
+			encoding: "utf8",
+		});
+		return typeof output === "string" ? output.trim() : String(output ?? "").trim();
+	} catch {
+		return "";
+	}
+}
+
 function defaultReadSkill(skillDir: string): string {
 	try {
 		return readFileSync(join(skillDir, "SKILL.md"), "utf8");
@@ -481,8 +496,10 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 				const roster = safely(() => (deps.runHdLs ?? defaultRunHdLs)(skillDir), "").trim();
 				if (!roster && !isLeadSession(getSessionEntries(ctx))) return null;
 				const skill = safely(() => (deps.readSkill ?? defaultReadSkill)(skillDir), "");
-				if (!skill.trim()) return roster ? `${ROSTER_HEADER}\n${roster}` : null;
-				return roster ? `${ROSTER_HEADER}\n${roster}\n\n${skill}` : `${IDLE_HEADER}\n\n${skill}`;
+				const branch = safely(() => (deps.getGitBranch ?? defaultGetGitBranch)(ctx.cwd ?? process.cwd()), "").trim();
+				const branchLine = branch ? `\nBranch: ${branch}` : "";
+				if (!skill.trim()) return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}` : null;
+				return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}\n\n${skill}` : `${IDLE_HEADER}${branchLine}\n\n${skill}`;
 			} catch {
 				return null;
 			}

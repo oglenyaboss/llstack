@@ -42,7 +42,7 @@ Complex logic goes to a worker when Traps and Acceptance cover its edge cases; y
    - writer: the `--- check` block under SUMMARY shows exit=0 and the expected output, `--- red` (when present) shows a non-zero exit, the `--- scope` block shows 0 outside Scope, and you read `hd diff <name>` (exactly what this ask changed) against the brief: every R has its hunk, every Acceptance case its passing test unchanged from the brief, every hunk in scope, every called API exists, every assumption is one you would make; read every new or changed test file in full, not a truncated prefix, and confirm each Acceptance `input → expected` literal assertion is present unchanged from the brief;
    - scout or reviewer: read the `OUTPUT_FILE`, confirm `--- claims` shows 0 not found and 0 found in repo, and open the `inferred:` claims your decision rests on;
    - researcher: read the `OUTPUT_FILE` before synthesizing an answer, and open the source for any decision-critical claim that is not direct with high confidence.
-   Then record the **lesson**: for each `failed`, brief that contradicted the code, diff you rejected, or correction you sent, run `hd note <name> "<root cause in one line>"` — only for recurring or systemic causes (brief gap, model pattern, check/lint gap, tooling bug), not one-off PR domain details.
+   Then record the **lesson**: run `hd note <name> "<root cause in one line>"` only when a failure repeats or reveals a systemic brief, lint, harness, or model-behavior gap; skip one-off PR/domain fixes.
 6. **Stop.** `hd stop` one-shot agents once accepted. Use context size from `hd ls` to choose a fresh agent for the next brief. Let the current brief finish; if a context limit actually prevents progress, hand off the evidence and all unfinished requirements to a fresh agent. `hd resume <name>` brings a stopped agent back with its context, model, and cwd, for a follow-up on the same task; for Pi, `hd resume <name>` keeps Pi's original cwd (`pi --session` pins it, so `--cwd` cannot change it).
 
 `hd` appends one line per finished ask to `~/.cache/herdr-delegate/journal.jsonl`: status, check exit, Scope, changed and outside-Scope files, brief and payload paths, plus `model_s` (seconds in model turns) and `gates_s` (seconds in gates). Your `hd note` lessons land there too; read the journal for recurring causes before changing how you brief. When a gate, harness, tool, or rule gets in your way on the lead side, run `hd friction "<what got in the way>"`: it records a `friction` event without an agent name, so it works before any agent is spawned. `hd ask` also appends an `event: "rejected"` line for each policy pre-gate refusal (`readonly_check`, `worker_brief`, `tree_exclusivity`, `review_gate`, `designer_worktree`, `designer_brief`, `ui_critic_brief`) with the reason; operational aborts such as lock contention, a blocked UI, or prompt failures are not rejections.
@@ -125,7 +125,7 @@ The harness, model and thinking come from the [config file](#configuration); `PI
 
 ## Configuration
 
-`hd spawn <name> <slot>` takes the harness, model and thinking from a slot in `${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json`, or the file `HD_CONFIG` names:
+`hd spawn <name> <slot>` takes the harness, model and thinking from a slot in `${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.json`, or the file `HD_CONFIG` names. Do not fabricate temporary `HD_CONFIG` files in `/tmp` to swap models; use `--model` only when the owner names a model, or update `~/.config/hd/config.json` with owner consent:
 
 ```json
 {
@@ -142,13 +142,14 @@ The harness, model and thinking come from the [config file](#configuration); `PI
                   "fallback": []},
     "ui-worker": {"role": "worker", "harness": "pi", "model": "<model>",
                   "fallback": []},
-    "skeptic": {"role": "reviewer", "harness": "pi", "model": "<model>"}
+    "skeptic": {"role": "reviewer", "harness": "pi", "model": "<model>",
+                 "fallback": []}
   },
   "providers": {"provA": {"pi_extension": "~/path/to/provA-extension.ts"}}
 }
 ```
 
-- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `designer` and `ui-critic` are likewise not built in and are pi-only: `hd spawn <name> designer` (or `ui-critic`) refuses an unconfigured slot, a slot-local `model` is required (a strong `<model>` written explicitly in the slot — inheriting `default.model` is refused), and no fallback chain is allowed (`"fallback": []`). A settled-IA UI task instead uses a named strong slot such as `ui-worker` with `"role": "worker"` and `"fallback": []` under the normal worker gates. `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
+- A slot holds `role`, `harness`, `model`, `thinking`, `pi_extensions`, `fallback` and optional `disallowed_models`; a field the slot leaves out comes from `default`. `role` defaults to the slot's name, so the slots `sidekick`, `worker`, `scout`, `reviewer` and `researcher` exist without an entry. `advisor` is not built in: `hd spawn <name> advisor` refuses an unconfigured slot rather than inheriting a cheap default model; configure it with `"role": "advisor"`, a strong model, and `"fallback": []` (otherwise it inherits `default.fallback`). `designer` and `ui-critic` are likewise not built in and are pi-only: `hd spawn <name> designer` (or `ui-critic`) refuses an unconfigured slot, a slot-local `model` is required (a strong `<model>` written explicitly in the slot — inheriting `default.model` is refused), and no fallback chain is allowed (`"fallback": []`). A settled-IA UI task instead uses a named strong slot such as `ui-worker` with `"role": "worker"` and `"fallback": []` under the normal worker gates. Strong reviewer/skeptic slots (e.g. `review-a`, `skeptic`) should likewise set `"fallback": []` so provider errors do not silently downgrade to `default.fallback`. `disallowed_models` blocks `--model` overrides (or inherited defaults) to listed models unless the slot itself explicitly configures that model.
 - `model` is pi's exact ID from `pi --list-models`; `thinking` is pi's thinking level.
 - `pi_extensions` load into every pi agent of the slot; `providers.<id>.pi_extension` loads when a pi model of the slot, or of its fallback, belongs to provider `<id>`. A researcher on pi needs a web-search extension here. An `advisor` needs none: it finds external facts through a researcher's payload and reaches `context7` through `tool_search`.
 - `fallback` lists replacements, each overriding `harness`, `model` or `thinking`. When a provider error survives the one retry, `hd` stops that worker, starts the same name on the next replacement with a fresh session, sends the brief again, and prints `--- fallback: <model> → <model>: <error>`. The agent stays on the replacement; a new spawn starts from the slot's own model.
@@ -162,4 +163,4 @@ just check
 uv run pytest -n auto
 ```
 
-The suite runs `hd` against a fake `herdr` in `tests/pyfake/`, with its own cache dir and git repository per case. It needs no Herdr, no model, and no network.
+The suite runs `hd` against fake pi and sheprd shims in `tests/pyfake/`, with its own cache dir and git repository per case. It needs no Herdr, no model, and no network.
