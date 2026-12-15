@@ -684,3 +684,93 @@ def test_coalesced_fast_turn_finish_publishes_done(
     finally:
         release_clear.set()
         holder._stop_sink_thread()
+
+
+class _BlockingSink:
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.calls: list[str] = []
+
+    def _wait(self, label: str) -> None:
+        self.started.set()
+        self.release.wait(timeout=5.0)
+        self.calls.append(label)
+
+    def refresh(
+        self,
+        target: ProgressTarget | None,
+        run_dir: Path,
+        name: str,
+        status: WorkerStatus | None,
+    ) -> None:
+        self._wait("refresh")
+
+    def clear_worker(self, target: ProgressTarget | None, run_dir: Path, name: str) -> None:
+        self._wait("clear")
+
+    def finish_worker(
+        self, target: ProgressTarget | None, run_dir: Path, name: str, outcome: str
+    ) -> None:
+        self._wait(f"finish:{outcome}")
+
+
+def _make_paused_holder(run_dir: Path) -> tuple[pi_rpc._Holder, _BlockingSink]:
+    sink = _BlockingSink()
+    holder = _make_holder(run_dir, None)
+    holder._sink = cast(Any, sink)
+    holder._schedule_sink_refresh(holder._status_snapshot(state="starting"))
+    assert sink.started.wait(timeout=2.0)
+    return holder, sink
+
+
+def test_holder_prompt_tool_event_during_send_not_clobbered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder, sink = _make_paused_holder(tmp_path / "run")
+
+    def fake_send(payload: Mapping[str, Any]) -> None:
+        holder._on_pi_event({"type": "tool_execution_start", "toolName": "read"})
+
+    monkeypatch.setattr(holder, "_send_pi", fake_send)
+    try:
+        response = holder._op_prompt("go")
+        assert response == {"ok": True, "turn_id": 1}
+        pending = holder._sink_pending
+        assert pending is not None
+        kind, payload = pending
+        assert kind == "refresh"
+        assert cast(WorkerStatus, payload).tool == "read"
+    finally:
+        sink.release.set()
+        holder._stop_sink_thread()
+
+
+def test_holder_prompt_settled_during_send_not_clobbered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder, sink = _make_paused_holder(tmp_path / "run")
+
+    def fake_send(payload: Mapping[str, Any]) -> None:
+        holder._on_pi_event({"type": "agent_settled"})
+
+    monkeypatch.setattr(holder, "_send_pi", fake_send)
+    try:
+        response = holder._op_prompt("go")
+        assert response == {"ok": True, "turn_id": 1}
+        assert holder._sink_pending == ("finish", ("done", 1))
+    finally:
+        sink.release.set()
+        holder._stop_sink_thread()
+
+
+def test_holder_stale_sink_seq_dropped_after_newer_finish(tmp_path: Path) -> None:
+    holder, sink = _make_paused_holder(tmp_path / "run")
+    try:
+        holder._schedule_sink_finish("done", 1, seq=2)
+        stale = holder._status_snapshot(state="working", tool=None, _use_tool_arg=True)
+        holder._schedule_sink_refresh(stale, seq=1)
+        assert holder._sink_pending == ("finish", ("done", 1))
+    finally:
+        sink.release.set()
+        holder._stop_sink_thread()

@@ -2170,6 +2170,8 @@ class _Holder:
         self._launch: WorkerLaunch | None = None
         self._sink_cond = threading.Condition()
         self._sink_pending: tuple[str, Any] | None = None
+        self._sink_seq: int = 0
+        self._sink_last_seq: int = 0
         self._sink_thread: threading.Thread | None = None
         self._sink_stopped = False
         self._sink_active_kind: str | None = None
@@ -2306,10 +2308,18 @@ class _Holder:
         except Exception:
             self._append_log_text("progress finish failed\n")
 
-    def _schedule_sink(self, kind: str, payload: Any) -> None:
+    def _next_sink_seq_locked(self) -> int:
+        self._sink_seq += 1
+        return self._sink_seq
+
+    def _schedule_sink(self, kind: str, payload: Any, seq: int | None = None) -> None:
         if self._sink is None:
             return
         with self._sink_cond:
+            if seq is not None:
+                if seq < self._sink_last_seq:
+                    return
+                self._sink_last_seq = seq
             if self._sink_stopped:
                 return
             self._sink_pending = (kind, payload)
@@ -2319,14 +2329,16 @@ class _Holder:
                 thread.start()
             self._sink_cond.notify()
 
-    def _schedule_sink_refresh(self, status: WorkerStatus) -> None:
-        self._schedule_sink("refresh", status)
+    def _schedule_sink_refresh(self, status: WorkerStatus, seq: int | None = None) -> None:
+        self._schedule_sink("refresh", status, seq=seq)
 
-    def _schedule_sink_finish(self, status: str, turn_id: int | None = None) -> None:
-        self._schedule_sink("finish", (status, turn_id))
+    def _schedule_sink_finish(
+        self, status: str, turn_id: int | None = None, seq: int | None = None
+    ) -> None:
+        self._schedule_sink("finish", (status, turn_id), seq=seq)
 
-    def _schedule_clear_sink(self) -> None:
-        self._schedule_sink("clear", None)
+    def _schedule_clear_sink(self, seq: int | None = None) -> None:
+        self._schedule_sink("clear", None, seq=seq)
 
     def _sink_loop(self) -> None:
         while True:
@@ -2644,7 +2656,6 @@ class _Holder:
             cmd_id = f"cmd-{self._cmd_seq}"
             self._current_prompt_cmd_id = cmd_id
             self._pending[cmd_id] = "prompt"
-            snapshot = self._status_snapshot(state="working", tool=None, _use_tool_arg=True)
         try:
             self._send_pi({"type": "prompt", "id": cmd_id, "message": text})
         except (OSError, HdError) as error:
@@ -2660,7 +2671,14 @@ class _Holder:
             self._meta["dispatched_turn_id"] = turn_id
             self._meta["dispatched_request_id"] = request_id
             self._write_meta_locked()
-        self._schedule_sink_refresh(snapshot)
+        snapshot: WorkerStatus | None = None
+        seq: int | None = None
+        with self._cond:
+            if self._current_turn_id == turn_id:
+                snapshot = self._status_snapshot()
+                seq = self._next_sink_seq_locked()
+        if snapshot is not None:
+            self._schedule_sink_refresh(snapshot, seq=seq)
         return {"ok": True, "turn_id": turn_id}
 
     def _op_wait(self, turn_id: int, timeout_s: float) -> dict[str, Any]:
@@ -2890,6 +2908,7 @@ class _Holder:
         sink_status: WorkerStatus | None = None
         sink_finish_status: str | None = None
         sink_finish_turn_id: int | None = None
+        sink_seq: int | None = None
         with self._cond:
             if self._current_turn_id is None:
                 return
@@ -3059,10 +3078,12 @@ class _Holder:
             else:
                 self._cond.notify_all()
                 return
+            if sink_finish_status is not None or sink_status is not None:
+                sink_seq = self._next_sink_seq_locked()
         if sink_finish_status is not None:
-            self._schedule_sink_finish(sink_finish_status, sink_finish_turn_id)
+            self._schedule_sink_finish(sink_finish_status, sink_finish_turn_id, seq=sink_seq)
         elif sink_status is not None:
-            self._schedule_sink_refresh(sink_status)
+            self._schedule_sink_refresh(sink_status, seq=sink_seq)
 
     def _tool_name_from(self, payload: Mapping[str, Any]) -> str:
         for key in ("toolName", "tool_name", "name", "tool"):
@@ -3114,10 +3135,13 @@ class _Holder:
 
     def _finish_turn(self, status: str, text: str, error: str | None) -> TurnResult | None:
         result: TurnResult | None = None
+        sink_seq: int | None = None
         with self._cond:
             result = self._finish_turn_locked(status, text, error)
+            if result is not None:
+                sink_seq = self._next_sink_seq_locked()
         if result is not None:
-            self._schedule_sink_finish(status, result.turn_id)
+            self._schedule_sink_finish(status, result.turn_id, seq=sink_seq)
         return result
 
     def _on_pi_response(self, payload: dict[str, Any]) -> None:
@@ -3135,6 +3159,7 @@ class _Holder:
         success_value = payload.get("success")
         sink_finish_status: str | None = None
         sink_finish_turn_id: int | None = None
+        sink_seq: int | None = None
         with self._cond:
             if self._current_turn_id is None or self._current_prompt_cmd_id != command_id:
                 return
@@ -3155,8 +3180,10 @@ class _Holder:
                     if result2 is not None:
                         sink_finish_status = "done"
                         sink_finish_turn_id = result2.turn_id
+            if sink_finish_status is not None:
+                sink_seq = self._next_sink_seq_locked()
         if sink_finish_status is not None:
-            self._schedule_sink_finish(sink_finish_status, sink_finish_turn_id)
+            self._schedule_sink_finish(sink_finish_status, sink_finish_turn_id, seq=sink_seq)
 
     def run(self) -> int:
         launch: WorkerLaunch
