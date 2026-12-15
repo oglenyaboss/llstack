@@ -62,7 +62,7 @@ describe("guidance extensions", () => {
 			});
 		}
 	}
-	test("astra gpt-6.3-astra sets GUIDANCE_63, strips concise rule, leaves verbosity low", () => {
+	test("astra gpt-6.3-astra sets GUIDANCE_63, leaves concise rule and verbosity unchanged", () => {
 		const emit = emitFor(astraGuidance);
 		const guidance62Sections: Record<string, string> = {};
 		emit("before_agent_start", { systemPromptOptions: { sections: guidance62Sections } }, ctx("gpt-6.2-astra"));
@@ -70,15 +70,18 @@ describe("guidance extensions", () => {
 		const sections: Record<string, string> = { other_section: "keep-other" };
 		emit("before_agent_start", { systemPromptOptions: { sections } }, ctx("gpt-6.3-astra"));
 		expect(sections.working_style).toContain("User intent beats skill ceremony");
+		expect(sections.working_style).toContain("evaluate the feedback on its merits");
+		expect(sections.working_style).toContain("check with the user before substituting a different result");
+		expect(sections.working_style).toContain("leaving out internal deliberations");
 		expect(sections.working_style).not.toBe(guidance62Sections.working_style);
 		expect(sections.other_section).toBe("keep-other");
 		const payload = makePayload();
 		const original = structuredClone(payload);
-		const result = emit("before_provider_request", { payload }, ctx("gpt-6.3-astra")) as ReturnType<typeof makePayload>;
-		expect(result.text.verbosity).toBe("low");
-		expect(result.input[0]?.content).toBe("Keep system rule");
-		expect(result.input[1]?.content).toBe("Keep developer rule");
-		expect(result.input[2]).toEqual(original.input[2]);
+		expect(emit("before_provider_request", { payload }, ctx("gpt-6.3-astra"))).toBeUndefined();
+		expect(payload.text.verbosity).toBe("low");
+		expect(payload.input[0]?.content).toBe("- Be concise in your responses\nKeep system rule");
+		expect(payload.input[1]?.content).toBe("- Be concise in your responses\nKeep developer rule");
+		expect(payload.input[2]).toEqual(original.input[2]);
 		expect(payload).toEqual(original);
 	});
 	test("astra switching 6.2 to 6.3 to non-matching updates and clears working_style", () => {

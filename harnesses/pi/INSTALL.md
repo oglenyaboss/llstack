@@ -35,7 +35,7 @@ Link the chosen extensions from `<llstack dir>/harnesses/pi/extensions/` into `$
 
 | Extension | What it does |
 | --- | --- |
-| `astra-guidance.ts` | GPT-6.2 Astra (colleague-style writing, removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`) and GPT-6.3 Astra (concise anti-over-verification/task-completion working_style rules, removes pi's `Be concise` line, leaves `text.verbosity` unchanged without modifying it) |
+| `astra-guidance.ts` | GPT-6.2 Astra (colleague-style writing, removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`) and GPT-6.3 Astra (independent-judgment/task-completion `working_style`: user intent over skill ceremony, proportional verification, building vs activating, concise replies without internal deliberations; leaves pi's `Be concise` line and `text.verbosity` unchanged) |
 | `sol-guidance.ts` | GPT Sol prompt rules: removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`, suppresses unsolicited "what I didn't touch" disclaimers and invented blockers while keeping real obstacle disclosure |
 | `herdr-on-compact.ts` | In Herdr lead sessions, re-injects the delegation protocol (`SKILL.md`) and the live `hd ls` roster after native or draft compactions; no-op in worker panes and outside `HERDR_ENV=1` |
 
