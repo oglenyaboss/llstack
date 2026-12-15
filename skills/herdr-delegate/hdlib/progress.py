@@ -43,6 +43,44 @@ MAX_LABEL_LEN = 24
 
 DeliveryOutcome = Literal["delivered", "rejected", "abandoned"]
 
+_ACTIVE_SINK = threading.local()
+
+
+def _turn_tuple(value: Any) -> tuple[int, int] | None:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        gen_value, turn_value = value
+        if isinstance(gen_value, int) and isinstance(turn_value, int):
+            return (gen_value, turn_value)
+    return None
+
+
+def _entry_turn(entry: dict[str, Any] | None) -> tuple[int, int] | None:
+    if entry is None:
+        return None
+    generation = entry.get("generation")
+    turn_id = entry.get("turn_id")
+    if isinstance(generation, int) and isinstance(turn_id, int):
+        return (generation, turn_id)
+    return None
+
+
+def _read_worker_turn_watermark(run_dir: Path, name: str) -> tuple[int, int] | None:
+    try:
+        data: Any = json.loads((Path(run_dir) / f"{name}.meta.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    generation_value: Any = data.get("generation")
+    generation = generation_value if isinstance(generation_value, int) else 0
+    current_value: Any = data.get("current_turn_id")
+    if isinstance(current_value, int) and current_value > 0:
+        return (generation, current_value)
+    next_value: Any = data.get("next_turn_id")
+    if isinstance(next_value, int) and next_value > 1:
+        return (generation, next_value - 1)
+    return None
+
 
 def _clean_env(
     env_var: str,
@@ -86,26 +124,17 @@ def _run_sheprd(
     timeout_s: float | None = None,
     base: Mapping[str, str] | None = None,
 ) -> tuple[int, str, str] | None:
+    sink: Any = getattr(_ACTIVE_SINK, "sink", None)
+    if sink is not None and sink._is_cancelled():
+        return None
     env = _clean_env(env_var, value, base)
     executable = _sheprd_command(env)
     if executable is None:
         return None
     cap_s = REMOTE_SHIM_TIMEOUT_S if _is_remote_shim(executable) else DEFAULT_TIMEOUT_S
     effective_timeout_s = cap_s if timeout_s is None else max(0.0, min(timeout_s, cap_s))
-    try:
-        process = subprocess.Popen(
-            [executable, *args[1:]],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
-    except OSError:
-        return None
-    try:
-        stdout, stderr = process.communicate(timeout=effective_timeout_s)
-    except subprocess.TimeoutExpired:
-        grace_s = min(1.5, effective_timeout_s * 0.5)
+
+    def _kill_and_reap(grace_s: float) -> None:
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
@@ -123,13 +152,51 @@ def _run_sheprd(
                 process.wait(timeout=0.5)
         except OSError:
             pass
+
+    def _close_streams() -> None:
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 with contextlib.suppress(OSError, ValueError):
                     stream.close()
-        return None
+
+    try:
+        process = subprocess.Popen(
+            [executable, *args[1:]],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
     except OSError:
         return None
+    cancelled_at_start = False
+    if sink is not None:
+        cancelled_at_start = bool(sink._register_process(process))
+    if cancelled_at_start:
+        _kill_and_reap(0.3)
+        if sink is not None:
+            sink._unregister_process(process)
+        _close_streams()
+        return None
+    try:
+        stdout, stderr = process.communicate(timeout=effective_timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_and_reap(min(1.5, effective_timeout_s * 0.5))
+        if sink is not None:
+            sink._unregister_process(process)
+        _close_streams()
+        return None
+    except OSError:
+        if sink is not None:
+            sink._unregister_process(process)
+        _close_streams()
+        return None
+    if sink is not None:
+        was_cancelled = bool(sink._process_was_cancelled(process)) or bool(sink._is_cancelled())
+        sink._unregister_process(process)
+        if was_cancelled:
+            _close_streams()
+            return None
     return (
         process.returncode,
         stdout.decode("utf-8", errors="replace"),
@@ -331,7 +398,7 @@ def _sanitize_entry(raw: Any) -> dict[str, Any] | None:
     started_at = raw.get("started_at")
     owner = raw.get("owner")
     phase = raw.get("phase")
-    return {
+    entry: dict[str, Any] = {
         "run_dir": run_dir,
         "name": name,
         "tool": tool if isinstance(tool, str) else None,
@@ -341,6 +408,12 @@ def _sanitize_entry(raw: Any) -> dict[str, Any] | None:
         "owner": owner if owner in ("holder", "gate") else "holder",
         "phase": phase if isinstance(phase, str) and phase else None,
     }
+    generation_value = raw.get("generation")
+    turn_value = raw.get("turn_id")
+    if isinstance(generation_value, int) and isinstance(turn_value, int):
+        entry["generation"] = generation_value
+        entry["turn_id"] = turn_value
+    return entry
 
 
 def _ordered_entries(entries: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -443,6 +516,56 @@ class SheprdProgressSink:
             self._lock_timeout_s = REMOTE_SHIM_TIMEOUT_S + 2.0
         else:
             self._lock_timeout_s = max(1.0, timeout_s + 1.0)
+        self._cancel_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_processes: set[subprocess.Popen[bytes]] = set()
+        self._cancelled_pids: set[int] = set()
+
+    def _is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def _register_process(self, process: subprocess.Popen[bytes]) -> bool:
+        with self._active_lock:
+            self._active_processes.add(process)
+            return self._cancel_event.is_set() or process.pid in self._cancelled_pids
+
+    def _unregister_process(self, process: subprocess.Popen[bytes]) -> None:
+        with self._active_lock:
+            self._active_processes.discard(process)
+
+    def _process_was_cancelled(self, process: subprocess.Popen[bytes]) -> bool:
+        with self._active_lock:
+            return process.pid in self._cancelled_pids
+
+    def cancel_in_flight(self) -> None:
+        with self._active_lock:
+            processes = list(self._active_processes)
+            for process in processes:
+                self._cancelled_pids.add(process.pid)
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    process.terminate()
+            except Exception:
+                continue
+            try:
+                process.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    with contextlib.suppress(OSError, ValueError):
+                        process.kill()
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=0.2)
+            except Exception:
+                pass
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        self.cancel_in_flight()
 
     def _lock_budget(self) -> float:
         if self._deadline is None:
@@ -458,13 +581,15 @@ class SheprdProgressSink:
     @staticmethod
     def _parse_state_text(
         text: str,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str | None]:
+    ) -> tuple[
+        dict[str, dict[str, Any]], dict[str, Any] | None, str | None, dict[str, tuple[int, int]]
+    ]:
         try:
             data: Any = json.loads(text)
         except ValueError:
-            return {}, None, None
+            return {}, None, None, {}
         if not isinstance(data, dict):
-            return {}, None, None
+            return {}, None, None, {}
         entries: dict[str, dict[str, Any]] = {}
         workers = data.get("workers")
         if isinstance(workers, dict):
@@ -484,20 +609,31 @@ class SheprdProgressSink:
             }
         imported_raw: Any = data.get("imported_selector_digest")
         imported = imported_raw if isinstance(imported_raw, str) else None
-        return entries, terminal, imported
+        completed_turns: dict[str, tuple[int, int]] = {}
+        completed_raw: Any = data.get("completed_turns")
+        if isinstance(completed_raw, dict):
+            for completed_key, completed_value in completed_raw.items():
+                if not isinstance(completed_key, str):
+                    continue
+                parsed_completed = _turn_tuple(completed_value)
+                if parsed_completed is not None:
+                    completed_turns[completed_key] = parsed_completed
+        return entries, terminal, imported, completed_turns
 
     def _load_state(
         self, state_path: Path
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str | None]:
+    ) -> tuple[
+        dict[str, dict[str, Any]], dict[str, Any] | None, str | None, dict[str, tuple[int, int]]
+    ]:
         try:
             text = state_path.read_text(encoding="utf-8")
         except (FileNotFoundError, UnicodeDecodeError):
-            return {}, None, None
+            return {}, None, None, {}
         return self._parse_state_text(text)
 
     def _load_imported_selector_digest(self, state_path: Path) -> str | None:
         try:
-            _entries, _terminal, imported = self._load_state(state_path)
+            _entries, _terminal, imported, _completed = self._load_state(state_path)
         except OSError:
             return None
         return imported
@@ -528,7 +664,7 @@ class SheprdProgressSink:
         return None
 
     def _load_entries(self, state_path: Path) -> dict[str, dict[str, Any]]:
-        entries, _terminal, _imported = self._load_state(state_path)
+        entries, _terminal, _imported, _completed = self._load_state(state_path)
         return entries
 
     def _selector_migrated_to(self, selector_state_path: Path) -> str | None:
@@ -554,13 +690,21 @@ class SheprdProgressSink:
         entries: dict[str, dict[str, Any]],
         terminal: dict[str, Any] | None = None,
         imported_selector_digest: str | None = None,
+        completed_turns: Mapping[str, tuple[int, int] | list[int]] | None = None,
     ) -> None:
         state_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized_completed: dict[str, list[int]] = {}
+        if completed_turns:
+            for completed_key, completed_value in completed_turns.items():
+                parsed_completed = _turn_tuple(completed_value)
+                if parsed_completed is not None:
+                    serialized_completed[completed_key] = [parsed_completed[0], parsed_completed[1]]
         payload: dict[str, Any] = {
             "workspace_key": target.workspace_key,
             "workers": entries,
             "terminal": terminal,
             "imported_selector_digest": imported_selector_digest,
+            "completed_turns": serialized_completed,
         }
         tmp_path = state_path.with_name(f".state.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
@@ -630,6 +774,8 @@ class SheprdProgressSink:
     def _deliver(
         self, workspace_dir: Path, target: ProgressTarget, action: str, label: str | None
     ) -> DeliveryOutcome:
+        if self._cancel_event.is_set():
+            return "abandoned"
         effective_timeout_s: float | None = self._timeout_s
         if self._deadline is not None:
             rem = self._deadline - time.monotonic()
@@ -651,7 +797,11 @@ class SheprdProgressSink:
         args = ["sheprd", "progress", action]
         if label is not None:
             args += ["--label", label]
-        result = _run_sheprd(args, target.env_var, target.value, effective_timeout_s)
+        _ACTIVE_SINK.sink = self
+        try:
+            result = _run_sheprd(args, target.env_var, target.value, effective_timeout_s)
+        finally:
+            _ACTIVE_SINK.sink = None
         if result is None:
             self._record_failed_delivery(workspace_dir, action, label, "timeout", None, "")
             return "abandoned"
@@ -731,8 +881,19 @@ class SheprdProgressSink:
         outcome: str,
         *,
         owner: str = "holder",
+        generation: int | None = None,
+        turn_id: int | None = None,
     ) -> None:
-        self._apply(target, run_dir, name, operation="finish", outcome=outcome, owner=owner)
+        self._apply(
+            target,
+            run_dir,
+            name,
+            operation="finish",
+            outcome=outcome,
+            owner=owner,
+            generation=generation,
+            turn_id=turn_id,
+        )
 
     def _apply(
         self,
@@ -745,6 +906,8 @@ class SheprdProgressSink:
         phase: str | None = None,
         outcome: str | None = None,
         owner: str = "holder",
+        generation: int | None = None,
+        turn_id: int | None = None,
     ) -> None:
         if target is None:
             return
@@ -791,7 +954,12 @@ class SheprdProgressSink:
                     if retry:
                         completed = False
                     else:
-                        entries, existing_terminal, existing_imported = self._load_state(state_path)
+                        (
+                            entries,
+                            existing_terminal,
+                            existing_imported,
+                            completed_turns,
+                        ) = self._load_state(state_path)
                         next_imported_digest = existing_imported
                         had_selector_file = (
                             selector_dir != workspace_dir and selector_state_path.is_file()
@@ -819,12 +987,23 @@ class SheprdProgressSink:
                                             selector_entries,
                                             selector_terminal,
                                             _selector_imported,
+                                            selector_completed,
                                         ) = self._parse_state_text(selector_text)
                                         for (
                                             entry_key,
                                             selector_entry,
                                         ) in selector_entries.items():
                                             entries.setdefault(entry_key, selector_entry)
+                                        for (
+                                            completed_key,
+                                            completed_value,
+                                        ) in selector_completed.items():
+                                            previous_completed = completed_turns.get(completed_key)
+                                            if (
+                                                previous_completed is None
+                                                or completed_value > previous_completed
+                                            ):
+                                                completed_turns[completed_key] = completed_value
                                         if (
                                             existing_terminal is None
                                             and selector_terminal is not None
@@ -843,18 +1022,45 @@ class SheprdProgressSink:
                             and status is not None
                             and status.state in ACTIVE_STATES
                         )
+                        completed_turn = completed_turns.get(key)
+                        existing_turn = _entry_turn(existing)
+                        incoming_turn: tuple[int, int] | None = None
+                        if (
+                            operation == "refresh"
+                            and status is not None
+                            and status.turn_id is not None
+                        ):
+                            incoming_turn = (status.generation, status.turn_id)
+                        elif (
+                            operation == "finish" and generation is not None and turn_id is not None
+                        ):
+                            incoming_turn = (generation, turn_id)
+                        turn_guarded = False
+                        if owner == "holder" and incoming_turn is not None:
+                            if completed_turn is not None and incoming_turn <= completed_turn:
+                                return
+                            if (
+                                operation == "refresh"
+                                and active_refresh
+                                and existing is not None
+                                and existing_turn is not None
+                            ):
+                                if incoming_turn < existing_turn:
+                                    return
+                                if existing_owner == "gate" and incoming_turn <= existing_turn:
+                                    turn_guarded = True
                         guarded = (
                             owner == "holder"
                             and had_entry
                             and existing_owner == "gate"
                             and operation in ("refresh", "clear", "finish")
                             and not active_refresh
-                        )
+                        ) or turn_guarded
                         if operation == "refresh":
                             if status is None or status.state in INACTIVE_STATES:
                                 if not guarded:
                                     entries.pop(key, None)
-                            elif status.state in ACTIVE_STATES:
+                            elif status.state in ACTIVE_STATES and not guarded:
                                 started_at = (
                                     float(existing["started_at"])
                                     if existing is not None
@@ -871,6 +1077,10 @@ class SheprdProgressSink:
                                     "owner": "holder",
                                     "phase": None,
                                 }
+                                entry_turn = incoming_turn or existing_turn
+                                if entry_turn is not None:
+                                    entries[key]["generation"] = entry_turn[0]
+                                    entries[key]["turn_id"] = entry_turn[1]
                         elif operation == "clear":
                             if not guarded:
                                 entries.pop(key, None)
@@ -888,6 +1098,11 @@ class SheprdProgressSink:
                             existing_ctx = (
                                 str(existing.get("ctx", "")) if existing is not None else ""
                             )
+                            gate_turn: tuple[int, int] | None = None
+                            if owner == "gate":
+                                gate_turn = existing_turn or _read_worker_turn_watermark(
+                                    run_dir, name
+                                )
                             entries[key] = {
                                 "run_dir": str(run_dir),
                                 "name": name,
@@ -900,6 +1115,10 @@ class SheprdProgressSink:
                                 "owner": owner if owner in ("holder", "gate") else "holder",
                                 "phase": phase,
                             }
+                            phase_turn = gate_turn or existing_turn
+                            if phase_turn is not None:
+                                entries[key]["generation"] = phase_turn[0]
+                                entries[key]["turn_id"] = phase_turn[1]
                         elif operation == "finish" and not guarded:
                             entries.pop(key, None)
                         for other_key in list(entries.keys()):
@@ -917,8 +1136,16 @@ class SheprdProgressSink:
                         if entries:
                             terminal = None
                         elif operation == "finish":
-                            if guarded or (not had_entry and owner == "holder"):
+                            if guarded:
                                 terminal = existing_terminal
+                            elif not had_entry and owner == "holder":
+                                if incoming_turn is not None and (
+                                    completed_turn is None or incoming_turn > completed_turn
+                                ):
+                                    act, lbl = _terminal_delivery(name, outcome or "clear")
+                                    terminal = {"action": act, "label": lbl}
+                                else:
+                                    terminal = existing_terminal
                             else:
                                 act, lbl = _terminal_delivery(name, outcome or "clear")
                                 terminal = {"action": act, "label": lbl}
@@ -929,12 +1156,21 @@ class SheprdProgressSink:
                                 terminal = existing_terminal
                         else:
                             terminal = existing_terminal
+                        if operation == "finish" and not guarded:
+                            finish_turn = incoming_turn or existing_turn
+                            if finish_turn is None and owner == "gate":
+                                finish_turn = _read_worker_turn_watermark(run_dir, name)
+                            if finish_turn is not None and (
+                                completed_turn is None or finish_turn > completed_turn
+                            ):
+                                completed_turns[key] = finish_turn
                         self._persist_entries(
                             effective_target,
                             state_path,
                             entries,
                             terminal,
                             next_imported_digest,
+                            completed_turns=completed_turns,
                         )
                         if had_selector_file and not selector_migrated_already:
                             with contextlib.suppress(OSError):
@@ -1013,6 +1249,7 @@ class SheprdProgressSink:
                                     current_entries,
                                     current_terminal,
                                     _current_imported,
+                                    _current_completed,
                                 ) = self._load_state(state_path)
                         if not switched:
                             action, label = self._delivery_decision(
@@ -1030,6 +1267,7 @@ class SheprdProgressSink:
                                 current_entries,
                                 current_terminal,
                                 _current_imported,
+                                _current_completed,
                             ) = self._load_state(state_path)
                         action, label = self._delivery_decision(current_entries, current_terminal)
                         retryable = action in RETRYABLE_ACTIONS and self._deadline is None

@@ -765,7 +765,7 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
     state.write_check(name, check)
     state.set_red_skip(name, briefs.is_red_skip(red_field))
     state.write_red_cmd(name, red_field if red_field and not briefs.is_red_skip(red_field) else "")
-    state.write_scope(name, briefs.extract_scope_paths(brief))
+    state.write_scope(name, briefs.extract_scope_paths(brief, multiline=(role != "designer")))
     try:
         tree = gitops.snapshot_tree(cwd)
     except HdError:

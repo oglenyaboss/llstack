@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import signal
@@ -434,8 +435,8 @@ def _blocked_to_dict(blocked: BlockedUi | None) -> dict[str, Any] | None:
     }
 
 
-def _turn_to_dict(result: TurnResult) -> dict[str, Any]:
-    return {
+def _turn_to_dict(result: TurnResult, request_id: str | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "turn_id": result.turn_id,
         "generation": result.generation,
         "status": result.status,
@@ -445,6 +446,9 @@ def _turn_to_dict(result: TurnResult) -> dict[str, Any]:
         "blocked_ui": _blocked_to_dict(result.blocked_ui),
         "session_file": result.session_file,
     }
+    if request_id is not None:
+        payload["request_id"] = request_id
+    return payload
 
 
 def _turn_from_dict(data: Mapping[str, Any]) -> TurnResult:
@@ -498,21 +502,74 @@ def _read_turn_file(run_dir: Path, name: str, turn_id: int | None = None) -> Tur
     return records[max(records)]
 
 
+def _read_turn_request_ids(run_dir: Path, name: str) -> dict[int, str]:
+    try:
+        data = _read_json_file(_turn_path(run_dir, name))
+    except (FileNotFoundError, _CorruptMeta):
+        return {}
+    result: dict[int, str] = {}
+    turns_value = data.get("turns")
+    if isinstance(turns_value, dict):
+        for raw_key, raw_value in turns_value.items():
+            if not isinstance(raw_value, dict):
+                continue
+            request_value = raw_value.get("request_id")
+            if not isinstance(request_value, str):
+                continue
+            try:
+                turn_key = int(str(raw_key))
+            except ValueError:
+                continue
+            result[turn_key] = request_value
+        return result
+    legacy_request = data.get("request_id")
+    legacy_turn = data.get("turn_id")
+    if isinstance(legacy_request, str) and isinstance(legacy_turn, int):
+        result[legacy_turn] = legacy_request
+    return result
+
+
+def _read_turn_request_id(run_dir: Path, name: str, turn_id: int) -> str | None:
+    return _read_turn_request_ids(run_dir, name).get(turn_id)
+
+
 def _write_turn_records(run_dir: Path, name: str, records: Mapping[int, TurnResult]) -> None:
+    request_ids = _read_turn_request_ids(run_dir, name)
     payload: dict[str, Any] = {
         "turns": {
-            str(turn_id): _turn_to_dict(result) for turn_id, result in sorted(records.items())
+            str(turn_id): _turn_to_dict(result, request_ids.get(turn_id))
+            for turn_id, result in sorted(records.items())
         },
         "latest_turn_id": max(records) if records else 0,
     }
     _atomic_write_json(_turn_path(run_dir, name), payload)
 
 
-def _persist_turn_result(run_dir: Path, name: str, result: TurnResult) -> None:
+def _persist_turn_result(
+    run_dir: Path, name: str, result: TurnResult, request_id: str | None = None
+) -> None:
     with _turn_locked(run_dir, name):
         records = _read_turn_records(run_dir, name)
         records[result.turn_id] = result
-        _write_turn_records(run_dir, name, records)
+        if request_id is not None:
+            _write_turn_records_with_request(run_dir, name, records, result.turn_id, request_id)
+        else:
+            _write_turn_records(run_dir, name, records)
+
+
+def _write_turn_records_with_request(
+    run_dir: Path, name: str, records: Mapping[int, TurnResult], turn_id: int, request_id: str
+) -> None:
+    request_ids = _read_turn_request_ids(run_dir, name)
+    request_ids[turn_id] = request_id
+    payload: dict[str, Any] = {
+        "turns": {
+            str(record_id): _turn_to_dict(record, request_ids.get(record_id))
+            for record_id, record in sorted(records.items())
+        },
+        "latest_turn_id": max(records) if records else 0,
+    }
+    _atomic_write_json(_turn_path(run_dir, name), payload)
 
 
 def _delete_turn_record(run_dir: Path, name: str, turn_id: int) -> bool:
@@ -1223,25 +1280,28 @@ def _poll_local_holder(run_dir: Path, name: str, generation: int) -> int | None:
 
 
 def _recover_timed_out_prompt(
-    run_dir: Path, name: str, text: str, before_gen: int, before_next: int
+    run_dir: Path, name: str, request_id: str | None, before_gen: int, before_next: int
 ) -> int | None:
+    if not request_id:
+        return None
     try:
         meta = _read_meta(run_dir, name)
     except _CorruptMeta:
         return None
     if meta is None or _meta_generation(meta) != before_gen:
         return None
-    if meta.get("prompt_text") == text:
-        if _meta_int(meta, "current_turn_id") == before_next:
-            return before_next
-        next_after = _meta_int(meta, "next_turn_id")
-        if next_after is not None and next_after > before_next:
-            return before_next
-    next_after = _meta_int(meta, "next_turn_id")
-    if next_after is not None and next_after > before_next:
-        result = _read_turn_file(run_dir, name, before_next)
-        if result is not None and result.generation == before_gen:
-            return before_next
+    if (
+        _meta_int(meta, "dispatched_turn_id") == before_next
+        and meta.get("dispatched_request_id") == request_id
+    ):
+        return before_next
+    result = _read_turn_file(run_dir, name, before_next)
+    if (
+        result is not None
+        and result.generation == before_gen
+        and _read_turn_request_id(run_dir, name, before_next) == request_id
+    ):
+        return before_next
     return None
 
 
@@ -1448,6 +1508,9 @@ class RpcTransport:
         else:
             state = meta_state
         tool_value = meta.get("tool")
+        status_turn_id = (
+            _meta_int(meta, "current_turn_id") if state in ("working", "blocked_ui") else None
+        )
         return WorkerStatus(
             name=name,
             liveness=liveness,
@@ -1457,6 +1520,7 @@ class RpcTransport:
             session_file=_meta_str(meta, "session_file"),
             generation=_meta_generation(meta),
             blocked_ui=_blocked_from_dict(meta.get("blocked_ui")),
+            turn_id=status_turn_id,
         )
 
     def peek(self, run_dir: Path, name: str, lines: int) -> str:
@@ -1802,10 +1866,15 @@ class RpcTransport:
         sock_path = _require_valid_socket_meta(meta, run, name)
         before_gen = _meta_generation(meta)
         before_next = _meta_int(meta, "next_turn_id") or 1
+        request_id = uuid.uuid4().hex
         try:
-            response = _request_socket(sock_path, {"op": "prompt", "text": text}, timeout_s=5.0)
+            response = _request_socket(
+                sock_path,
+                {"op": "prompt", "text": text, "request_id": request_id},
+                timeout_s=5.0,
+            )
         except HdError:
-            recovered = _recover_timed_out_prompt(run, name, text, before_gen, before_next)
+            recovered = _recover_timed_out_prompt(run, name, request_id, before_gen, before_next)
             if recovered is not None:
                 return recovered
             raise
@@ -2082,6 +2151,7 @@ class _Holder:
         self._stop_timeout_s = DEFAULT_STOP_TIMEOUT_S
         self._lock_timeout_s = DEFAULT_LOCK_TIMEOUT_S
         self._current_turn_id: int | None = None
+        self._current_request_id: str | None = None
         self._current_prompt_cmd_id: str | None = None
         self._persisted_results: dict[int, TurnResult] = {}
         self._termination_failed = False
@@ -2102,6 +2172,7 @@ class _Holder:
         self._sink_pending: tuple[str, Any] | None = None
         self._sink_thread: threading.Thread | None = None
         self._sink_stopped = False
+        self._sink_active_kind: str | None = None
 
     def _append_log_bytes(self, data: bytes) -> None:
         if not data:
@@ -2147,15 +2218,20 @@ class _Holder:
         current_tool: str | None = None if tool_value is None else str(tool_value)
         if _use_tool_arg:
             current_tool = tool
+        effective_state = state if state is not None else meta_state
+        snapshot_turn_id = (
+            self._current_turn_id if effective_state in ("working", "blocked_ui") else None
+        )
         return WorkerStatus(
             name=self._name,
             liveness="alive",
-            state=state if state is not None else meta_state,
+            state=effective_state,
             tool=current_tool,
             ctx=str(meta.get("ctx") or ""),
             session_file=_meta_str(meta, "session_file"),
             generation=self._generation,
             blocked_ui=blocked,
+            turn_id=snapshot_turn_id,
         )
 
     def _local_probe(self, run_dir: Path, name: str) -> Liveness:
@@ -2183,7 +2259,7 @@ class _Holder:
         except Exception:
             self._append_log_text("progress clear failed\n")
 
-    def _finish_sink(self, status: str) -> None:
+    def _finish_sink(self, status: str, turn_id: int | None = None) -> None:
         if self._sink is None:
             return
         outcomes = {
@@ -2199,7 +2275,27 @@ class _Holder:
         finish = getattr(self._sink, "finish_worker", None)
         try:
             if callable(finish):
-                finish(self._progress_target, self._run_dir, self._name, outcome)
+                finish_kwargs: dict[str, Any] = {}
+                finish_params: Mapping[str, inspect.Parameter]
+                try:
+                    finish_params = inspect.signature(finish).parameters
+                except (TypeError, ValueError):
+                    finish_params = {}
+                has_var_keyword = any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in finish_params.values()
+                )
+                if "owner" in finish_params or has_var_keyword:
+                    finish_kwargs["owner"] = "holder"
+                if "generation" in finish_params or has_var_keyword:
+                    finish_kwargs["generation"] = self._generation
+                if "turn_id" in finish_params or has_var_keyword:
+                    finish_kwargs["turn_id"] = turn_id
+                # Duck-typed sinks with a plain 4-arg finish_worker have no
+                # turn_id parameter, so finish_kwargs stays empty for them.
+                if "turn_id" not in finish_params and not has_var_keyword:
+                    finish_kwargs = {}
+                finish(self._progress_target, self._run_dir, self._name, outcome, **finish_kwargs)
             else:
                 self._sink.refresh(
                     self._progress_target,
@@ -2226,8 +2322,8 @@ class _Holder:
     def _schedule_sink_refresh(self, status: WorkerStatus) -> None:
         self._schedule_sink("refresh", status)
 
-    def _schedule_sink_finish(self, status: str) -> None:
-        self._schedule_sink("finish", status)
+    def _schedule_sink_finish(self, status: str, turn_id: int | None = None) -> None:
+        self._schedule_sink("finish", (status, turn_id))
 
     def _schedule_clear_sink(self) -> None:
         self._schedule_sink("clear", None)
@@ -2241,23 +2337,48 @@ class _Holder:
                 self._sink_pending = None
                 if pending is None:
                     return
+                self._sink_active_kind = pending[0]
             kind, payload = pending
-            if kind == "refresh":
-                self._refresh_sink(cast(WorkerStatus, payload))
-            elif kind == "finish":
-                self._finish_sink(str(payload))
-            else:
-                self._clear_sink()
+            try:
+                if kind == "refresh":
+                    self._refresh_sink(cast(WorkerStatus, payload))
+                elif kind == "finish":
+                    if isinstance(payload, tuple):
+                        finish_status, finish_turn_id = payload
+                        self._finish_sink(str(finish_status), finish_turn_id)
+                    else:
+                        self._finish_sink(str(payload))
+                else:
+                    self._clear_sink()
+            finally:
+                with self._sink_cond:
+                    self._sink_active_kind = None
 
     def _stop_sink_thread(self) -> None:
+        budget = min(self._stop_timeout_s, 3.0)
+        deadline = time.monotonic() + budget
+        need_preempt = False
+        thread: threading.Thread | None = None
         with self._sink_cond:
             if self._sink_stopped:
                 return
             self._sink_stopped = True
+            need_preempt = self._sink_pending is not None and self._sink_active_kind == "refresh"
             thread = self._sink_thread
             self._sink_cond.notify_all()
+        if need_preempt:
+            cancel_in_flight = getattr(self._sink, "cancel_in_flight", None)
+            if callable(cancel_in_flight):
+                with suppress(Exception):
+                    cancel_in_flight()
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=min(self._stop_timeout_s, 3.0))
+            thread.join(timeout=max(0.05, deadline - time.monotonic() - 0.6))
+            if thread.is_alive():
+                cancel_sink = getattr(self._sink, "cancel", None)
+                if callable(cancel_sink):
+                    with suppress(Exception):
+                        cancel_sink()
+                thread.join(timeout=max(0.1, deadline - time.monotonic()))
 
     def _send_pi(self, payload: Mapping[str, Any]) -> None:
         process = self._pi
@@ -2453,11 +2574,16 @@ class _Holder:
                         "session_file": snapshot.session_file,
                         "generation": snapshot.generation,
                         "blocked_ui": _blocked_to_dict(snapshot.blocked_ui),
+                        "turn_id": snapshot.turn_id,
                     },
                 }
         if op == "prompt":
             text_value = request.get("text")
-            return self._op_prompt(text_value if isinstance(text_value, str) else "")
+            request_value = request.get("request_id")
+            return self._op_prompt(
+                text_value if isinstance(text_value, str) else "",
+                request_id=request_value if isinstance(request_value, str) else None,
+            )
         if op == "wait":
             turn_value = request.get("turn_id")
             timeout_value = request.get("timeout_s")
@@ -2477,7 +2603,7 @@ class _Holder:
             return self._op_shutdown(generation_value if type(generation_value) is int else None)
         return {"ok": False, "error": f"unknown op {op}"}
 
-    def _op_prompt(self, text: str) -> dict[str, Any]:
+    def _op_prompt(self, text: str, request_id: str | None = None) -> dict[str, Any]:
         with self._cond:
             if not self._ready:
                 return {"ok": False, "error": "worker is starting"}
@@ -2501,8 +2627,11 @@ class _Holder:
                 self._ctx = text.strip().splitlines()[0][:120] if text.strip() else ""
                 self._meta["ctx"] = self._ctx
                 self._meta["blocked_ui"] = None
+                self._meta["dispatched_turn_id"] = None
+                self._meta["dispatched_request_id"] = None
                 self._write_meta_locked()
             self._current_turn_id = turn_id
+            self._current_request_id = request_id
             self._prompt_text = text
             self._last_text = ""
             self._stream_text = ""
@@ -2522,10 +2651,15 @@ class _Holder:
             with self._cond:
                 if self._current_turn_id == turn_id:
                     self._current_turn_id = None
+                    self._current_request_id = None
                     self._current_prompt_cmd_id = None
                     self._pending.pop(cmd_id, None)
-            self._update_meta(state="idle", current_turn_id=None, blocked_ui=None)
+            self._update_meta(state="idle", current_turn_id=None, blocked_ui=None, prompt_text="")
             return {"ok": False, "error": str(error)}
+        with self._meta_lock:
+            self._meta["dispatched_turn_id"] = turn_id
+            self._meta["dispatched_request_id"] = request_id
+            self._write_meta_locked()
         self._schedule_sink_refresh(snapshot)
         return {"ok": True, "turn_id": turn_id}
 
@@ -2755,6 +2889,7 @@ class _Holder:
             return
         sink_status: WorkerStatus | None = None
         sink_finish_status: str | None = None
+        sink_finish_turn_id: int | None = None
         with self._cond:
             if self._current_turn_id is None:
                 return
@@ -2919,12 +3054,13 @@ class _Holder:
                 settled_result = self._finish_turn_locked(status_value, text3, error_value3)
                 if settled_result is not None:
                     sink_finish_status = status_value
+                    sink_finish_turn_id = settled_result.turn_id
                 sink_status = self._status_snapshot(state="idle")
             else:
                 self._cond.notify_all()
                 return
         if sink_finish_status is not None:
-            self._schedule_sink_finish(sink_finish_status)
+            self._schedule_sink_finish(sink_finish_status, sink_finish_turn_id)
         elif sink_status is not None:
             self._schedule_sink_refresh(sink_status)
 
@@ -2958,9 +3094,11 @@ class _Holder:
             blocked_ui=self._blocked_ui if status == "blocked_ui" else None,
             session_file=self._session_file or None,
         )
-        _persist_turn_result(self._run_dir, self._name, result)
+        finishing_request_id = self._current_request_id
+        _persist_turn_result(self._run_dir, self._name, result, finishing_request_id)
         self._persisted_results[result.turn_id] = result
         self._current_turn_id = None
+        self._current_request_id = None
         self._current_prompt_cmd_id = None
         self._blocked_ui = None
         self._tool = None
@@ -2979,7 +3117,7 @@ class _Holder:
         with self._cond:
             result = self._finish_turn_locked(status, text, error)
         if result is not None:
-            self._schedule_sink_finish(status)
+            self._schedule_sink_finish(status, result.turn_id)
         return result
 
     def _on_pi_response(self, payload: dict[str, Any]) -> None:
@@ -2996,6 +3134,7 @@ class _Holder:
             return
         success_value = payload.get("success")
         sink_finish_status: str | None = None
+        sink_finish_turn_id: int | None = None
         with self._cond:
             if self._current_turn_id is None or self._current_prompt_cmd_id != command_id:
                 return
@@ -3006,6 +3145,7 @@ class _Holder:
                 )
                 if result is not None:
                     sink_finish_status = "local_error"
+                    sink_finish_turn_id = result.turn_id
             else:
                 data_value = payload.get("data")
                 if isinstance(data_value, dict) and data_value.get("disposition") == "handled":
@@ -3014,8 +3154,9 @@ class _Holder:
                     )
                     if result2 is not None:
                         sink_finish_status = "done"
+                        sink_finish_turn_id = result2.turn_id
         if sink_finish_status is not None:
-            self._schedule_sink_finish(sink_finish_status)
+            self._schedule_sink_finish(sink_finish_status, sink_finish_turn_id)
 
     def run(self) -> int:
         launch: WorkerLaunch

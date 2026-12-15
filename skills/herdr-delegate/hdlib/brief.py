@@ -67,8 +67,19 @@ def extract_red(brief: str) -> str:
     return _field(brief, RED_FIELD)
 
 
-def extract_scope_paths(brief: str) -> list[str]:
-    paths: list[str] = []
+def extract_scope_paths(brief: str, *, multiline: bool = True) -> list[str]:
+    if not multiline:
+        paths: list[str] = []
+        for line in brief.split("\n"):
+            if SCOPE_LINE.match(line):
+                for token in BACKTICK.findall(line):
+                    path = token.strip("`")
+                    if path.startswith("./"):
+                        path = path[2:]
+                    paths.append(path)
+                break
+        return paths
+    paths = []
     in_scope = False
     seen_scope = False
     for line in brief.split("\n"):
@@ -245,7 +256,7 @@ def _validate_sections(brief: str) -> str:
     if empty:
         report.append(f"- empty section(s): {', '.join(empty)}")
     if scope_bad:
-        report.append("- Scope needs at least one backticked path on the Scope: line")
+        report.append("- Scope needs at least one backticked path in the Scope: section")
     if "Acceptance" in seen and not seam_seen:
         report.append('- Acceptance needs a non-empty "Seam:" line')
     needed = max(len(requirements), 1)

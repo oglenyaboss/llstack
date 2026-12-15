@@ -94,6 +94,7 @@ class WorkerStatus:
     session_file: str | None
     generation: int
     blocked_ui: BlockedUi | None
+    turn_id: int | None = None
 
 
 @dataclass(frozen=True)
