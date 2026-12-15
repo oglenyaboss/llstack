@@ -1280,28 +1280,64 @@ def _poll_local_holder(run_dir: Path, name: str, generation: int) -> int | None:
 
 
 def _recover_timed_out_prompt(
-    run_dir: Path, name: str, request_id: str | None, before_gen: int, before_next: int
+    run_dir: Path,
+    name: str,
+    request_id: str | None,
+    before_gen: int,
+    before_next: int,
+    *,
+    reconcile_timeout_s: float = 5.0,
 ) -> int | None:
     if not request_id:
         return None
+
+    def resolved(meta: Mapping[str, Any] | None) -> int | None:
+        if meta is None or _meta_generation(meta) != before_gen:
+            return None
+        if meta.get("dispatched_request_id") == request_id:
+            dispatched_id = _meta_int(meta, "dispatched_turn_id")
+            if dispatched_id is not None and dispatched_id > 0:
+                return dispatched_id
+        for tid, req in _read_turn_request_ids(run_dir, name).items():
+            if req == request_id:
+                result = _read_turn_file(run_dir, name, tid)
+                if result is not None and result.generation == before_gen:
+                    return tid
+        return None
+
     try:
         meta = _read_meta(run_dir, name)
     except _CorruptMeta:
         return None
+    found = resolved(meta)
+    if found is not None:
+        return found
     if meta is None or _meta_generation(meta) != before_gen:
         return None
-    if (
-        _meta_int(meta, "dispatched_turn_id") == before_next
-        and meta.get("dispatched_request_id") == request_id
-    ):
-        return before_next
-    result = _read_turn_file(run_dir, name, before_next)
-    if (
-        result is not None
-        and result.generation == before_gen
-        and _read_turn_request_id(run_dir, name, before_next) == request_id
-    ):
-        return before_next
+    if meta.get("pending_request_id") != request_id:
+        return None
+    deadline = time.monotonic() + max(0.0, reconcile_timeout_s)
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        try:
+            meta = _read_meta(run_dir, name)
+        except _CorruptMeta:
+            continue
+        if meta is None or _meta_generation(meta) != before_gen:
+            return None
+        found = resolved(meta)
+        if found is not None:
+            return found
+        if meta.get("pending_request_id") != request_id:
+            return None
+        holder_pid = _meta_int(meta, "holder_pid")
+        if holder_pid is not None and holder_pid > 0:
+            try:
+                os.kill(holder_pid, 0)
+            except ProcessLookupError:
+                return None
+            except (PermissionError, OSError):
+                pass
     return None
 
 
@@ -2641,6 +2677,8 @@ class _Holder:
                 self._meta["blocked_ui"] = None
                 self._meta["dispatched_turn_id"] = None
                 self._meta["dispatched_request_id"] = None
+                self._meta["pending_turn_id"] = turn_id
+                self._meta["pending_request_id"] = request_id
                 self._write_meta_locked()
             self._current_turn_id = turn_id
             self._current_request_id = request_id
@@ -2665,9 +2703,18 @@ class _Holder:
                     self._current_request_id = None
                     self._current_prompt_cmd_id = None
                     self._pending.pop(cmd_id, None)
-            self._update_meta(state="idle", current_turn_id=None, blocked_ui=None, prompt_text="")
+            self._update_meta(
+                state="idle",
+                current_turn_id=None,
+                blocked_ui=None,
+                prompt_text="",
+                pending_turn_id=None,
+                pending_request_id=None,
+            )
             return {"ok": False, "error": str(error)}
         with self._meta_lock:
+            self._meta["pending_turn_id"] = None
+            self._meta["pending_request_id"] = None
             self._meta["dispatched_turn_id"] = turn_id
             self._meta["dispatched_request_id"] = request_id
             self._write_meta_locked()

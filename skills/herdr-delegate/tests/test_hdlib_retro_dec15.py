@@ -774,3 +774,408 @@ def test_holder_stale_sink_seq_dropped_after_newer_finish(tmp_path: Path) -> Non
     finally:
         sink.release.set()
         holder._stop_sink_thread()
+
+
+def test_pending_dispatch_success_recovers_turn_after_slow_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    holder = _make_holder(run_dir, None)
+    started = threading.Event()
+
+    def slow_send(payload: Mapping[str, Any]) -> None:
+        started.set()
+        time.sleep(0.2)
+
+    monkeypatch.setattr(holder, "_send_pi", slow_send)
+    responses: list[dict[str, Any]] = []
+    thread = threading.Thread(
+        target=lambda: responses.append(holder._op_prompt("go", request_id="req-slow-ok"))
+    )
+    thread.start()
+    assert started.wait(timeout=2.0)
+    recovered = pi_rpc._recover_timed_out_prompt(run_dir, "w1", "req-slow-ok", 1, 1)
+    thread.join(timeout=2.0)
+    assert recovered == 1
+    assert responses == [{"ok": True, "turn_id": 1}]
+    assert holder._meta.get("pending_request_id") is None
+    assert holder._meta.get("dispatched_request_id") == "req-slow-ok"
+
+
+def test_pending_dispatch_failure_clears_and_recovers_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    holder = _make_holder(run_dir, None)
+    started = threading.Event()
+
+    def slow_fail_send(payload: Mapping[str, Any]) -> None:
+        started.set()
+        time.sleep(0.2)
+        raise OSError("send failed")
+
+    monkeypatch.setattr(holder, "_send_pi", slow_fail_send)
+    responses: list[dict[str, Any]] = []
+    thread = threading.Thread(
+        target=lambda: responses.append(holder._op_prompt("go", request_id="req-slow-fail"))
+    )
+    thread.start()
+    assert started.wait(timeout=2.0)
+    recovered = pi_rpc._recover_timed_out_prompt(run_dir, "w1", "req-slow-fail", 1, 1)
+    thread.join(timeout=2.0)
+    assert recovered is None
+    assert responses == [{"ok": False, "error": "send failed"}]
+    assert holder._meta.get("pending_request_id") is None
+    assert holder._meta.get("pending_turn_id") is None
+    assert holder._meta.get("dispatched_request_id") is None
+
+
+def test_rpc_prompt_pending_clear_raises_hd_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    _write_meta(
+        run_dir, {"generation": 1, "next_turn_id": 1, "current_turn_id": None, "state": "idle"}
+    )
+
+    def fake_request(
+        sock_path: Path, payload: Mapping[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        request_id = str(payload["request_id"])
+        _write_meta(
+            run_dir,
+            {
+                "generation": 1,
+                "next_turn_id": 2,
+                "current_turn_id": 1,
+                "prompt_text": "go",
+                "state": "working",
+                "pending_turn_id": 1,
+                "pending_request_id": request_id,
+                "dispatched_turn_id": None,
+                "dispatched_request_id": None,
+            },
+        )
+
+        def clear_pending() -> None:
+            time.sleep(0.2)
+            _write_meta(
+                run_dir,
+                {
+                    "generation": 1,
+                    "next_turn_id": 2,
+                    "current_turn_id": None,
+                    "prompt_text": "",
+                    "state": "idle",
+                    "pending_turn_id": None,
+                    "pending_request_id": None,
+                    "dispatched_turn_id": None,
+                    "dispatched_request_id": None,
+                },
+            )
+
+        threading.Thread(target=clear_pending, daemon=True).start()
+        raise HdError("timed out talking to worker w1")
+
+    monkeypatch.setattr(pi_rpc, "_request_socket", fake_request)
+    with pytest.raises(HdError, match="timed out talking to worker"):
+        RpcTransport().prompt(run_dir, "w1", "go")
+
+
+def test_rpc_prompt_recovers_turn2_dispatched_in_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    _write_meta(
+        run_dir, {"generation": 1, "next_turn_id": 1, "current_turn_id": None, "state": "idle"}
+    )
+
+    def fake_request(
+        sock_path: Path, payload: Mapping[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        _write_meta(
+            run_dir,
+            {
+                "generation": 1,
+                "next_turn_id": 3,
+                "current_turn_id": 2,
+                "prompt_text": "second",
+                "state": "working",
+                "dispatched_turn_id": 2,
+                "dispatched_request_id": payload["request_id"],
+            },
+        )
+        raise HdError("timed out talking to worker w1")
+
+    monkeypatch.setattr(pi_rpc, "_request_socket", fake_request)
+    assert RpcTransport().prompt(run_dir, "w1", "second") == 2
+
+
+def test_rpc_prompt_recovers_turn2_settled_turn_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    _write_meta(
+        run_dir, {"generation": 1, "next_turn_id": 1, "current_turn_id": None, "state": "idle"}
+    )
+
+    def fake_request(
+        sock_path: Path, payload: Mapping[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        request_id = str(payload["request_id"])
+        _write_meta(
+            run_dir,
+            {
+                "generation": 1,
+                "next_turn_id": 3,
+                "current_turn_id": None,
+                "prompt_text": "second",
+                "state": "idle",
+                "dispatched_turn_id": 1,
+                "dispatched_request_id": "winner-request",
+            },
+        )
+        pi_rpc._persist_turn_result(
+            run_dir,
+            "w1",
+            TurnResult(
+                turn_id=2,
+                generation=1,
+                status="done",
+                text="second result",
+                error=None,
+                ctx="",
+                blocked_ui=None,
+                session_file=None,
+            ),
+            request_id,
+        )
+        raise HdError("timed out talking to worker w1")
+
+    monkeypatch.setattr(pi_rpc, "_request_socket", fake_request)
+    assert RpcTransport().prompt(run_dir, "w1", "second") == 2
+
+
+def test_gate_phase_and_finish_use_current_watermark_over_stale_fix_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    deliveries: list[list[str]] = []
+
+    def fake_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Mapping[str, str] | None = None,
+    ) -> tuple[int, str, str] | None:
+        deliveries.append(list(args))
+        return (0, "", "")
+
+    monkeypatch.setattr(progress, "_run_sheprd", fake_run)
+    sink = progress.SheprdProgressSink(run_root, probe_fn=_alive_probe, timeout_s=1.0)
+    _write_meta(
+        run_dir,
+        {"generation": 1, "next_turn_id": 2, "current_turn_id": 1, "state": "working"},
+    )
+    sink.set_phase(_TARGET, run_dir, "w1", "fix 1/2", owner="gate")
+    state = _sink_state(sink)
+    entry = cast(dict[str, Any], next(iter(cast(dict[str, Any], state["workers"]).values())))
+    assert (entry["generation"], entry["turn_id"]) == (1, 1)
+    _write_meta(
+        run_dir,
+        {"generation": 1, "next_turn_id": 3, "current_turn_id": None, "state": "idle"},
+    )
+    deliveries.clear()
+    original_locked = locks._locked
+    paused_event = threading.Event()
+    release_event = threading.Event()
+    arm_pause = [True]
+
+    @contextmanager
+    def pause_first_flock(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        if lock_path.name == ".progress.flock" and arm_pause[0]:
+            arm_pause[0] = False
+            monkeypatch.setattr(progress, "_locked", original_locked)
+            paused_event.set()
+            release_event.wait(timeout=5.0)
+        with original_locked(lock_path, *args, **kwargs) as locked:
+            yield locked
+
+    monkeypatch.setattr(progress, "_locked", pause_first_flock)
+    refresh_thread = threading.Thread(
+        target=sink.refresh, args=(_TARGET, run_dir, "w1", _turn_status("edit", 2))
+    )
+    try:
+        refresh_thread.start()
+        assert paused_event.wait(timeout=2.0)
+        sink.set_phase(_TARGET, run_dir, "w1", "check", owner="gate")
+        state_after_phase = _sink_state(sink)
+        phase_entry = cast(
+            dict[str, Any], next(iter(cast(dict[str, Any], state_after_phase["workers"]).values()))
+        )
+        assert phase_entry["phase"] == "check"
+        assert (phase_entry["generation"], phase_entry["turn_id"]) == (1, 2)
+        sink.finish_worker(_TARGET, run_dir, "w1", "fail", owner="gate")
+        release_event.set()
+        refresh_thread.join(timeout=2.0)
+        assert not refresh_thread.is_alive()
+    finally:
+        release_event.set()
+        monkeypatch.setattr(progress, "_locked", original_locked)
+    sink.finish_worker(_TARGET, run_dir, "w1", "ok", owner="holder", generation=1, turn_id=2)
+    state = _sink_state(sink)
+    assert state["terminal"] == {"action": "failed", "label": "w1 · fail"}
+    assert state["workers"] == {}
+    assert ["sheprd", "progress", "done", "--label", "w1 · ok"] not in deliveries
+    assert ["sheprd", "progress", "failed", "--label", "w1 · fail"] in deliveries
+
+
+def test_tagged_holder_finish_after_gate_failure_makes_no_extra_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    deliveries: list[list[str]] = []
+
+    def fake_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Mapping[str, str] | None = None,
+    ) -> tuple[int, str, str] | None:
+        deliveries.append(list(args))
+        return (0, "", "")
+
+    monkeypatch.setattr(progress, "_run_sheprd", fake_run)
+    sink = progress.SheprdProgressSink(run_root, probe_fn=_alive_probe, timeout_s=1.0)
+    sink.refresh(_TARGET, run_dir, "w1", _turn_status("bash", 1))
+    sink.finish_worker(_TARGET, run_dir, "w1", "fail", owner="gate", generation=1, turn_id=1)
+    assert _sink_state(sink)["terminal"] == {"action": "failed", "label": "w1 · fail"}
+    deliveries.clear()
+    sink.finish_worker(_TARGET, run_dir, "w1", "ok", owner="holder", generation=1, turn_id=1)
+    assert deliveries == []
+    assert _sink_state(sink)["terminal"] == {"action": "failed", "label": "w1 · fail"}
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+@pytest.mark.parametrize("target_is_selector", [False, True])
+def test_tagged_finish_retries_failed_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, migrated: bool, target_is_selector: bool
+) -> None:
+    if migrated and not target_is_selector:
+        pytest.skip("migration requires a selector target")
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    calls: list[list[str]] = []
+    failing = [False]
+
+    def fake_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Mapping[str, str] | None = None,
+    ) -> tuple[int, str, str] | None:
+        calls.append(list(args))
+        if failing[0]:
+            return (5, "", "boom")
+        return (0, "", "")
+
+    monkeypatch.setattr(progress, "_run_sheprd", fake_run)
+    sink = progress.SheprdProgressSink(run_root, probe_fn=_alive_probe, timeout_s=1.0)
+    selector_target = ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    finish_target = selector_target if target_is_selector else _TARGET
+    sink.refresh(finish_target, run_dir, "w1", _turn_status("bash", 1))
+    calls.clear()
+    failing[0] = True
+    sink.finish_worker(finish_target, run_dir, "w1", "ok", owner="holder", generation=1, turn_id=1)
+    assert calls == [["sheprd", "progress", "done", "--label", "w1 · ok"]] * 3
+    if migrated:
+        selector_path = sink._workspace_dir(selector_target) / "state.json"
+        entries, terminal, _imported, completed = sink._load_state(selector_path)
+        digest = hashlib.sha256(selector_path.read_bytes()).hexdigest()
+        canonical_path = sink._workspace_dir(_TARGET) / "state.json"
+        sink._persist_entries(
+            _TARGET, canonical_path, entries, terminal, digest, completed_turns=completed
+        )
+        sink._write_selector_migrated(selector_target, selector_path, _TARGET.workspace_key)
+    failing[0] = False
+    calls.clear()
+    sink.finish_worker(finish_target, run_dir, "w1", "ok", owner="holder", generation=1, turn_id=1)
+    assert calls == [["sheprd", "progress", "done", "--label", "w1 · ok"]]
+    state_target = _TARGET if migrated else finish_target
+    state_path = sink._workspace_dir(state_target) / "state.json"
+    state: dict[str, Any] = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["terminal"] == {"action": "done", "label": "w1 · ok"}
+
+
+def test_stop_sink_thread_kills_term_ignoring_child_holding_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    home = tmp_path / "home"
+    shim_path = home / ".local" / "state" / "herdr" / "gpui" / "bin" / "herdr-gpui"
+    shim_path.parent.mkdir(parents=True)
+    pid_path = tmp_path / "shim.pid"
+    child_pid_path = tmp_path / "child.pid"
+    child_code = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(child_pid_path)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(10)\n"
+    )
+    shim_path.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys, time\n"
+        f"open({str(pid_path)!r}, 'w').write(str(os.getpid()))\n"
+        "if 'busy' in sys.argv:\n"
+        f"    subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    shim_path.chmod(0o755)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("HOME", str(home))
+    sink = progress.SheprdProgressSink(run_root, probe_fn=_alive_probe, timeout_s=None)
+    holder = _make_holder(run_dir, cast(Any, sink))
+    holder._progress_target = _TARGET
+    holder._current_turn_id = 1
+    holder._schedule_sink_refresh(
+        holder._status_snapshot(state="working", tool="bash", _use_tool_arg=True)
+    )
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not (pid_path.is_file() and child_pid_path.is_file()):
+        time.sleep(0.02)
+    assert pid_path.is_file() and child_pid_path.is_file()
+    shim_pid = int(pid_path.read_text(encoding="utf-8"))
+    child_pid = int(child_pid_path.read_text(encoding="utf-8"))
+    holder._schedule_clear_sink()
+    started = time.monotonic()
+    holder._stop_sink_thread()
+    elapsed = time.monotonic() - started
+    assert elapsed <= 3.5
+    assert holder._sink_thread is not None
+    assert not holder._sink_thread.is_alive()
+    child_deadline = time.monotonic() + 2.0
+    while time.monotonic() < child_deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+    with pytest.raises(ProcessLookupError):
+        os.kill(shim_pid, 0)
+    state = _sink_state(sink)
+    assert state["workers"] == {}

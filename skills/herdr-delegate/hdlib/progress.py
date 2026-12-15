@@ -54,6 +54,13 @@ def _turn_tuple(value: Any) -> tuple[int, int] | None:
     return None
 
 
+def _max_turn(*turns: tuple[int, int] | None) -> tuple[int, int] | None:
+    present = [turn for turn in turns if turn is not None]
+    if not present:
+        return None
+    return max(present)
+
+
 def _entry_turn(entry: dict[str, Any] | None) -> tuple[int, int] | None:
     if entry is None:
         return None
@@ -117,6 +124,54 @@ def _is_remote_shim(executable: str) -> bool:
     return executable.endswith(REMOTE_SHIM.as_posix())
 
 
+def _process_group_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_process_group(process: subprocess.Popen[bytes], grace_s: float) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except OSError:
+        with contextlib.suppress(OSError):
+            process.terminate()
+    deadline = time.monotonic() + max(0.0, grace_s)
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if process.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                process.wait(timeout=min(0.02, remaining))
+        if process.poll() is not None and not _process_group_alive(process.pid):
+            break
+        if process.poll() is not None:
+            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+    if process.poll() is None or _process_group_alive(process.pid):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            with contextlib.suppress(OSError, ValueError):
+                process.kill()
+        kill_deadline = time.monotonic() + 0.2
+        while time.monotonic() < kill_deadline:
+            remaining = kill_deadline - time.monotonic()
+            if process.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                    process.wait(timeout=min(0.02, remaining))
+            if process.poll() is not None and not _process_group_alive(process.pid):
+                break
+            if process.poll() is not None:
+                time.sleep(min(0.02, max(0.0, kill_deadline - time.monotonic())))
+
+
 def _run_sheprd(
     args: list[str],
     env_var: str,
@@ -135,23 +190,7 @@ def _run_sheprd(
     effective_timeout_s = cap_s if timeout_s is None else max(0.0, min(timeout_s, cap_s))
 
     def _kill_and_reap(grace_s: float) -> None:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except OSError:
-            with contextlib.suppress(OSError):
-                process.terminate()
-        try:
-            process.wait(timeout=grace_s)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                with contextlib.suppress(OSError, ValueError):
-                    process.kill()
-            with contextlib.suppress(Exception):
-                process.wait(timeout=0.5)
-        except OSError:
-            pass
+        _terminate_process_group(process, grace_s)
 
     def _close_streams() -> None:
         for stream in (process.stdout, process.stderr):
@@ -543,25 +582,7 @@ class SheprdProgressSink:
             for process in processes:
                 self._cancelled_pids.add(process.pid)
         for process in processes:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    process.terminate()
-            except Exception:
-                continue
-            try:
-                process.wait(timeout=0.3)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
-                    with contextlib.suppress(OSError, ValueError):
-                        process.kill()
-                with contextlib.suppress(Exception):
-                    process.wait(timeout=0.2)
-            except Exception:
-                pass
+            _terminate_process_group(process, 0.3)
 
     def cancel(self) -> None:
         self._cancel_event.set()
@@ -1038,7 +1059,10 @@ class SheprdProgressSink:
                         turn_guarded = False
                         if owner == "holder" and incoming_turn is not None:
                             if completed_turn is not None and incoming_turn <= completed_turn:
-                                return
+                                if operation == "finish":
+                                    turn_guarded = True
+                                else:
+                                    return
                             if (
                                 operation == "refresh"
                                 and active_refresh
@@ -1100,8 +1124,9 @@ class SheprdProgressSink:
                             )
                             gate_turn: tuple[int, int] | None = None
                             if owner == "gate":
-                                gate_turn = existing_turn or _read_worker_turn_watermark(
-                                    run_dir, name
+                                gate_turn = _max_turn(
+                                    existing_turn,
+                                    _read_worker_turn_watermark(run_dir, name),
                                 )
                             entries[key] = {
                                 "run_dir": str(run_dir),
@@ -1157,9 +1182,14 @@ class SheprdProgressSink:
                         else:
                             terminal = existing_terminal
                         if operation == "finish" and not guarded:
-                            finish_turn = incoming_turn or existing_turn
-                            if finish_turn is None and owner == "gate":
-                                finish_turn = _read_worker_turn_watermark(run_dir, name)
+                            if owner == "gate":
+                                finish_turn = _max_turn(
+                                    existing_turn,
+                                    _read_worker_turn_watermark(run_dir, name),
+                                    incoming_turn,
+                                )
+                            else:
+                                finish_turn = incoming_turn or existing_turn
                             if finish_turn is not None and (
                                 completed_turn is None or finish_turn > completed_turn
                             ):
