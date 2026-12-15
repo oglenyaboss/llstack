@@ -472,9 +472,11 @@ def test_role_files_contract() -> None:
         "_envelope.md",
         "pre-code 5-line plan",
         "real data",
-        "Surface hierarchy + 1 accent",
+        "## Design floor",
+        "DESIGN.md",
+        "own visual judgment",
+        "- Design floor:",
         "tabular-nums",
-        "`Badge`",
         "aspect",
         "contain",
         "Visible editing affordances",
@@ -484,6 +486,9 @@ def test_role_files_contract() -> None:
         "Never commit/push",
     ):
         assert fragment in designer, f"designer.md: missing {fragment}"
+    assert "Surface hierarchy + 1 accent" not in designer
+    assert "Semantic `Badge`" not in designer
+    assert "no files outside the worktree except the assigned OUTPUT_FILE." in designer
     critic = (SKILL / "roles" / "ui-critic.md").read_text(encoding="utf-8")
     for fragment in (
         "# Role: ui-critic",

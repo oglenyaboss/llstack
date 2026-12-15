@@ -82,7 +82,7 @@ Two experimental UI roles sit outside that worker gate (see [experimental/ui.md]
 | `scout` | one brief: its questions at a set depth | no | required: code context with file:line |
 | `reviewer` | one review | no | required: findings with file:line and a failure scenario, or `No findings.` |
 | `advisor` | one decision consult, before a spec or brief | no | required: advice with options, a recommendation and a switch condition |
-| `designer` (experimental, pi-only, non-builtin) | one proposal in a non-primary worktree | candidate only, never merged | required: proposal notes with composition choices and an Operate 2026 floor account |
+| `designer` (experimental, pi-only, non-builtin) | one proposal in a non-primary worktree | candidate only, never merged | required: proposal notes with composition choices and a design floor account |
 | `ui-critic` (experimental, pi-only, non-builtin) | one on-demand visual/task critique | no | required: concrete task failures with evidence, or `No task failures observed on the checked scenarios.` |
 | `researcher` | one question | no | required: sourced research brief |
 
