@@ -155,6 +155,10 @@ The harness, model and thinking come from the [config file](#configuration); `PI
 - `--agent`, `--model` and `--thinking` override the slot for that one agent.
 - `hd spawn` refuses, before it creates a pane, when the file is missing or not JSON, when the slot resolves no model, an unknown harness, a role its harness does not run, or a pi ID that is not exact, and while the environment still sets one of the `HD_*` variables that carried harness, model, thinking or pi extensions before the config file.
 
+#### Lead notifications
+
+The pi `lead-notify` extension (see [harnesses/pi/INSTALL.md](../../harnesses/pi/INSTALL.md) step 6) records lead handback through `hd notify` — `done`, `needs_decision`, `blocked`, plus `visit`/`wake`/`reply`/`progress` — and `hd ask`/`hd wait` progress updates the same snapshot (sidebar title via the delivery adapter's `publish_progress` when enabled). Worker panes are gated out of lead notifications (`HD_WORKER=1`: the extension stays inactive and `hd` rejects lead events from worker panes); delegate notify events recorded by `hd` for registered asks never alert. This build's adapter factory returns a disabled adapter with no env enable switch: snapshots, attention and unread tracking work, `delivery_attempts` stays `0`, and no platform notification is sent. Mute with `HD_NOTIFY=off` (also `0`/`false`). Diagnose with `hd status --all --json`.
+
 ## Tests
 
 ```

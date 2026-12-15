@@ -463,6 +463,7 @@ def hd_env(tmp_path: Path) -> HdEnv:
             "FAKE_DIR": str(fake),
             "FAKE_SHELL_PID": str(os.getpid()),
             "HD": str(SKILL / "hd"),
+            "HD_NOTIFY": "off",
         }
     )
     env = HdEnv(
