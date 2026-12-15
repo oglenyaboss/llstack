@@ -297,7 +297,9 @@ def _cmd_spawn(
         session_dir=run_dir / "pi-sessions",
         resume_session=Path(session) if session else None,
         extra_env=tuple(sorted(wt.worktree_env(directory).items())),
-        progress_target=progress.resolve_progress_target(environment.environment()),
+        progress_target=progress.resolve_progress_target(
+            environment.environment(), run_root=environment.run_root()
+        ),
         progress_sink=ProgressSinkSpec(kind="sheprd", run_root=str(environment.run_root())),
     )
     status = transport.spawn(launch)

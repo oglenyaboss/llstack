@@ -7,18 +7,20 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from hdlib import progress, transport
+from hdlib import locks, progress, transport
 from hdlib.locks import FileLock
 from hdlib.progress import SheprdProgressSink
 
 FAKE_SCRIPT = r"""#!/usr/bin/env python3
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -44,6 +46,14 @@ def main():
         config = json.loads(CONFIG.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         config = {}
+    marker = config.get("sigterm_marker")
+    if marker:
+        def _on_sigterm(signum, frame):
+            Path(str(marker)).write_text("term", encoding="utf-8")
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    if config.get("sigterm_ignore"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     args = sys.argv[1:]
     record = {"args": args, "env": dict(os.environ)}
     with LOG.open("a", encoding="utf-8") as handle:
@@ -103,6 +113,8 @@ def default_config() -> dict[str, Any]:
         "status_sleep_calls": 0,
         "detach_sleep_s": 0.0,
         "detach_sleep_calls": 0,
+        "sigterm_marker": None,
+        "sigterm_ignore": False,
     }
 
 
@@ -233,6 +245,15 @@ def actions_for(calls: list[dict[str, Any]], workspace: str) -> list[str]:
         ):
             actions.append(args[1])
     return actions
+
+
+def progress_argv(calls: list[dict[str, Any]]) -> list[list[str]]:
+    argv: list[list[str]] = []
+    for call in calls:
+        args = call_args(call)
+        if len(args) >= 2 and args[0] == "progress" and args[1] != "status":
+            argv.append(args)
+    return argv
 
 
 def busy_labels(calls: list[dict[str, Any]], workspace: str) -> list[str]:
@@ -440,9 +461,9 @@ def test_aggregation_across_leads_selectors_and_run_dirs(
     sink_b.clear_worker(TARGET_B, run_b, "w1")
     calls = fake_sheprd.calls()
     assert busy_labels(calls, "llstack") == [
-        "hd: 1 running (w1 · bash)",
-        "hd: 2 running (w1, w1)",
-        "hd: 1 running (w1 · bash)",
+        "w1 · bash",
+        "2× w1:bash, w1:edit",
+        "w1 · bash",
     ]
     assert actions_for(calls, "llstack") == ["busy", "busy", "busy"]
     assert actions_for(calls, "other") == ["busy"]
@@ -451,7 +472,7 @@ def test_aggregation_across_leads_selectors_and_run_dirs(
 
     calls = fake_sheprd.calls()
     assert actions_for(calls, "llstack") == ["busy", "busy", "busy", "clear"]
-    assert busy_labels(calls, "llstack")[-1] == "hd: 1 running (w1 · bash)"
+    assert busy_labels(calls, "llstack")[-1] == "w1 · bash"
     assert actions_for(calls, "other") == ["busy"]
     clear_calls = [
         call
@@ -527,7 +548,7 @@ def test_prunes_dead_stale_entry_and_clears_when_zero_remain(
     sink = make_sink(run_root, probe_fn=probe)
     sink.refresh(TARGET_A, run_a, "w1", make_status("w1"))
     sink.refresh(TARGET_B, run_b, "w2", make_status("w2"))
-    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "hd: 2 running (w1, w2)"
+    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "2× w1:bash, w2:bash"
 
     probes[(str(run_a), "w1")] = "dead"
     sink.clear_worker(TARGET_B, run_b, "w2")
@@ -552,12 +573,12 @@ def test_unknown_liveness_is_not_pruned(fake_sheprd: FakeSheprd, tmp_path: Path)
     sink.refresh(TARGET_A, run_a, "w1", make_status("w1"))
     sink.refresh(TARGET_B, run_b, "w2", make_status("w2"))
     sink.refresh(TARGET_B, run_b, "w2", make_status("w2"))
-    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "hd: 2 running (w1, w2)"
+    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "2× w1:bash, w2:bash"
 
     sink.clear_worker(TARGET_B, run_b, "w2")
     calls = fake_sheprd.calls()
-    assert actions_for(calls, "llstack") == ["busy", "busy", "busy", "busy"]
-    assert busy_labels(calls, "llstack")[-1] == "hd: 1 running (w1 · bash)"
+    assert actions_for(calls, "llstack") == ["busy", "busy", "busy"]
+    assert busy_labels(calls, "llstack")[-1] == "w1 · bash"
     assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 1
 
 
@@ -576,7 +597,7 @@ def test_probe_exception_keeps_entry(fake_sheprd: FakeSheprd, tmp_path: Path) ->
     sink = make_sink(run_root, probe_fn=probe)
     sink.refresh(TARGET_A, run_a, "w1", make_status("w1"))
     sink.refresh(TARGET_B, run_b, "w2", make_status("w2"))
-    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "hd: 2 running (w1, w2)"
+    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "2× w1:bash, w2:bash"
 
 
 def test_refresh_uses_captured_selector_not_os_environ(
@@ -670,7 +691,7 @@ def test_corrupt_state_file_is_tolerated(fake_sheprd: FakeSheprd, tmp_path: Path
 
     sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="edit"))
     calls = fake_sheprd.calls()
-    assert busy_labels(calls, "llstack")[-1] == "hd: 1 running (w1 · edit)"
+    assert busy_labels(calls, "llstack")[-1] == "w1 · edit"
     payload = state_for_workspace(run_root, TARGET_A.workspace_key)
     assert len(workers_of(payload)) == 1
 
@@ -715,7 +736,11 @@ def test_lock_contention_is_non_fatal_no_raise(fake_sheprd: FakeSheprd, tmp_path
     sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
     fake_sheprd.clear_calls()
 
-    lock_files = sorted((run_root / "_progress").rglob(".progress.flock"))
+    lock_files = [
+        path
+        for path in sorted((run_root / "_progress").rglob(".progress.flock"))
+        if path.parent.name == progress._workspace_digest(TARGET_A.workspace_key)
+    ]
     assert len(lock_files) == 1
     contended = SheprdProgressSink(
         run_root, probe_fn=alive_probe, timeout_s=0.5, lock_timeout_s=0.2
@@ -789,9 +814,9 @@ def test_concurrent_final_clears_under_hung_sheprd_commit_all(
     "probe_result,expected_actions,expected_workers",
     [
         ("dead", ["busy", "clear"], 0),
-        ("unknown", ["busy", "busy"], 1),
-        ("alive", ["busy", "busy"], 1),
-        ("exception", ["busy", "busy"], 1),
+        ("unknown", ["busy"], 1),
+        ("alive", ["busy"], 1),
+        ("exception", ["busy"], 1),
     ],
 )
 def test_unknown_refresh_probes_own_entry(
@@ -909,3 +934,512 @@ def test_invalid_utf8_state_file_is_tolerated(fake_sheprd: FakeSheprd, tmp_path:
     sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
     assert actions_for(fake_sheprd.calls(), "llstack")[-1] == "busy"
     assert len(workers_of(state_for_workspace(run_root, TARGET_A.workspace_key))) == 1
+
+
+def test_compact_label_single_worker_states_and_truncation(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    counter = {"n": 0}
+
+    def fresh() -> tuple[SheprdProgressSink, Path]:
+        counter["n"] += 1
+        run_root = tmp_path / f"single-{counter['n']}"
+        run_dir = tmp_path / f"single-run-{counter['n']}"
+        run_dir.mkdir()
+        return make_sink(run_root), run_dir
+
+    def last_label() -> str:
+        labels = busy_labels(fake_sheprd.calls(), "llstack")
+        assert labels
+        return labels[-1]
+
+    sink, run_dir = fresh()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="starting", tool=None))
+    assert last_label() == "w1 · start"
+
+    sink, run_dir = fresh()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working", tool=None))
+    assert last_label() == "w1 · think"
+
+    sink, run_dir = fresh()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working", tool="bash"))
+    assert last_label() == "w1 · bash"
+
+    sink, run_dir = fresh()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="blocked_ui", tool="bash"))
+    assert last_label() == "! w1 · blocked"
+
+    sink, run_dir = fresh()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working", tool="bash"))
+    sink.set_phase(TARGET_A, run_dir, "w1", "check", owner="gate")
+    assert last_label() == "w1 · check"
+    sink.set_phase(TARGET_A, run_dir, "w1", "fix 1/2", owner="gate")
+    assert last_label() == "w1 · fix 1/2"
+
+    sink, run_dir = fresh()
+    sink.refresh(
+        TARGET_A,
+        run_dir,
+        "very-long-worker-name-here",
+        make_status("very-long-worker-name-here", state="working", tool="bash"),
+    )
+    label = last_label()
+    assert label == "very-long-worker… · bash"
+    assert len(label) == 24
+    assert "hd: 1 running" not in label
+
+
+def test_compact_label_multi_worker_tiers(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    def run_case(
+        suffix: str,
+        specs: list[tuple[str, transport.WorkerState, str | None]],
+        expected: str,
+    ) -> None:
+        run_root = tmp_path / f"multi-{suffix}"
+        sink = make_sink(run_root)
+        for index, (name, state, tool) in enumerate(specs):
+            run_dir = tmp_path / f"multi-{suffix}-{index}"
+            run_dir.mkdir()
+            sink.refresh(TARGET_A, run_dir, name, make_status(name, state=state, tool=tool))
+        labels = busy_labels(fake_sheprd.calls(), "llstack")
+        assert labels
+        label = labels[-1]
+        assert label == expected
+        assert len(label) <= 24
+        assert "hd: 2 running" not in label
+        assert "running" not in label
+
+    run_case(
+        "tier1",
+        [("w1", "working", "bash"), ("w2", "working", "edit")],
+        "2× w1:bash, w2:edit",
+    )
+    run_case(
+        "tier3",
+        [("worker-alpha", "working", "bash"), ("worker-beta", "working", "edit")],
+        "2× worker-alpha +1",
+    )
+    run_case(
+        "tier2",
+        [
+            ("w1", "working", "bash"),
+            ("w2", "working", "edit"),
+            ("w3", "working", "read"),
+        ],
+        "3× w1, w2, w3",
+    )
+    run_case(
+        "blocked",
+        [("w1", "blocked_ui", "bash"), ("w2", "working", "bash")],
+        "! w1 blocked (+1)",
+    )
+
+
+def test_sigterm_before_sigkill_cleanup_marker_and_kill_fallback(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert progress.REMOTE_SHIM_TIMEOUT_S == 5.0
+    assert progress.DEFAULT_TIMEOUT_S == 2.0
+    marker = tmp_path / "sigterm-marker"
+    fake_sheprd.clear_calls()
+    fake_sheprd.set_config(busy_sleep_s=5.0, busy_sleep_calls=1, sigterm_marker=str(marker))
+    run_dir = tmp_path / "run-term"
+    run_dir.mkdir()
+    sink = SheprdProgressSink(tmp_path / "root-term", probe_fn=alive_probe, timeout_s=0.3)
+    started = time.monotonic()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
+    assert time.monotonic() - started < 1.2
+    assert marker.is_file()
+
+    fake_sheprd.clear_calls()
+    fake_sheprd.set_config(busy_sleep_s=5.0, busy_sleep_calls=1, sigterm_ignore=True)
+    run_dir2 = tmp_path / "run-kill"
+    run_dir2.mkdir()
+    sink2 = SheprdProgressSink(tmp_path / "root-kill", probe_fn=alive_probe, timeout_s=0.3)
+    started = time.monotonic()
+    sink2.refresh(TARGET_A, run_dir2, "w1", make_status("w1"))
+    assert time.monotonic() - started < 1.2
+
+    install_remote_shim(fake_sheprd, tmp_path, monkeypatch)
+    fake_sheprd.clear_calls()
+    fake_sheprd.set_config(status_sleep_s=2.3, status_sleep_calls=1)
+    started = time.monotonic()
+    target = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"})
+    assert time.monotonic() - started >= 2.2
+    assert target == TARGET_A
+
+
+def test_selector_cache_skips_probe_within_ttl_and_keeps_stale_on_failure(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "run-root"
+    first = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"}, run_root=run_root)
+    assert first == TARGET_A
+    status_calls = [
+        call for call in fake_sheprd.calls() if call_args(call) == ["progress", "status", "--json"]
+    ]
+    assert len(status_calls) == 1
+    second = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"}, run_root=run_root)
+    assert second == TARGET_A
+    status_calls = [
+        call for call in fake_sheprd.calls() if call_args(call) == ["progress", "status", "--json"]
+    ]
+    assert len(status_calls) == 1
+
+    cache_files = sorted((run_root / "_progress" / "_selectors").glob("*.json"))
+    assert len(cache_files) == 1
+    data: Any = json.loads(cache_files[0].read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    for key in ("at", "cached_at", "ts", "timestamp"):
+        if key in data:
+            data[key] = time.time() - 301.0
+    if "expires_at" in data:
+        data["expires_at"] = time.time() - 1.0
+    cache_files[0].write_text(json.dumps(data), encoding="utf-8")
+
+    fake_sheprd.set_config(status_exit=5)
+    third = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"}, run_root=run_root)
+    assert third == TARGET_A
+    assert third != transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+
+
+def test_resolve_cached_progress_target_never_probes_sheprd(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "run-root"
+    resolved = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"}, run_root=run_root)
+    assert resolved == TARGET_A
+    fake_sheprd.clear_calls()
+    cached = progress.resolve_cached_progress_target({"HC_TERMINAL_ID": "t2"}, run_root=run_root)
+    assert cached == TARGET_A
+    assert fake_sheprd.calls() == []
+
+    run_root2 = tmp_path / "run-root2"
+    run_dir = tmp_path / "run-meta"
+    run_dir.mkdir()
+    (run_dir / "w1.meta.json").write_text(
+        json.dumps({"progress_target": TARGET_C.to_dict()}), encoding="utf-8"
+    )
+    from_meta = progress.resolve_cached_progress_target(
+        {"HERDR_WORKSPACE_ID": "w9"}, run_root=run_root2, run_dir=run_dir, name="w1"
+    )
+    assert from_meta == TARGET_C
+    mismatched = progress.resolve_cached_progress_target(
+        {"HC_TERMINAL_ID": "t2"}, run_root=run_root2, run_dir=run_dir, name="w1"
+    )
+    assert mismatched == transport.ProgressTarget(
+        "HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2"
+    )
+    empty_dir = tmp_path / "run-empty"
+    empty_dir.mkdir()
+    fallback = progress.resolve_cached_progress_target(
+        {"HERDR_WORKSPACE_ID": "w9"}, run_root=run_root2, run_dir=empty_dir, name="w1"
+    )
+    assert fallback == transport.ProgressTarget(
+        "HERDR_WORKSPACE_ID", "w9", "selector:HERDR_WORKSPACE_ID:w9"
+    )
+    (run_dir / "w2.meta.json").write_text("not json", encoding="utf-8")
+    corrupt = progress.resolve_cached_progress_target(
+        {"HERDR_WORKSPACE_ID": "w9"}, run_root=run_root2, run_dir=run_dir, name="w2"
+    )
+    assert corrupt == fallback
+    assert progress.resolve_cached_progress_target({}, run_root=run_root2) is None
+    assert fake_sheprd.calls() == []
+
+
+def test_migrates_selector_bucket_to_canonical(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    run_root = tmp_path / "run-root"
+    run1 = tmp_path / "run1"
+    run2 = tmp_path / "run2"
+    run1.mkdir()
+    run2.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink1 = make_sink(run_root)
+    sink1.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+    resolved = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"}, run_root=run_root)
+    assert resolved == TARGET_A
+    sink2 = make_sink(run_root)
+    sink2.refresh(TARGET_A, run2, "w2", make_status("w2", tool="edit"))
+
+    canonical = state_for_workspace(run_root, "sheprd:Local:llstack")
+    names = {
+        str(entry.get("name"))
+        for entry in workers_of(canonical).values()
+        if isinstance(entry, dict)
+    }
+    assert names == {"w1", "w2"}
+    assert busy_labels(fake_sheprd.calls(), "llstack")[-1] == "2× w1:bash, w2:edit"
+    old = state_for_workspace(run_root, "selector:HC_TERMINAL_ID:t2")
+    assert workers_of(old) == {}
+
+    sink1.finish_worker(selector_target, run1, "w1", "ok")
+    calls = fake_sheprd.calls()
+    assert busy_labels(calls, "llstack")[-1] == "w2 · edit"
+    assert actions_for(calls, "llstack") == ["busy", "busy", "busy"]
+
+
+def test_deduplicates_delivery_within_ttl_and_retries_after_failure(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    busy = [args for args in progress_argv(fake_sheprd.calls()) if args[:2] == ["progress", "busy"]]
+    assert busy == [["progress", "busy", "--label", "w1 · bash"]]
+    delivered_files = sorted(run_root.rglob("delivered.json"))
+    assert len(delivered_files) == 1
+    delivered: Any = json.loads(delivered_files[0].read_text(encoding="utf-8"))
+    assert delivered["action"] == "busy"
+    assert delivered["label"] == "w1 · bash"
+    assert isinstance(delivered["at"], (int, float))
+
+    run_root2 = tmp_path / "run-root2"
+    run_dir2 = tmp_path / "run2"
+    run_dir2.mkdir()
+    fake_sheprd.clear_calls()
+    fake_sheprd.set_config(exit_code=5)
+    sink2 = make_sink(run_root2)
+    sink2.refresh(TARGET_A, run_dir2, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_code=0)
+    sink2.refresh(TARGET_A, run_dir2, "w1", make_status("w1", tool="bash"))
+    busy2 = [
+        args for args in progress_argv(fake_sheprd.calls()) if args[:2] == ["progress", "busy"]
+    ]
+    assert busy2 == [
+        ["progress", "busy", "--label", "w1 · bash"],
+        ["progress", "busy", "--label", "w1 · bash"],
+    ]
+
+
+def test_gate_phase_and_terminal_outcome_labels(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    outcomes: list[tuple[str, list[str]]] = [
+        ("ok", ["progress", "done", "--label", "w1 · ok"]),
+        ("fail", ["progress", "failed", "--label", "w1 · fail"]),
+        ("err", ["progress", "failed", "--label", "w1 · err"]),
+        ("exit", ["progress", "failed", "--label", "w1 · exit"]),
+        ("decide", ["progress", "failed", "--label", "w1 · decide"]),
+        ("clear", ["progress", "clear"]),
+    ]
+    for index, (outcome, expected) in enumerate(outcomes):
+        run_root = tmp_path / f"term-{index}"
+        run_dir = tmp_path / f"term-run-{index}"
+        run_dir.mkdir()
+        sink = make_sink(run_root)
+        sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+        fake_sheprd.clear_calls()
+        sink.finish_worker(TARGET_A, run_dir, "w1", outcome)
+        assert progress_argv(fake_sheprd.calls()) == [expected]
+
+    run_root = tmp_path / "term-other"
+    run_a = tmp_path / "term-other-a"
+    run_b = tmp_path / "term-other-b"
+    run_a.mkdir()
+    run_b.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_a, "w1", make_status("w1", tool="bash"))
+    sink.refresh(TARGET_A, run_b, "w2", make_status("w2", tool="edit"))
+    fake_sheprd.clear_calls()
+    sink.finish_worker(TARGET_A, run_a, "w1", "ok")
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "busy", "--label", "w2 · edit"]]
+
+    run_root = tmp_path / "gate-root"
+    run_dir = tmp_path / "gate-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.clear_calls()
+    sink.set_phase(TARGET_A, run_dir, "w1", "check", owner="gate")
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "busy", "--label", "w1 · check"]]
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok", owner="holder")
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="idle"))
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "busy", "--label", "w1 · check"]]
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", state="working", tool="edit"))
+    assert progress_argv(fake_sheprd.calls())[-1] == [
+        "progress",
+        "busy",
+        "--label",
+        "w1 · edit",
+    ]
+    sink.finish_worker(TARGET_A, run_dir, "w1", "fail", owner="gate")
+    assert progress_argv(fake_sheprd.calls())[-1] == [
+        "progress",
+        "failed",
+        "--label",
+        "w1 · fail",
+    ]
+
+
+def test_review_f7_truncate_preserves_suffix_at_zero_avail() -> None:
+    result = progress._truncate_name("worker", "", " · " + "a" * 20)
+    assert result == "… · " + "a" * 20
+    assert len(result) == 24
+
+
+def test_review_f1_delayed_holder_finish_does_not_overwrite_gate_failure(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_locked = locks._locked
+
+    def run_case(*, guarded: bool, suffix: str) -> None:
+        run_root = tmp_path / f"f1-{suffix}"
+        run_dir = tmp_path / f"f1-run-{suffix}"
+        run_dir.mkdir()
+        sink = make_sink(run_root)
+        sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+        if guarded:
+            sink.set_phase(TARGET_A, run_dir, "w1", "check", owner="gate")
+        fake_sheprd.clear_calls()
+        paused = [False]
+
+        @contextmanager
+        def pause(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+            if lock_path.name == ".delivery.flock" and not paused[0]:
+                paused[0] = True
+                monkeypatch.setattr(progress, "_locked", original_locked)
+                sink.finish_worker(TARGET_A, run_dir, "w1", "fail", owner="gate")
+            with original_locked(lock_path, *args, **kwargs) as locked:
+                yield locked
+
+        monkeypatch.setattr(progress, "_locked", pause)
+        sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+        monkeypatch.setattr(progress, "_locked", original_locked)
+        assert progress_argv(fake_sheprd.calls()) == [
+            ["progress", "failed", "--label", "w1 · fail"]
+        ]
+
+    run_case(guarded=False, suffix="plain")
+    run_case(guarded=True, suffix="guarded")
+
+
+def test_review_f2_selector_delivery_redirects_after_migration(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "f2-root"
+    run1 = tmp_path / "f2-run1"
+    run2 = tmp_path / "f2-run2"
+    run1.mkdir()
+    run2.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink = make_sink(run_root)
+    original_locked = locks._locked
+    paused = [False]
+
+    def migrate() -> None:
+        progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+        sink.refresh(TARGET_A, run2, "w2", make_status("w2", tool="bash"))
+
+    @contextmanager
+    def pause(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        if lock_path.name == ".delivery.flock" and not paused[0]:
+            paused[0] = True
+            monkeypatch.setattr(progress, "_locked", original_locked)
+            migrate()
+        with original_locked(lock_path, *args, **kwargs) as locked:
+            yield locked
+
+    monkeypatch.setattr(progress, "_locked", pause)
+    sink.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+    argv = progress_argv(fake_sheprd.calls())
+    assert ["progress", "clear"] not in argv
+    assert ["progress", "busy", "--label", "2× w1:bash, w2:bash"] in argv
+    canonical = state_for_workspace(run_root, TARGET_A.workspace_key)
+    names = {
+        str(entry.get("name"))
+        for entry in workers_of(canonical).values()
+        if isinstance(entry, dict)
+    }
+    assert names == {"w1", "w2"}
+
+
+def test_review_f3_selector_writer_rechecks_and_upgrades_under_lock(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "f3-root"
+    run1 = tmp_path / "f3-run1"
+    run2 = tmp_path / "f3-run2"
+    run1.mkdir()
+    run2.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink = make_sink(run_root)
+    original_locked = locks._locked
+    paused = [False]
+
+    def migrate() -> None:
+        progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+        sink.refresh(TARGET_A, run2, "w2", make_status("w2", tool="bash"))
+
+    @contextmanager
+    def pause(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        if lock_path.name == ".progress.flock" and not paused[0]:
+            paused[0] = True
+            monkeypatch.setattr(progress, "_locked", original_locked)
+            migrate()
+        with original_locked(lock_path, *args, **kwargs) as locked:
+            yield locked
+
+    monkeypatch.setattr(progress, "_locked", pause)
+    sink.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+    canonical = state_for_workspace(run_root, TARGET_A.workspace_key)
+    names = {
+        str(entry.get("name"))
+        for entry in workers_of(canonical).values()
+        if isinstance(entry, dict)
+    }
+    assert names == {"w1", "w2"}
+    selector_payloads = [
+        payload
+        for payload in state_payloads(run_root)
+        if payload.get("workspace_key") == selector_target.workspace_key
+    ]
+    assert all(workers_of(payload) == {} for payload in selector_payloads)
+    labels = busy_labels(fake_sheprd.calls(), "llstack")
+    assert labels[-1] in {"2× w2:bash, w1:bash", "2× w1:bash, w2:bash"}
+
+
+def test_review_f4_migration_preserves_selector_on_canonical_oserror(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "f4-root"
+    run1 = tmp_path / "f4-run1"
+    run2 = tmp_path / "f4-run2"
+    run1.mkdir()
+    run2.mkdir()
+    selector_target = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+    sink = make_sink(run_root)
+    sink.refresh(selector_target, run1, "w1", make_status("w1", tool="bash"))
+    original_persist = sink._persist_entries
+
+    def failing_persist(target: transport.ProgressTarget, *args: Any, **kwargs: Any) -> None:
+        if target == TARGET_A:
+            raise OSError("disk full")
+        original_persist(target, *args, **kwargs)
+
+    monkeypatch.setattr(sink, "_persist_entries", failing_persist)
+    progress._write_selector_cache(run_root, "HC_TERMINAL_ID", "t2", TARGET_A.workspace_key)
+    sink.refresh(TARGET_A, run2, "w2", make_status("w2", tool="bash"))
+    selector_state = state_for_workspace(run_root, selector_target.workspace_key)
+    names = {
+        str(entry.get("name"))
+        for entry in workers_of(selector_state).values()
+        if isinstance(entry, dict)
+    }
+    assert names == {"w1"}
+
+
+def test_review_f6_failed_holder_delivery_retries_terminal(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "f6-root"
+    run_dir = tmp_path / "f6-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_code=5)
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    fake_sheprd.set_config(exit_code=0)
+    fake_sheprd.clear_calls()
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok", owner="holder")
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "done", "--label", "w1 · ok"]]

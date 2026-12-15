@@ -2385,3 +2385,40 @@ def test_wait_keeps_dispatch_in_progress_ask_pending(paths: Paths, fake: FakeHer
     settled = wait.wait_one("w1", 5000, transport=client_of(fake))
     assert "STATUS: done" in settled
     assert state.exists("w1", "ask-end")
+
+
+def test_review_f5_settle_cancelled_bounds_progress_by_deadline(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hdlib.progress as progress_module
+
+    setup_agent(paths, fake)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+
+    def slow_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Any = None,
+    ) -> tuple[int, str]:
+        time.sleep(min(0.35, timeout_s) if timeout_s is not None else 0.35)
+        return 0, ""
+
+    monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
+    started = time.monotonic()
+    result = ask.settle_ask(
+        "w1", 100, transport=client_of(fake), deadline=time.monotonic() + 0.1, turn=turn
+    )
+    elapsed = time.monotonic() - started
+    assert result == ask.Settlement("STATUS: cancelled", True)
+    assert elapsed < 0.25

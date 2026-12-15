@@ -13,7 +13,20 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import brief as briefs
-from . import config, gates, gitops, inspect, journal, locks, reply, spawn, state, verify, wt
+from . import (
+    config,
+    gates,
+    gitops,
+    inspect,
+    journal,
+    locks,
+    progress,
+    reply,
+    spawn,
+    state,
+    verify,
+    wt,
+)
 from . import env as environment
 from .errors import HdError
 from .locks import settle_lock
@@ -268,6 +281,76 @@ def _prompt_turn(name: str, message: str, transport: WorkerTransport) -> int:
     return turn_id
 
 
+def _report_phase(
+    name: str, phase: str, transport: WorkerTransport, deadline: float | None = None
+) -> None:
+    timeout_s: float | None = None
+    lock_timeout_s: float | None = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.02:
+            return
+        timeout_s = max(0.02, remaining * 0.45)
+        lock_timeout_s = max(0.02, remaining * 0.35)
+    try:
+        run_dir = environment.run_dir()
+        target = progress.resolve_cached_progress_target(
+            environment.environment(),
+            run_root=environment.run_root(),
+            run_dir=run_dir,
+            name=name,
+        )
+        if target is not None:
+            progress.report_phase(
+                environment.run_root(),
+                target,
+                run_dir,
+                name,
+                phase,
+                owner="gate",
+                probe_fn=transport.probe,
+                timeout_s=timeout_s,
+                lock_timeout_s=lock_timeout_s,
+            )
+    except Exception:
+        return
+
+
+def _report_outcome(
+    name: str, outcome: str, transport: WorkerTransport, deadline: float | None = None
+) -> None:
+    timeout_s: float | None = None
+    lock_timeout_s: float | None = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.02:
+            return
+        timeout_s = max(0.02, remaining * 0.45)
+        lock_timeout_s = max(0.02, remaining * 0.35)
+    try:
+        run_dir = environment.run_dir()
+        target = progress.resolve_cached_progress_target(
+            environment.environment(),
+            run_root=environment.run_root(),
+            run_dir=run_dir,
+            name=name,
+        )
+        if target is not None:
+            progress.report_outcome(
+                environment.run_root(),
+                target,
+                run_dir,
+                name,
+                outcome,
+                owner="gate",
+                probe_fn=transport.probe,
+                timeout_s=timeout_s,
+                lock_timeout_s=lock_timeout_s,
+            )
+    except Exception:
+        return
+
+
 def _pending_superseded(name: str, pending: dict[str, Any]) -> bool:
     old_turn_id = pending["data"].get("old_turn_id")
     current_turn_id = state.read_turn_id(name)
@@ -317,6 +400,8 @@ def dispatch_pending_prompt(
         prefix = str(data.get("output") or "")
     if record_prefix and prefix:
         state.write(name, "pending-prefix", prefix)
+    if kind == "fallback":
+        _report_phase(name, "fallback", transport, deadline=deadline)
     try:
         _prompt_turn(name, str(pending["message"]), transport)
     except HdError:
@@ -340,6 +425,7 @@ def advance_fallback_pending(
     if data.get("phase") != "pre":
         return pending
     _check_deadline(deadline)
+    _report_phase(name, "fallback", transport, deadline=deadline)
     line = _fallback_switch(name, str(data.get("error") or "provider error"), transport=transport)
     archived = data.get("archived")
     state.append_archived_provider_errors(
@@ -1079,6 +1165,7 @@ def _settle_ask_inner(
         lines = ["STATUS: cancelled"]
         if turn.error:
             lines.append(turn.error)
+        _report_outcome(name, "clear", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "worker_exited":
         _check_deadline(deadline)
@@ -1088,6 +1175,7 @@ def _settle_ask_inner(
             lines.append(turn.error)
         elif turn.text:
             lines.append(turn.text)
+        _report_outcome(name, "exit", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "local_error":
         _check_deadline(deadline)
@@ -1097,6 +1185,7 @@ def _settle_ask_inner(
             turn.error or "local error",
             f"agent={kind} model={state.read_model(name)}",
         ]
+        _report_outcome(name, "err", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     text = turn.text or _reply_text(name, transport)
     if turn.status == "provider_error":
@@ -1241,6 +1330,12 @@ def _settle_ask_inner(
                         else "STATUS: provider_error"
                     ),
                 )
+            _report_outcome(
+                name,
+                "fail" if lines and lines[0] == "STATUS: failed" else "err",
+                transport,
+                deadline=deadline,
+            )
             return Settlement("\n".join(lines), True)
         failed_at = _error_ts(name, transport)
         retry_message = (
@@ -1287,6 +1382,7 @@ def _settle_ask_inner(
     check_env.update(wt.worktree_env(cwd))
     gate_start = int(time.time())
     if check and role != "ui-critic":
+        _report_phase(name, "check", transport, deadline=deadline)
         check_rc_value, check_out = verify.run_check(
             check,
             cwd=cwd,
@@ -1492,6 +1588,7 @@ def _settle_ask_inner(
     claims_path.unlink(missing_ok=True)
     out_path = state.read_out(name)
     if role in config.CODE_CLAIMS_ROLES and out_path and Path(out_path).is_file():
+        _report_phase(name, "claims", transport, deadline=deadline)
         claims = verify.run_claims(
             Path(out_path).read_text(encoding="utf-8", errors="replace"),
             cwd=cwd,
@@ -1507,6 +1604,17 @@ def _settle_ask_inner(
         _clear_red_artifacts(name)
     try:
         if role not in ("ui-critic", "designer"):
+            if (
+                (role or "worker") == "worker"
+                and state.read(name, "check-exit").strip() == "0"
+                and not state.exists(name, "concurrent")
+                and not state.red_skip(name)
+                and bool(changed)
+                and reply.reply_done(text)
+                and bool(_tests)
+                and bool(red_files)
+            ):
+                _report_phase(name, "red", transport, deadline=deadline)
             red_rc = verify.run_red(
                 red_check,
                 cwd=cwd,
@@ -1627,6 +1735,7 @@ def _settle_ask_inner(
             needs_decision_claims=needs_decision_claims,
         )
         output = f"--- autofix {rounds}/{AUTOFIX_LIMIT}: {reason}\n{message}"
+        _report_phase(name, f"fix {rounds}/{AUTOFIX_LIMIT}", transport, deadline=deadline)
         _check_deadline(deadline)
         state.write_pending(
             name,
@@ -1722,6 +1831,23 @@ def _settle_ask_inner(
         now=datetime.fromtimestamp(gate_end).astimezone(),
         status_override=f"STATUS: {critic_kind}" if critic_kind is not None else None,
     )
+    if (
+        reply.reply_failed(result_text)
+        or critic_kind is not None
+        or check_fail
+        or outside_fail
+        or claims_fail
+        or red_fail
+        or designer_unverifiable_reason is not None
+    ):
+        final_outcome = "fail"
+    elif reply.reply_needs_decision(result_text):
+        final_outcome = "decide"
+    elif reply.reply_done(result_text):
+        final_outcome = "ok"
+    else:
+        final_outcome = "fail"
+    _report_outcome(name, final_outcome, transport, deadline=deadline)
     return Settlement("\n".join(parts), True)
 
 

@@ -1857,29 +1857,27 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
         t1 = transport.prompt(case.run_dir, "w1", "task-one")
         t2 = transport.prompt(case.run_dir, "w2", "task-two")
 
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            labels = [
+        def busy_labels_now() -> list[str]:
+            return [
                 args[3]
                 for args in read_sheprd_calls()
                 if len(args) >= 4 and args[:3] == ["progress", "busy", "--label"]
             ]
-            if any("2 running" in label for label in labels):
-                break
-            time.sleep(0.05)
-        labels = [
-            args[3]
-            for args in read_sheprd_calls()
-            if len(args) >= 4 and args[:3] == ["progress", "busy", "--label"]
-        ]
-        assert any("2 running" in label for label in labels), f"expected 2 running in {labels}"
+
+        wait_until(
+            lambda: "2× w1:read, w2:read" in busy_labels_now(),
+            "parallel compact busy label",
+        )
 
         release_w1.write_text("go", encoding="utf-8")
         r1 = transport.wait_handle(case.run_dir, "w1", t1).wait(timeout_s=5.0)
         assert r1 is not None and r1.status == "done"
         transport.ack_turn(case.run_dir, "w1", t1)
 
-        time.sleep(0.2)
+        wait_until(
+            lambda: bool(busy_labels_now()) and busy_labels_now()[-1] == "w2 · read",
+            "w2 only busy after w1 done",
+        )
         mid_calls = read_sheprd_calls()
         progress_actions = [
             args[1]
@@ -1887,34 +1885,32 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
             if len(args) >= 2 and args[0] == "progress" and args[1] in ("busy", "clear")
         ]
         assert progress_actions[-1] == "busy", f"expected busy while w2 runs, got {mid_calls}"
-        busy_after_w1 = [
-            args[3]
-            for args in mid_calls
-            if len(args) >= 4 and args[:3] == ["progress", "busy", "--label"]
-        ]
-        assert "1 running" in busy_after_w1[-1]
+        busy_after_w1 = busy_labels_now()
+        assert busy_after_w1[-1] == "w2 · read"
 
         release_w2.write_text("go", encoding="utf-8")
         r2 = transport.wait_handle(case.run_dir, "w2", t2).wait(timeout_s=5.0)
         assert r2 is not None and r2.status == "done"
         transport.ack_turn(case.run_dir, "w2", t2)
 
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            final_actions = [
-                args[1]
-                for args in read_sheprd_calls()
-                if len(args) >= 2 and args[0] == "progress" and args[1] in ("busy", "clear")
+        def saw_w2_done() -> bool:
+            progress_calls = [
+                args for args in read_sheprd_calls() if len(args) >= 2 and args[0] == "progress"
             ]
-            if final_actions and final_actions[-1] == "clear":
-                break
-            time.sleep(0.05)
-        final_actions = [
-            args[1]
-            for args in read_sheprd_calls()
-            if len(args) >= 2 and args[0] == "progress" and args[1] in ("busy", "clear")
+            return bool(progress_calls) and progress_calls[-1] == [
+                "progress",
+                "done",
+                "--label",
+                "w2 · ok",
+            ]
+
+        wait_until(saw_w2_done, "w2 done progress")
+        final_progress = [
+            args for args in read_sheprd_calls() if len(args) >= 2 and args[0] == "progress"
         ]
-        assert final_actions[-1] == "clear"
+        assert final_progress[-1] == ["progress", "done", "--label", "w2 · ok"]
+        final_actions = [args[1] for args in final_progress if args[1] in ("busy", "clear")]
+        assert final_actions[-1] == "busy"
     finally:
         with contextlib.suppress(Exception):
             transport.stop(case.run_dir, "w1")

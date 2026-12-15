@@ -10,8 +10,9 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from .errors import HdError
 from .locks import _locked
@@ -32,6 +33,10 @@ REMOTE_SHIM = Path(".local/state/herdr/gpui/bin/herdr-gpui")
 ACTIVE_STATES = frozenset({"starting", "working", "blocked_ui"})
 INACTIVE_STATES = frozenset({"idle", "dead"})
 DEFAULT_TIMEOUT_S = 2.0
+REMOTE_SHIM_TIMEOUT_S = 5.0
+SELECTOR_CACHE_TTL_S = 300.0
+DELIVERY_DEDUP_TTL_S = 600.0
+MAX_LABEL_LEN = 24
 
 
 def _clean_env(
@@ -65,17 +70,23 @@ def _sheprd_command(env: Mapping[str, str]) -> str | None:
     return None
 
 
+def _is_remote_shim(executable: str) -> bool:
+    return executable.endswith(REMOTE_SHIM.as_posix())
+
+
 def _run_sheprd(
     args: list[str],
     env_var: str,
     value: str,
-    timeout_s: float,
+    timeout_s: float | None = None,
     base: Mapping[str, str] | None = None,
 ) -> tuple[int, str] | None:
     env = _clean_env(env_var, value, base)
     executable = _sheprd_command(env)
     if executable is None:
         return None
+    cap_s = REMOTE_SHIM_TIMEOUT_S if _is_remote_shim(executable) else DEFAULT_TIMEOUT_S
+    effective_timeout_s = cap_s if timeout_s is None else max(0.0, min(timeout_s, cap_s))
     try:
         process = subprocess.Popen(
             [executable, *args[1:]],
@@ -86,29 +97,126 @@ def _run_sheprd(
         )
     except OSError:
         return None
-    effective_timeout_s = max(0.0, min(timeout_s, DEFAULT_TIMEOUT_S))
     try:
         stdout, _stderr = process.communicate(timeout=effective_timeout_s)
     except subprocess.TimeoutExpired:
+        grace_s = min(1.5, effective_timeout_s * 0.5)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGTERM)
         except OSError:
             with contextlib.suppress(OSError):
-                process.kill()
+                process.terminate()
+        try:
+            process.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                with contextlib.suppress(OSError, ValueError):
+                    process.kill()
+            with contextlib.suppress(Exception):
+                process.wait(timeout=0.5)
+        except OSError:
+            pass
         for stream in (process.stdout, process.stderr):
             if stream is not None:
                 with contextlib.suppress(OSError, ValueError):
                     stream.close()
-        with contextlib.suppress(Exception):
-            process.wait(timeout=0.2)
         return None
     except OSError:
         return None
     return process.returncode, stdout.decode("utf-8", errors="replace")
 
 
+def _selector_digest(env_var: str, value: str) -> str:
+    return hashlib.sha256(f"{env_var}={value}".encode()).hexdigest()[:16]
+
+
+def _selector_cache_path(run_root: Path, env_var: str, value: str) -> Path:
+    return run_root / "_progress" / "_selectors" / f"{_selector_digest(env_var, value)}.json"
+
+
+def _read_selector_cache(path: Path, env_var: str, value: str) -> tuple[str, float] | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        data: Any = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    workspace_key = data.get("workspace_key")
+    if not isinstance(workspace_key, str) or not workspace_key.startswith("sheprd:"):
+        return None
+    if "env_var" in data and data.get("env_var") != env_var:
+        return None
+    if "value" in data and str(data.get("value")) != value:
+        return None
+    at_raw: Any = data.get("at", data.get("cached_at", data.get("ts", data.get("timestamp"))))
+    at = float(at_raw) if isinstance(at_raw, (int, float)) else 0.0
+    return workspace_key, at
+
+
+def _load_selector_cache(run_root: Path, env_var: str, value: str) -> tuple[str, float] | None:
+    specific = _selector_cache_path(run_root, env_var, value)
+    cached = _read_selector_cache(specific, env_var, value)
+    if cached is not None:
+        return cached
+    selectors_dir = run_root / "_progress" / "_selectors"
+    try:
+        candidates = sorted(selectors_dir.glob("*.json"))
+    except OSError:
+        return None
+    for candidate in candidates:
+        if candidate == specific:
+            continue
+        cached = _read_selector_cache(candidate, env_var, value)
+        if cached is not None:
+            return cached
+    return None
+
+
+def _write_selector_cache(run_root: Path, env_var: str, value: str, workspace_key: str) -> None:
+    path = _selector_cache_path(run_root, env_var, value)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    lock_path = (
+        run_root
+        / "_progress"
+        / _workspace_digest(f"selector:{env_var}:{value}")
+        / ".progress.flock"
+    )
+
+    def write_cache() -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "env_var": env_var,
+                "value": value,
+                "workspace_key": workspace_key,
+                "at": time.time(),
+            }
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+    try:
+        with _locked(lock_path, "progress lock busy", 1.0):
+            write_cache()
+    except Exception:
+        write_cache()
+
+
 def resolve_progress_target(
-    env: Mapping[str, str], *, timeout_s: float = DEFAULT_TIMEOUT_S
+    env: Mapping[str, str],
+    *,
+    timeout_s: float | None = None,
+    run_root: Path | None = None,
 ) -> ProgressTarget | None:
     selected_var: Literal["HC_TERMINAL_ID", "HERDR_WORKSPACE_ID"] | None = None
     selected_value = ""
@@ -121,6 +229,11 @@ def resolve_progress_target(
     if selected_var is None:
         return None
     fallback_key = f"selector:{selected_var}:{selected_value}"
+    cached: tuple[str, float] | None = None
+    if run_root is not None:
+        cached = _load_selector_cache(Path(run_root), selected_var, selected_value)
+        if cached is not None and time.time() - cached[1] < SELECTOR_CACHE_TTL_S:
+            return ProgressTarget(selected_var, selected_value, cached[0])
     result = _run_sheprd(
         ["sheprd", "progress", "status", "--json"],
         selected_var,
@@ -128,25 +241,61 @@ def resolve_progress_target(
         timeout_s,
         base=env,
     )
-    if result is None:
-        return ProgressTarget(selected_var, selected_value, fallback_key)
-    returncode, stdout = result
-    if returncode != 0:
-        return ProgressTarget(selected_var, selected_value, fallback_key)
-    try:
-        data: Any = json.loads(stdout)
-    except ValueError:
-        return ProgressTarget(selected_var, selected_value, fallback_key)
-    if not isinstance(data, dict):
-        return ProgressTarget(selected_var, selected_value, fallback_key)
-    host = data.get("host")
-    workspace = data.get("workspace")
-    if not isinstance(host, str) or not host:
-        return ProgressTarget(selected_var, selected_value, fallback_key)
-    if not isinstance(workspace, str) or not workspace:
-        return ProgressTarget(selected_var, selected_value, fallback_key)
-    workspace_key = f"sheprd:{host}:{workspace}"
-    return ProgressTarget(selected_var, selected_value, workspace_key)
+    workspace_key: str | None = None
+    if result is not None:
+        returncode, stdout = result
+        if returncode == 0:
+            try:
+                data: Any = json.loads(stdout)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                host = data.get("host")
+                workspace = data.get("workspace")
+                if isinstance(host, str) and host and isinstance(workspace, str) and workspace:
+                    workspace_key = f"sheprd:{host}:{workspace}"
+    if workspace_key is not None:
+        if run_root is not None:
+            _write_selector_cache(Path(run_root), selected_var, selected_value, workspace_key)
+        return ProgressTarget(selected_var, selected_value, workspace_key)
+    if cached is not None:
+        return ProgressTarget(selected_var, selected_value, cached[0])
+    return ProgressTarget(selected_var, selected_value, fallback_key)
+
+
+def resolve_cached_progress_target(
+    env: Mapping[str, str],
+    *,
+    run_root: Path,
+    run_dir: Path | None = None,
+    name: str | None = None,
+) -> ProgressTarget | None:
+    selected_var: Literal["HC_TERMINAL_ID", "HERDR_WORKSPACE_ID"] | None = None
+    selected_value = ""
+    for var in SELECTOR_VARS:
+        value = env.get(var, "")
+        if value:
+            selected_var = var
+            selected_value = value
+            break
+    if selected_var is None:
+        return None
+    cached = _load_selector_cache(Path(run_root), selected_var, selected_value)
+    if cached is not None:
+        return ProgressTarget(selected_var, selected_value, cached[0])
+    if run_dir is not None and name is not None:
+        try:
+            meta_text = (Path(run_dir) / f"{name}.meta.json").read_text(encoding="utf-8")
+            meta: Any = json.loads(meta_text)
+            if isinstance(meta, dict):
+                target_raw = meta.get("progress_target")
+                if isinstance(target_raw, dict):
+                    meta_target = ProgressTarget.from_dict(cast(dict[str, Any], target_raw))
+                    if meta_target.env_var == selected_var and meta_target.value == selected_value:
+                        return meta_target
+        except Exception:
+            pass
+    return ProgressTarget(selected_var, selected_value, f"selector:{selected_var}:{selected_value}")
 
 
 def _worker_key(run_dir: Path, name: str) -> str:
@@ -171,6 +320,8 @@ def _sanitize_entry(raw: Any) -> dict[str, Any] | None:
     state = raw.get("state")
     ctx = raw.get("ctx")
     started_at = raw.get("started_at")
+    owner = raw.get("owner")
+    phase = raw.get("phase")
     return {
         "run_dir": run_dir,
         "name": name,
@@ -178,11 +329,13 @@ def _sanitize_entry(raw: Any) -> dict[str, Any] | None:
         "state": state if isinstance(state, str) else "",
         "ctx": ctx if isinstance(ctx, str) else "",
         "started_at": float(started_at) if isinstance(started_at, (int, float)) else 0.0,
+        "owner": owner if owner in ("holder", "gate") else "holder",
+        "phase": phase if isinstance(phase, str) and phase else None,
     }
 
 
-def _label_for(entries: dict[str, dict[str, Any]]) -> str:
-    ordered = sorted(
+def _ordered_entries(entries: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
         entries.values(),
         key=lambda entry: (
             float(entry.get("started_at", 0.0)),
@@ -190,16 +343,75 @@ def _label_for(entries: dict[str, dict[str, Any]]) -> str:
             str(entry.get("name", "")),
         ),
     )
+
+
+def _truncate_name(name: str, prefix: str, suffix: str) -> str:
+    label = f"{prefix}{name}{suffix}"
+    if len(label) <= MAX_LABEL_LEN:
+        return label
+    avail = MAX_LABEL_LEN - len(prefix) - len(suffix) - 1
+    if avail < 0:
+        return label[: MAX_LABEL_LEN - 1] + "…"
+    return f"{prefix}{name[:avail]}…{suffix}"
+
+
+def _entry_tag(entry: dict[str, Any]) -> str:
+    phase = entry.get("phase")
+    if isinstance(phase, str) and phase:
+        return phase
+    tool = entry.get("tool")
+    if isinstance(tool, str) and tool:
+        return tool
+    return "start" if entry.get("state") == "starting" else "think"
+
+
+def _label_for(entries: dict[str, dict[str, Any]]) -> str:
+    ordered = _ordered_entries(entries)
     count = len(ordered)
+    if count == 0:
+        return ""
     if count == 1:
         entry = ordered[0]
         name = str(entry.get("name", ""))
-        detail = entry.get("tool") or entry.get("state") or ""
-        if detail:
-            return f"hd: 1 running ({name} · {detail})"
-        return f"hd: 1 running ({name})"
-    names = ", ".join(str(entry.get("name", "")) for entry in ordered)
-    return f"hd: {count} running ({names})"
+        state = str(entry.get("state", ""))
+        phase = entry.get("phase")
+        tool = entry.get("tool")
+        if state == "blocked_ui":
+            return _truncate_name(name, "! ", " · blocked")
+        if isinstance(phase, str) and phase:
+            return _truncate_name(name, "", f" · {phase}")
+        if state == "starting":
+            return _truncate_name(name, "", " · start")
+        if isinstance(tool, str) and tool:
+            return _truncate_name(name, "", f" · {tool}")
+        return _truncate_name(name, "", " · think")
+    blocked = [entry for entry in ordered if str(entry.get("state", "")) == "blocked_ui"]
+    if blocked:
+        blocked_name = str(blocked[0].get("name", ""))
+        return _truncate_name(blocked_name, "! ", f" blocked (+{count - 1})")
+    prefix = f"{count}× "
+    tier1 = prefix + ", ".join(
+        f"{str(entry.get('name', ''))}:{_entry_tag(entry)}" for entry in ordered
+    )
+    if len(tier1) <= MAX_LABEL_LEN:
+        return tier1
+    tier2 = prefix + ", ".join(str(entry.get("name", "")) for entry in ordered)
+    if len(tier2) <= MAX_LABEL_LEN:
+        return tier2
+    names = [str(entry.get("name", "")) for entry in ordered]
+    for keep in range(count - 1, 0, -1):
+        candidate = prefix + ", ".join(names[:keep]) + f" +{count - keep}"
+        if len(candidate) <= MAX_LABEL_LEN:
+            return candidate
+    return _truncate_name(names[0], prefix, f" +{count - 1}")
+
+
+def _terminal_delivery(name: str, outcome: str) -> tuple[str, str | None]:
+    if outcome == "ok":
+        return "done", _truncate_name(name, "", " · ok")
+    if outcome in ("fail", "err", "exit", "decide"):
+        return "failed", _truncate_name(name, "", f" · {outcome}")
+    return "clear", None
 
 
 class SheprdProgressSink:
@@ -208,51 +420,182 @@ class SheprdProgressSink:
         run_root: Path,
         probe_fn: Callable[[Path, str], Liveness],
         *,
-        timeout_s: float = DEFAULT_TIMEOUT_S,
+        timeout_s: float | None = None,
         lock_timeout_s: float | None = None,
     ) -> None:
         self._run_root = Path(run_root)
         self._probe_fn = probe_fn
         self._timeout_s = timeout_s
-        self._lock_timeout_s = (
-            lock_timeout_s if lock_timeout_s is not None else max(1.0, timeout_s + 1.0)
-        )
+        if lock_timeout_s is not None:
+            self._lock_timeout_s = lock_timeout_s
+        elif timeout_s is None:
+            self._lock_timeout_s = REMOTE_SHIM_TIMEOUT_S + 2.0
+        else:
+            self._lock_timeout_s = max(1.0, timeout_s + 1.0)
 
     def _workspace_dir(self, target: ProgressTarget) -> Path:
         return self._run_root / "_progress" / _workspace_digest(target.workspace_key)
 
-    def _load_entries(self, state_path: Path) -> dict[str, dict[str, Any]]:
+    def _load_state(
+        self, state_path: Path
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
         try:
             text = state_path.read_text(encoding="utf-8")
         except (FileNotFoundError, UnicodeDecodeError):
+            return {}, None
+        try:
+            data: Any = json.loads(text)
+        except ValueError:
+            return {}, None
+        if not isinstance(data, dict):
+            return {}, None
+        entries: dict[str, dict[str, Any]] = {}
+        workers = data.get("workers")
+        if isinstance(workers, dict):
+            for key, raw in workers.items():
+                if not isinstance(key, str):
+                    continue
+                entry = _sanitize_entry(raw)
+                if entry is not None:
+                    entries[key] = entry
+        terminal_raw: Any = data.get("terminal")
+        terminal: dict[str, Any] | None = None
+        if isinstance(terminal_raw, dict) and isinstance(terminal_raw.get("action"), str):
+            label_raw: Any = terminal_raw.get("label")
+            terminal = {
+                "action": terminal_raw["action"],
+                "label": label_raw if isinstance(label_raw, str) else None,
+            }
+        return entries, terminal
+
+    def _load_entries(self, state_path: Path) -> dict[str, dict[str, Any]]:
+        entries, _terminal = self._load_state(state_path)
+        return entries
+
+    def _selector_migrated_to(self, selector_state_path: Path) -> str | None:
+        try:
+            text = selector_state_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        try:
+            data: Any = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        migrated: Any = data.get("migrated_to")
+        if isinstance(migrated, str) and migrated.startswith("sheprd:"):
+            return migrated
+        return None
+
+    def _persist_entries(
+        self,
+        target: ProgressTarget,
+        state_path: Path,
+        entries: dict[str, dict[str, Any]],
+        terminal: dict[str, Any] | None = None,
+    ) -> None:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {
+            "workspace_key": target.workspace_key,
+            "workers": entries,
+            "terminal": terminal,
+        }
+        tmp_path = state_path.with_name(f".state.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, state_path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+    def _write_selector_migrated(
+        self,
+        selector_target: ProgressTarget,
+        selector_state_path: Path,
+        migrated_to: str,
+    ) -> None:
+        selector_state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {
+            "workspace_key": selector_target.workspace_key,
+            "migrated_to": migrated_to,
+            "workers": {},
+            "terminal": None,
+        }
+        tmp_path = selector_state_path.with_name(
+            f".state.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, selector_state_path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+    def _selector_target(self, target: ProgressTarget) -> ProgressTarget:
+        return ProgressTarget(
+            target.env_var, target.value, f"selector:{target.env_var}:{target.value}"
+        )
+
+    def _effective_target(self, target: ProgressTarget) -> ProgressTarget:
+        if not target.workspace_key.startswith("selector:"):
+            return target
+        cached = _load_selector_cache(self._run_root, target.env_var, target.value)
+        if cached is None:
+            return target
+        return ProgressTarget(target.env_var, target.value, cached[0])
+
+    def _load_delivered(self, delivered_path: Path) -> dict[str, Any]:
+        try:
+            text = delivered_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
             return {}
         try:
             data: Any = json.loads(text)
         except ValueError:
             return {}
-        if not isinstance(data, dict):
-            return {}
-        workers = data.get("workers")
-        if not isinstance(workers, dict):
-            return {}
-        entries: dict[str, dict[str, Any]] = {}
-        for key, raw in workers.items():
-            if not isinstance(key, str):
-                continue
-            entry = _sanitize_entry(raw)
-            if entry is not None:
-                entries[key] = entry
-        return entries
+        return data if isinstance(data, dict) else {}
 
-    def _persist_entries(
-        self, target: ProgressTarget, state_path: Path, entries: dict[str, dict[str, Any]]
+    def _delivery_decision(
+        self, entries: dict[str, dict[str, Any]], terminal: dict[str, Any] | None
+    ) -> tuple[str, str | None]:
+        if entries:
+            return "busy", _label_for(entries)
+        if terminal is not None:
+            label_raw: Any = terminal.get("label")
+            return str(terminal["action"]), label_raw if isinstance(label_raw, str) else None
+        return "clear", None
+
+    def _deliver(
+        self, workspace_dir: Path, target: ProgressTarget, action: str, label: str | None
     ) -> None:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"workspace_key": target.workspace_key, "workers": entries}
-        tmp_path = state_path.with_name(f".state.{os.getpid()}.{threading.get_ident()}.tmp")
+        delivered_path = workspace_dir / "delivered.json"
+        delivered = self._load_delivered(delivered_path)
+        at_raw: Any = delivered.get("at")
+        if (
+            delivered.get("action") == action
+            and delivered.get("label") == label
+            and isinstance(at_raw, (int, float))
+            and time.time() - float(at_raw) < DELIVERY_DEDUP_TTL_S
+        ):
+            return
+        args = ["sheprd", "progress", action]
+        if label is not None:
+            args += ["--label", label]
+        result = _run_sheprd(args, target.env_var, target.value, self._timeout_s)
+        if result is None:
+            return
+        returncode, _stdout = result
+        if returncode != 0:
+            return
+        payload = {"action": action, "label": label, "at": time.time()}
+        tmp_path = delivered_path.with_name(f".delivered.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
+            delivered_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_path, state_path)
+            os.replace(tmp_path, delivered_path)
+        except OSError:
+            return
         finally:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
@@ -264,85 +607,322 @@ class SheprdProgressSink:
         name: str,
         status: WorkerStatus | None,
     ) -> None:
-        self._apply(target, run_dir, name, status)
+        self._apply(target, run_dir, name, status=status, operation="refresh")
 
     def clear_worker(self, target: ProgressTarget | None, run_dir: Path, name: str) -> None:
-        self._apply(target, run_dir, name, None)
+        self._apply(target, run_dir, name, operation="clear")
+
+    def set_phase(
+        self,
+        target: ProgressTarget | None,
+        run_dir: Path,
+        name: str,
+        phase: str,
+        *,
+        owner: str = "holder",
+    ) -> None:
+        self._apply(target, run_dir, name, operation="set_phase", phase=phase, owner=owner)
+
+    def finish_worker(
+        self,
+        target: ProgressTarget | None,
+        run_dir: Path,
+        name: str,
+        outcome: str,
+        *,
+        owner: str = "holder",
+    ) -> None:
+        self._apply(target, run_dir, name, operation="finish", outcome=outcome, owner=owner)
 
     def _apply(
         self,
         target: ProgressTarget | None,
         run_dir: Path,
         name: str,
-        status: WorkerStatus | None,
+        status: WorkerStatus | None = None,
+        *,
+        operation: str = "refresh",
+        phase: str | None = None,
+        outcome: str | None = None,
+        owner: str = "holder",
     ) -> None:
         if target is None:
             return
+        forced_target: ProgressTarget | None = None
+        effective_target = target
         workspace_dir = self._workspace_dir(target)
         state_path = workspace_dir / "state.json"
-        state_lock_path = workspace_dir / ".progress.flock"
-        delivery_lock_path = workspace_dir / ".delivery.flock"
-        try:
-            with _locked(state_lock_path, "progress lock busy", self._lock_timeout_s):
-                entries = self._load_entries(state_path)
-                key = _worker_key(run_dir, name)
-                if status is None or status.state in INACTIVE_STATES:
-                    entries.pop(key, None)
-                elif status.state in ACTIVE_STATES:
-                    existing = entries.get(key)
-                    started_at = (
-                        float(existing["started_at"])
-                        if existing is not None
-                        and isinstance(existing.get("started_at"), (int, float))
-                        else time.time()
-                    )
-                    entries[key] = {
-                        "run_dir": str(run_dir),
-                        "name": name,
-                        "tool": status.tool,
-                        "state": status.state,
-                        "ctx": status.ctx,
-                        "started_at": started_at,
-                    }
-                for other_key in list(entries.keys()):
-                    entry = entries[other_key]
-                    try:
-                        liveness = self._probe_fn(
-                            Path(str(entry.get("run_dir", ""))),
-                            str(entry.get("name", "")),
+        completed = False
+        for _attempt in range(3):
+            effective_target = forced_target or self._effective_target(target)
+            workspace_dir = self._workspace_dir(effective_target)
+            state_path = workspace_dir / "state.json"
+            selector_target = self._selector_target(effective_target)
+            selector_dir = self._workspace_dir(selector_target)
+            selector_state_path = selector_dir / "state.json"
+            lock_paths = [workspace_dir / ".progress.flock"]
+            if selector_dir != workspace_dir:
+                lock_paths.append(selector_dir / ".progress.flock")
+            ordered_lock_paths = sorted(lock_paths, key=lambda path: str(path))
+            retry = False
+            try:
+                with ExitStack() as stack:
+                    for lock_path in ordered_lock_paths:
+                        stack.enter_context(
+                            _locked(lock_path, "progress lock busy", self._lock_timeout_s)
                         )
-                    except Exception:
-                        liveness = "unknown"
-                    if liveness == "dead":
-                        del entries[other_key]
-                self._persist_entries(target, state_path, entries)
-        except HdError:
+                    if effective_target.workspace_key.startswith("selector:"):
+                        upgraded = self._effective_target(target)
+                        migrated_to = (
+                            self._selector_migrated_to(selector_state_path)
+                            if selector_state_path.is_file()
+                            else None
+                        )
+                        canonical_key: str | None = None
+                        if migrated_to is not None:
+                            canonical_key = migrated_to
+                        elif upgraded.workspace_key.startswith("sheprd:"):
+                            canonical_key = upgraded.workspace_key
+                        if canonical_key is not None:
+                            forced_target = ProgressTarget(
+                                target.env_var, target.value, canonical_key
+                            )
+                            retry = True
+                    if retry:
+                        completed = False
+                    else:
+                        entries, existing_terminal = self._load_state(state_path)
+                        had_selector_file = (
+                            selector_dir != workspace_dir and selector_state_path.is_file()
+                        )
+                        if had_selector_file:
+                            selector_entries = self._load_entries(selector_state_path)
+                            for entry_key, selector_entry in selector_entries.items():
+                                entries.setdefault(entry_key, selector_entry)
+                        key = _worker_key(run_dir, name)
+                        existing = entries.get(key)
+                        had_entry = existing is not None
+                        existing_owner = "holder"
+                        if existing is not None:
+                            owner_raw = existing.get("owner")
+                            existing_owner = owner_raw if isinstance(owner_raw, str) else "holder"
+                        active_refresh = (
+                            operation == "refresh"
+                            and status is not None
+                            and status.state in ACTIVE_STATES
+                        )
+                        guarded = (
+                            owner == "holder"
+                            and had_entry
+                            and existing_owner == "gate"
+                            and operation in ("refresh", "clear", "finish")
+                            and not active_refresh
+                        )
+                        if operation == "refresh":
+                            if status is None or status.state in INACTIVE_STATES:
+                                if not guarded:
+                                    entries.pop(key, None)
+                            elif status.state in ACTIVE_STATES:
+                                started_at = (
+                                    float(existing["started_at"])
+                                    if existing is not None
+                                    and isinstance(existing.get("started_at"), (int, float))
+                                    else time.time()
+                                )
+                                entries[key] = {
+                                    "run_dir": str(run_dir),
+                                    "name": name,
+                                    "tool": status.tool,
+                                    "state": status.state,
+                                    "ctx": status.ctx,
+                                    "started_at": started_at,
+                                    "owner": "holder",
+                                    "phase": None,
+                                }
+                        elif operation == "clear":
+                            if not guarded:
+                                entries.pop(key, None)
+                        elif operation == "set_phase":
+                            started_at = (
+                                float(existing["started_at"])
+                                if existing is not None
+                                and isinstance(existing.get("started_at"), (int, float))
+                                else time.time()
+                            )
+                            existing_state = (
+                                str(existing.get("state", "")) if existing is not None else ""
+                            )
+                            existing_tool = existing.get("tool") if existing is not None else None
+                            existing_ctx = (
+                                str(existing.get("ctx", "")) if existing is not None else ""
+                            )
+                            entries[key] = {
+                                "run_dir": str(run_dir),
+                                "name": name,
+                                "tool": existing_tool if isinstance(existing_tool, str) else None,
+                                "state": existing_state
+                                if existing_state in ACTIVE_STATES
+                                else "working",
+                                "ctx": existing_ctx,
+                                "started_at": started_at,
+                                "owner": owner if owner in ("holder", "gate") else "holder",
+                                "phase": phase,
+                            }
+                        elif operation == "finish" and not guarded:
+                            entries.pop(key, None)
+                        for other_key in list(entries.keys()):
+                            entry = entries[other_key]
+                            try:
+                                liveness = self._probe_fn(
+                                    Path(str(entry.get("run_dir", ""))),
+                                    str(entry.get("name", "")),
+                                )
+                            except Exception:
+                                liveness = "unknown"
+                            if liveness == "dead":
+                                del entries[other_key]
+                        terminal: dict[str, Any] | None
+                        if entries:
+                            terminal = None
+                        elif operation == "finish":
+                            if guarded or (not had_entry and owner == "holder"):
+                                terminal = existing_terminal
+                            else:
+                                act, lbl = _terminal_delivery(name, outcome or "clear")
+                                terminal = {"action": act, "label": lbl}
+                        elif operation in ("clear", "refresh") and not guarded:
+                            if had_entry or existing_terminal is None:
+                                terminal = {"action": "clear", "label": None}
+                            else:
+                                terminal = existing_terminal
+                        else:
+                            terminal = existing_terminal
+                        self._persist_entries(effective_target, state_path, entries, terminal)
+                        if had_selector_file:
+                            self._write_selector_migrated(
+                                selector_target,
+                                selector_state_path,
+                                effective_target.workspace_key,
+                            )
+                        completed = True
+            except HdError:
+                return
+            except OSError:
+                return
+            if not retry:
+                break
+        if not completed:
             return
-        except OSError:
-            return
-        try:
-            with _locked(delivery_lock_path, "progress lock busy", self._lock_timeout_s):
-                with _locked(state_lock_path, "progress lock busy", self._lock_timeout_s):
-                    entries = self._load_entries(state_path)
-                if entries:
-                    label = _label_for(entries)
-                    _run_sheprd(
-                        ["sheprd", "progress", "busy", "--label", label],
-                        target.env_var,
-                        target.value,
-                        self._timeout_s,
-                    )
-                else:
-                    _run_sheprd(
-                        ["sheprd", "progress", "clear"],
-                        target.env_var,
-                        target.value,
-                        self._timeout_s,
-                    )
-        except HdError:
-            return
-        except OSError:
-            return
+        for _delivery_attempt in range(3):
+            delivery_lock_path = workspace_dir / ".delivery.flock"
+            selector_target = self._selector_target(effective_target)
+            selector_dir = self._workspace_dir(selector_target)
+            selector_state_path = selector_dir / "state.json"
+            switched = False
+            try:
+                with _locked(delivery_lock_path, "progress lock busy", self._lock_timeout_s):
+                    if effective_target.workspace_key.startswith("selector:"):
+                        with _locked(
+                            workspace_dir / ".progress.flock",
+                            "progress lock busy",
+                            self._lock_timeout_s,
+                        ):
+                            upgraded = self._effective_target(target)
+                            migrated_to = (
+                                self._selector_migrated_to(selector_state_path)
+                                if selector_state_path.is_file()
+                                else None
+                            )
+                            canonical_key = None
+                            if migrated_to is not None:
+                                canonical_key = migrated_to
+                            elif upgraded.workspace_key.startswith("sheprd:"):
+                                canonical_key = upgraded.workspace_key
+                            if canonical_key is not None:
+                                effective_target = ProgressTarget(
+                                    target.env_var, target.value, canonical_key
+                                )
+                                workspace_dir = self._workspace_dir(effective_target)
+                                state_path = workspace_dir / "state.json"
+                                switched = True
+                            else:
+                                current_entries, current_terminal = self._load_state(state_path)
+                        if not switched:
+                            action, label = self._delivery_decision(
+                                current_entries, current_terminal
+                            )
+                            self._deliver(workspace_dir, effective_target, action, label)
+                    else:
+                        with _locked(
+                            workspace_dir / ".progress.flock",
+                            "progress lock busy",
+                            self._lock_timeout_s,
+                        ):
+                            current_entries, current_terminal = self._load_state(state_path)
+                        action, label = self._delivery_decision(current_entries, current_terminal)
+                        self._deliver(workspace_dir, effective_target, action, label)
+            except HdError:
+                return
+            except OSError:
+                return
+            if not switched:
+                break
+
+
+def _unknown_probe(_run_dir: Path, _name: str) -> Liveness:
+    return "unknown"
+
+
+def report_phase(
+    run_root: Path,
+    target: ProgressTarget | None,
+    run_dir: Path,
+    name: str,
+    phase: str,
+    *,
+    owner: str = "gate",
+    probe_fn: Callable[[Path, str], Liveness] | None = None,
+    timeout_s: float | None = None,
+    lock_timeout_s: float | None = None,
+) -> None:
+    if target is None:
+        return
+    try:
+        sink = SheprdProgressSink(
+            Path(run_root),
+            probe_fn=probe_fn or _unknown_probe,
+            timeout_s=timeout_s,
+            lock_timeout_s=lock_timeout_s,
+        )
+        sink.set_phase(target, Path(run_dir), name, phase, owner=owner)
+    except Exception:
+        return
+
+
+def report_outcome(
+    run_root: Path,
+    target: ProgressTarget | None,
+    run_dir: Path,
+    name: str,
+    outcome: str,
+    *,
+    owner: str = "gate",
+    probe_fn: Callable[[Path, str], Liveness] | None = None,
+    timeout_s: float | None = None,
+    lock_timeout_s: float | None = None,
+) -> None:
+    if target is None:
+        return
+    try:
+        sink = SheprdProgressSink(
+            Path(run_root),
+            probe_fn=probe_fn or _unknown_probe,
+            timeout_s=timeout_s,
+            lock_timeout_s=lock_timeout_s,
+        )
+        sink.finish_worker(target, Path(run_dir), name, outcome, owner=owner)
+    except Exception:
+        return
 
 
 def create_sink(spec: ProgressSinkSpec, probe_fn: Callable[[Path, str], Liveness]) -> ProgressSink:

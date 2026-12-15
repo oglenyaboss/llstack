@@ -2148,6 +2148,33 @@ class _Holder:
         except Exception:
             self._append_log_text("progress clear failed\n")
 
+    def _finish_sink(self, status: str) -> None:
+        if self._sink is None:
+            return
+        outcomes = {
+            "done": "ok",
+            "provider_error": "err",
+            "local_error": "err",
+            "worker_exited": "exit",
+            "cancelled": "clear",
+        }
+        outcome = outcomes.get(status)
+        if outcome is None:
+            return
+        finish = getattr(self._sink, "finish_worker", None)
+        try:
+            if callable(finish):
+                finish(self._progress_target, self._run_dir, self._name, outcome)
+            else:
+                self._sink.refresh(
+                    self._progress_target,
+                    self._run_dir,
+                    self._name,
+                    self._status_snapshot(state="idle"),
+                )
+        except Exception:
+            self._append_log_text("progress finish failed\n")
+
     def _send_pi(self, payload: Mapping[str, Any]) -> None:
         process = self._pi
         if process is None or process.stdin is None:
@@ -2643,6 +2670,7 @@ class _Holder:
             self._on_pi_response(payload)
             return
         sink_status: WorkerStatus | None = None
+        sink_finish_status: str | None = None
         sink_clear = False
         with self._cond:
             if self._current_turn_id is None:
@@ -2805,12 +2833,16 @@ class _Holder:
             elif event_type == "agent_settled":
                 status_value, error_value3 = self._settled_status(payload)
                 text3 = self._last_text or self._stream_text
-                self._finish_turn_locked(status_value, text3, error_value3)
+                settled_result = self._finish_turn_locked(status_value, text3, error_value3)
+                if settled_result is not None:
+                    sink_finish_status = status_value
                 sink_status = self._status_snapshot(state="idle")
             else:
                 self._cond.notify_all()
                 return
-        if sink_status is not None:
+        if sink_finish_status is not None:
+            self._finish_sink(sink_finish_status)
+        elif sink_status is not None:
             self._refresh_sink(sink_status)
         if sink_clear:
             self._clear_sink()
@@ -2865,11 +2897,8 @@ class _Holder:
         result: TurnResult | None = None
         with self._cond:
             result = self._finish_turn_locked(status, text, error)
-            snapshot = self._status_snapshot(state="idle")
         if result is not None:
-            self._refresh_sink(snapshot)
-            if status in ("worker_exited", "cancelled"):
-                self._clear_sink()
+            self._finish_sink(status)
         return result
 
     def _on_pi_response(self, payload: dict[str, Any]) -> None:
@@ -2885,7 +2914,7 @@ class _Holder:
         if command != "prompt":
             return
         success_value = payload.get("success")
-        sink_snapshot: WorkerStatus | None = None
+        sink_finish_status: str | None = None
         with self._cond:
             if self._current_turn_id is None or self._current_prompt_cmd_id != command_id:
                 return
@@ -2895,7 +2924,7 @@ class _Holder:
                     "local_error", self._last_text or self._stream_text, error_text
                 )
                 if result is not None:
-                    sink_snapshot = self._status_snapshot(state="idle")
+                    sink_finish_status = "local_error"
             else:
                 data_value = payload.get("data")
                 if isinstance(data_value, dict) and data_value.get("disposition") == "handled":
@@ -2903,9 +2932,9 @@ class _Holder:
                         "done", self._last_text or self._stream_text, None
                     )
                     if result2 is not None:
-                        sink_snapshot = self._status_snapshot(state="idle")
-        if sink_snapshot is not None:
-            self._refresh_sink(sink_snapshot)
+                        sink_finish_status = "done"
+        if sink_finish_status is not None:
+            self._finish_sink(sink_finish_status)
 
     def run(self) -> int:
         launch: WorkerLaunch
@@ -3071,9 +3100,11 @@ class _Holder:
             current_turn = self._current_turn_id is not None
             shutting_down = self._shutting_down
             last_text = self._last_text or self._stream_text
+        finished_cancelled = False
         if current_turn:
             if shutting_down:
                 result = self._finish_turn("cancelled", last_text, "stopped")
+                finished_cancelled = result is not None
             else:
                 stderr_tail = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
                 if not stderr_tail:
@@ -3085,7 +3116,7 @@ class _Holder:
             _ = result
         elif not shutting_down:
             self._clear_sink()
-        if shutting_down:
+        if shutting_down and not finished_cancelled:
             self._clear_sink()
         self._close_server(server_thread)
         self._cleanup_and_record()

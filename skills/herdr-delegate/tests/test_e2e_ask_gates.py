@@ -3433,23 +3433,88 @@ def test_sheprd_progress_from_detached_holder_without_wait(hd_env: HdEnv) -> Non
     }
     spawned = hd_env.hd("spawn", "w1", "worker", env=env)
     assert spawned.returncode == 0, spawned.output
+
+    def busy_start_then_clear() -> bool:
+        argv = [call["argv"] for call in hd_env.sheprd_calls()]
+        start = ["progress", "busy", "--label", "w1 · start"]
+        if start not in argv:
+            return False
+        return ["progress", "clear"] in argv[argv.index(start) + 1 :]
+
+    wait_until(busy_start_then_clear, "sheprd spawn busy start then clear")
+    spawned_argv = [call["argv"] for call in hd_env.sheprd_calls()]
+    assert not any(argv[:2] == ["progress", "done"] for argv in spawned_argv)
+
     done_hook(hd_env)
     asked = hd_env.hd("ask", "w1", "Do the work.", "--no-wait", env=env)
     assert asked.returncode == 0, asked.output
 
-    def busy_then_clear() -> bool:
+    def busy_then_done() -> bool:
         argv = [call["argv"] for call in hd_env.sheprd_calls()]
-        kinds = [a[1] for a in argv if len(a) >= 2 and a[0] == "progress"]
-        if "busy" not in kinds:
-            return False
-        busy_at = kinds.index("busy")
-        return "clear" in kinds[busy_at + 1 :]
+        return ["progress", "done", "--label", "w1 · ok"] in argv
 
-    wait_until(busy_then_clear, "sheprd busy then clear from detached holder")
+    wait_until(busy_then_done, "sheprd busy then done from detached holder")
     calls = hd_env.sheprd_calls()
     busy = [call for call in calls if call["argv"][:2] == ["progress", "busy"]]
     assert busy
     assert busy[-1]["env"].get("HC_TERMINAL_ID") == "t2"
+    argv = [call["argv"] for call in calls]
+    assert ["progress", "done", "--label", "w1 · ok"] in argv
+
+
+def test_sheprd_progress_gates_failing_check_ends_failed(hd_env: HdEnv) -> None:
+    bindir = hd_env.install_sheprd()
+    env = {
+        "HC_TERMINAL_ID": "t2",
+        "HERDR_WORKSPACE_ID": None,
+        "PATH": str(bindir) + os.pathsep + hd_env.env["PATH"],
+    }
+    spawned = hd_env.hd("spawn", "w1", "worker", env=env)
+    assert spawned.returncode == 0, spawned.output
+    done_hook(hd_env, "still broken\nSTATUS: done")
+    answered = hd_env.hd("ask", "w1", "Do the work.\n\nCheck: `test -f src/b.txt`", env=env)
+    assert answered.returncode == 0, answered.output
+    assert hd_env.prompt_calls("w1") == 3
+    argv = [call["argv"] for call in hd_env.sheprd_calls()]
+    check_call = ["progress", "busy", "--label", "w1 · check"]
+    assert check_call in argv
+    assert ["progress", "busy", "--label", "w1 · red"] not in argv
+    assert argv[-1] == ["progress", "failed", "--label", "w1 · fail"]
+    assert argv.index(check_call) < len(argv) - 1
+
+
+def test_sheprd_progress_gates_needs_decision_ends_failed_decide(hd_env: HdEnv) -> None:
+    bindir = hd_env.install_sheprd()
+    env = {
+        "HC_TERMINAL_ID": "t2",
+        "HERDR_WORKSPACE_ID": None,
+        "PATH": str(bindir) + os.pathsep + hd_env.env["PATH"],
+    }
+    spawned = hd_env.hd("spawn", "w1", "worker", env=env)
+    assert spawned.returncode == 0, spawned.output
+    done_hook(hd_env, "need a decision\nSTATUS: needs_decision")
+    answered = hd_env.hd("ask", "w1", "Do the work.", env=env)
+    assert answered.returncode == 0, answered.output
+    assert "STATUS: needs_decision" in answered.output
+    argv = [call["argv"] for call in hd_env.sheprd_calls()]
+    assert argv[-1] == ["progress", "failed", "--label", "w1 · decide"]
+
+
+def test_sheprd_progress_gates_scout_never_emits_red_label(hd_env: HdEnv) -> None:
+    bindir = hd_env.install_sheprd()
+    env = {
+        "HC_TERMINAL_ID": "t2",
+        "HERDR_WORKSPACE_ID": None,
+        "PATH": str(bindir) + os.pathsep + hd_env.env["PATH"],
+    }
+    spawned = hd_env.hd("spawn", "w1", "scout", env=env)
+    assert spawned.returncode == 0, spawned.output
+    done_hook(hd_env)
+    answered = hd_env.hd("ask", "w1", "Map the repo.", env=env)
+    assert answered.returncode == 0, answered.output
+    argv = [call["argv"] for call in hd_env.sheprd_calls()]
+    assert ["progress", "busy", "--label", "w1 · red"] not in argv
+    assert ["progress", "done", "--label", "w1 · ok"] in argv
 
 
 def test_no_sheprd_calls_without_selector_env(hd_env: HdEnv) -> None:
