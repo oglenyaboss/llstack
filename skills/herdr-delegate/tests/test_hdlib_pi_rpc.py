@@ -1920,3 +1920,103 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
             transport.stop(case.run_dir, "w1")
         with contextlib.suppress(Exception):
             transport.stop(case.run_dir, "w2")
+
+
+def test_rpc_log_skips_deltas_summarizes_end_events_and_truncates_large_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "rpc-log-compact")
+    big_blob = "A" * 20000
+    full_reply = "reply-start-" + ("B" * 6000) + "-reply-end"
+    write_fixture(
+        case,
+        [
+            {
+                "turn": 1,
+                "type": "message_start",
+                "message": {"role": "assistant", "blob": big_blob},
+            },
+            {
+                "turn": 1,
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "toolcall_delta", "delta": "x" * 1000},
+            },
+            {"turn": 1, "type": "tool_execution_update", "partialResult": {"blob": big_blob}},
+            {
+                "turn": 1,
+                "type": "tool_execution_end",
+                "toolName": "read",
+                "result": {"content": [{"type": "image", "data": big_blob}]},
+            },
+            {
+                "turn": 1,
+                "type": "turn_end",
+                "message": {"role": "assistant", "blob": big_blob},
+                "toolResults": [{"blob": big_blob}],
+            },
+            {"turn": 1, **assistant(full_reply)},
+            {
+                "turn": 1,
+                "type": "agent_end",
+                "willRetry": False,
+                "messages": [{"role": "assistant", "blob": big_blob}] * 3,
+            },
+            {"turn": 1, "type": "agent_settled"},
+        ],
+    )
+    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    try:
+        transport.spawn(make_launch(case))
+        result = run_turn(transport, case, "go")
+        assert result.status == "done"
+        assert result.text == full_reply
+        transport.ack_turn(case.run_dir, "w1", result.turn_id)
+
+        log_text = (case.run_dir / "w1.rpc.log").read_text(encoding="utf-8")
+        lines = [line for line in log_text.splitlines() if line]
+        assert not any('"message_update"' in line for line in lines)
+        assert not any('"tool_execution_update"' in line for line in lines)
+        assert not any('"message_start"' in line for line in lines)
+        assert any(
+            '"type": "agent_end"' in line and '"messages_count": 3' in line for line in lines
+        )
+        assert any(
+            '"type": "turn_end"' in line and '"tool_results_count": 1' in line for line in lines
+        )
+        assert any("tool_execution_end" in line and "[truncated " in line for line in lines)
+        assert any("reply-start-" in line and "[truncated " in line for line in lines)
+        assert all(len(line.encode("utf-8")) <= pi_rpc.RPC_LOG_LINE_LIMIT + 64 for line in lines)
+    finally:
+        with contextlib.suppress(Exception):
+            transport.stop(case.run_dir, "w1")
+
+    non_json_utf8 = ("Ж" * 3000).encode("utf-8")
+    formatted = pi_rpc._format_rpc_log_line(non_json_utf8, None)
+    assert formatted is not None
+    decoded = formatted.decode("utf-8")
+    assert "[truncated " in decoded
+    assert len(formatted) <= pi_rpc.RPC_LOG_LINE_LIMIT + 64
+
+
+def test_rpc_peek_reads_only_log_tail_for_large_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = make_case(tmp_path, monkeypatch, "peek-tail")
+    log_path = case.run_dir / "w1.rpc.log"
+    prefix_line = "early-" + ("X" * 1000) + "\n"
+    tail_lines = [f"tail-line-{idx}" for idx in range(5)]
+    log_path.write_text(
+        prefix_line * 120 + "\n".join(tail_lines) + "\n",
+        encoding="utf-8",
+    )
+    assert log_path.stat().st_size > pi_rpc.PEEK_LOG_TAIL_BYTES
+
+    transport = RpcTransport()
+    peeked = transport.peek(case.run_dir, "w1", 3)
+    assert peeked == "\n".join(tail_lines[-3:])
+
+    single_huge_line = "H" * (pi_rpc.PEEK_LOG_TAIL_BYTES + 2048) + "END-MARKER\n"
+    log_path.write_text(single_huge_line, encoding="utf-8")
+    peeked_huge = transport.peek(case.run_dir, "w1", 2)
+    assert peeked_huge.endswith("END-MARKER")
+    assert len(peeked_huge.encode("utf-8")) <= pi_rpc.PEEK_LOG_TAIL_BYTES

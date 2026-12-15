@@ -76,6 +76,8 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "config-home"))
     monkeypatch.setenv("HD_CONFIG", str(config))
+    for var in ("HD_SESSION", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HERDR_ENV", "1")
     monkeypatch.setenv("HERDR_PANE_ID", "test:p0")
     monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1")

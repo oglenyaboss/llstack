@@ -49,6 +49,10 @@ SOCK_PATH_LIMIT = 96
 DEFAULT_STARTUP_TIMEOUT_S = 10.0
 DEFAULT_STOP_TIMEOUT_S = 5.0
 DEFAULT_LOCK_TIMEOUT_S = 10.0
+RPC_LOG_LINE_LIMIT = 4096
+RPC_LOG_SKIP_EVENTS = frozenset({"message_update", "tool_execution_update", "message_start"})
+RPC_LOG_SUMMARY_EVENTS = frozenset({"turn_end", "agent_end"})
+PEEK_LOG_TAIL_BYTES = 65536
 
 _PidState = Literal["alive", "dead", "unknown", "absent"]
 _LOCAL_HOLDERS: dict[tuple[str, str, int], subprocess.Popen[bytes]] = {}
@@ -85,6 +89,53 @@ def _turn_path(run_dir: Path, name: str) -> Path:
 
 def _log_path(run_dir: Path, name: str) -> Path:
     return _absolute(run_dir) / f"{name}.rpc.log"
+
+
+def _truncate_log_line(line: bytes, limit: int = RPC_LOG_LINE_LIMIT) -> bytes:
+    if len(line) <= limit:
+        return line
+    prefix = line[:limit].decode("utf-8", errors="ignore").encode("utf-8")
+    return prefix + f" ... [truncated {len(line)} bytes]".encode("ascii")
+
+
+def _format_rpc_log_line(line: bytes, parsed: dict[str, Any] | None) -> bytes | None:
+    if parsed is None:
+        return _truncate_log_line(line)
+    event_type = str(parsed.get("type", ""))
+    if event_type in RPC_LOG_SKIP_EVENTS:
+        return None
+    if event_type in RPC_LOG_SUMMARY_EVENTS:
+        summary: dict[str, Any] = {"type": event_type}
+        messages = parsed.get("messages")
+        if isinstance(messages, list):
+            summary["messages_count"] = len(messages)
+        tool_results = parsed.get("toolResults")
+        if isinstance(tool_results, list):
+            summary["tool_results_count"] = len(tool_results)
+        for key in ("willRetry", "stopReason", "error", "errorMessage"):
+            if key in parsed:
+                summary[key] = parsed[key]
+        return _truncate_log_line(json.dumps(summary, ensure_ascii=False).encode("utf-8"))
+    return _truncate_log_line(line)
+
+
+def _read_log_tail(log_file: Path, max_bytes: int = PEEK_LOG_TAIL_BYTES) -> bytes:
+    try:
+        with log_file.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size <= 0:
+                return b""
+            offset = max(0, size - max_bytes)
+            handle.seek(offset, os.SEEK_SET)
+            raw = handle.read(max_bytes)
+    except OSError:
+        return b""
+    if offset > 0:
+        newline = raw.find(b"\n")
+        if newline != -1 and newline + 1 < len(raw):
+            raw = raw[newline + 1 :]
+    return raw
 
 
 def _lock_path(run_dir: Path, name: str) -> Path:
@@ -1419,10 +1470,7 @@ class RpcTransport:
         if pieces:
             return "\n".join(pieces[-lines:])
         log_file = _log_path(run, name)
-        try:
-            raw = log_file.read_bytes()
-        except OSError:
-            raw = b""
+        raw = _read_log_tail(log_file)
         if not raw:
             return ""
         decoded_lines: list[str] = []
@@ -2542,7 +2590,6 @@ class _Holder:
                     if line.endswith(b"\r"):
                         line = line[:-1]
                     if line.strip():
-                        self._append_log_bytes(line + b"\n")
                         self._dispatch_line(line)
                 break
             buffer += chunk
@@ -2554,7 +2601,6 @@ class _Holder:
                     line = line[:-1]
                 if not line.strip():
                     continue
-                self._append_log_bytes(line + b"\n")
                 self._dispatch_line(line)
         exit_code = process.poll()
         if exit_code is None:
@@ -2578,13 +2624,18 @@ class _Holder:
         self._pi_exited.set()
 
     def _dispatch_line(self, line: bytes) -> None:
+        parsed_dict: dict[str, Any] | None = None
         try:
             parsed = json.loads(line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return
-        if not isinstance(parsed, dict):
-            return
-        self._on_pi_event(cast(dict[str, Any], parsed))
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed_dict = cast(dict[str, Any], parsed)
+        log_entry = _format_rpc_log_line(line, parsed_dict)
+        if log_entry is not None:
+            self._append_log_bytes(log_entry + b"\n")
+        if parsed_dict is not None:
+            self._on_pi_event(parsed_dict)
 
     def _on_pi_event(self, payload: dict[str, Any]) -> None:
         event_type = str(payload.get("type", ""))
