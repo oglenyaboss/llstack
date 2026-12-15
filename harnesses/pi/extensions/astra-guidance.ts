@@ -11,13 +11,13 @@ Carry authorized work to done instead of stopping with a suggested next step or 
 
 When reporting completed work or a check, state any real blocker, failed or skipped check, or gap that affects the result. In discussion or planning, distinguish real blockers from things to verify later rather than framing future verification as a blocker. Keep to the task as given; put extra work you notice along the way in the final message as a proposal.`;
 
-const GUIDANCE_63 = `User intent beats skill ceremony: when the user gives direct execution steering ("go", "finish it", "stop pinging me"), prioritize reaching the working outcome over intermediate skill stop-gates, while still respecting hard safety boundaries (live production deploys, destructive actions, missing access).
+const GUIDANCE_63 = `User intent beats skill ceremony: when the user gives direct execution steering ("go", "finish it", "stop pinging me"), prioritize reaching the working outcome over intermediate skill stop-gates, while still respecting hard safety boundaries (live production deploys, destructive actions, missing access). When the user challenges your work, evaluate the feedback on its merits: defend your reasoning if it holds, investigate if unsure, and acknowledge the specific mistake and fix it if wrong.
 
 Keep investigation and verification proportional to the task: run one focused check or probe per open question, then move to implementation instead of chaining sidekick labs or redundant verification rounds. Once the core deliverable is ready, record newly discovered adjacent gaps as follow-ups rather than expanding the current scope.
 
-Separate building from activating: if a gate requires owner approval to enable, ship, or accept a change, still finish implementing and verifying the remaining code in isolation rather than pausing mid-task. If your chosen approach hits an obstacle, switch approach within scope and continue unless policy or a real technical dependency requires stopping.
+Separate building from activating: if a gate requires owner approval to enable, ship, or accept a change, still finish implementing and verifying the remaining code in isolation rather than pausing mid-task. If your chosen approach hits an obstacle, switch approach within scope and continue unless policy or a real technical dependency requires stopping — but check with the user before substituting a different result, and state what could not be completed and why.
 
-Before asking the user to inspect, click, listen, or test manually, verify everything measurable through local logs, system state, or isolated runs first. Use standard wait primitives instead of ad-hoc polling scripts or blocking pid-wait loops. Do not send micro-updates on every delegate return; open status messages with the concrete bottom line (working, broken, or what remains).`;
+Before asking the user to inspect, click, listen, or test manually, verify everything measurable through local logs, system state, or isolated runs first. Use standard wait primitives instead of ad-hoc polling scripts or blocking pid-wait loops. Do not send micro-updates on every delegate return; keep replies concise and bottom-line first, leaving out internal deliberations, step-by-step narration, and details the reader does not need.`;
 
 function astraVersion(model?: { id: string; provider: string }): "6.2" | "6.3" | null {
 	if (!model?.id) return null;
@@ -48,19 +48,16 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("before_provider_request", (event, ctx) => {
-		const version = astraVersion(ctx.model);
-		if (!version) return;
+		if (astraVersion(ctx.model) !== "6.2") return;
 		const payload = event.payload as Record<string, unknown> | null;
 		if (!payload || typeof payload !== "object") return;
 		const next: Record<string, unknown> = { ...payload };
 		if (Array.isArray(payload.input)) {
 			next.input = stripConciseRule(payload.input);
 		}
-		if (version === "6.2") {
-			const text = payload.text;
-			if (text && typeof text === "object" && (text as { verbosity?: unknown }).verbosity === "low") {
-				next.text = { ...text, verbosity: "medium" };
-			}
+		const text = payload.text;
+		if (text && typeof text === "object" && (text as { verbosity?: unknown }).verbosity === "low") {
+			next.text = { ...text, verbosity: "medium" };
 		}
 		return next;
 	});
