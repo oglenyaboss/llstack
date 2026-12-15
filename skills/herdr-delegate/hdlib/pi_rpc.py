@@ -1222,6 +1222,29 @@ def _poll_local_holder(run_dir: Path, name: str, generation: int) -> int | None:
     return process.poll()
 
 
+def _recover_timed_out_prompt(
+    run_dir: Path, name: str, text: str, before_gen: int, before_next: int
+) -> int | None:
+    try:
+        meta = _read_meta(run_dir, name)
+    except _CorruptMeta:
+        return None
+    if meta is None or _meta_generation(meta) != before_gen:
+        return None
+    if meta.get("prompt_text") == text:
+        if _meta_int(meta, "current_turn_id") == before_next:
+            return before_next
+        next_after = _meta_int(meta, "next_turn_id")
+        if next_after is not None and next_after > before_next:
+            return before_next
+    next_after = _meta_int(meta, "next_turn_id")
+    if next_after is not None and next_after > before_next:
+        result = _read_turn_file(run_dir, name, before_next)
+        if result is not None and result.generation == before_gen:
+            return before_next
+    return None
+
+
 class _RpcWaitHandle:
     def __init__(
         self,
@@ -1777,7 +1800,15 @@ class RpcTransport:
         if meta is None:
             raise HdError(f"no worker {name}")
         sock_path = _require_valid_socket_meta(meta, run, name)
-        response = _request_socket(sock_path, {"op": "prompt", "text": text}, timeout_s=5.0)
+        before_gen = _meta_generation(meta)
+        before_next = _meta_int(meta, "next_turn_id") or 1
+        try:
+            response = _request_socket(sock_path, {"op": "prompt", "text": text}, timeout_s=5.0)
+        except HdError:
+            recovered = _recover_timed_out_prompt(run, name, text, before_gen, before_next)
+            if recovered is not None:
+                return recovered
+            raise
         if not response.get("ok"):
             raise HdError(str(response.get("error") or "prompt rejected"))
         turn_id = response.get("turn_id")
@@ -2067,6 +2098,10 @@ class _Holder:
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._launch: WorkerLaunch | None = None
+        self._sink_cond = threading.Condition()
+        self._sink_pending: tuple[str, Any] | None = None
+        self._sink_thread: threading.Thread | None = None
+        self._sink_stopped = False
 
     def _append_log_bytes(self, data: bytes) -> None:
         if not data:
@@ -2174,6 +2209,55 @@ class _Holder:
                 )
         except Exception:
             self._append_log_text("progress finish failed\n")
+
+    def _schedule_sink(self, kind: str, payload: Any) -> None:
+        if self._sink is None:
+            return
+        with self._sink_cond:
+            if self._sink_stopped:
+                return
+            self._sink_pending = (kind, payload)
+            if self._sink_thread is None or not self._sink_thread.is_alive():
+                thread = threading.Thread(target=self._sink_loop, daemon=True)
+                self._sink_thread = thread
+                thread.start()
+            self._sink_cond.notify()
+
+    def _schedule_sink_refresh(self, status: WorkerStatus) -> None:
+        self._schedule_sink("refresh", status)
+
+    def _schedule_sink_finish(self, status: str) -> None:
+        self._schedule_sink("finish", status)
+
+    def _schedule_clear_sink(self) -> None:
+        self._schedule_sink("clear", None)
+
+    def _sink_loop(self) -> None:
+        while True:
+            with self._sink_cond:
+                while self._sink_pending is None and not self._sink_stopped:
+                    self._sink_cond.wait()
+                pending = self._sink_pending
+                self._sink_pending = None
+                if pending is None:
+                    return
+            kind, payload = pending
+            if kind == "refresh":
+                self._refresh_sink(cast(WorkerStatus, payload))
+            elif kind == "finish":
+                self._finish_sink(str(payload))
+            else:
+                self._clear_sink()
+
+    def _stop_sink_thread(self) -> None:
+        with self._sink_cond:
+            if self._sink_stopped:
+                return
+            self._sink_stopped = True
+            thread = self._sink_thread
+            self._sink_cond.notify_all()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=min(self._stop_timeout_s, 3.0))
 
     def _send_pi(self, payload: Mapping[str, Any]) -> None:
         process = self._pi
@@ -2442,7 +2526,7 @@ class _Holder:
                     self._pending.pop(cmd_id, None)
             self._update_meta(state="idle", current_turn_id=None, blocked_ui=None)
             return {"ok": False, "error": str(error)}
-        self._refresh_sink(snapshot)
+        self._schedule_sink_refresh(snapshot)
         return {"ok": True, "turn_id": turn_id}
 
     def _op_wait(self, turn_id: int, timeout_s: float) -> dict[str, Any]:
@@ -2671,7 +2755,6 @@ class _Holder:
             return
         sink_status: WorkerStatus | None = None
         sink_finish_status: str | None = None
-        sink_clear = False
         with self._cond:
             if self._current_turn_id is None:
                 return
@@ -2841,11 +2924,9 @@ class _Holder:
                 self._cond.notify_all()
                 return
         if sink_finish_status is not None:
-            self._finish_sink(sink_finish_status)
+            self._schedule_sink_finish(sink_finish_status)
         elif sink_status is not None:
-            self._refresh_sink(sink_status)
-        if sink_clear:
-            self._clear_sink()
+            self._schedule_sink_refresh(sink_status)
 
     def _tool_name_from(self, payload: Mapping[str, Any]) -> str:
         for key in ("toolName", "tool_name", "name", "tool"):
@@ -2898,7 +2979,7 @@ class _Holder:
         with self._cond:
             result = self._finish_turn_locked(status, text, error)
         if result is not None:
-            self._finish_sink(status)
+            self._schedule_sink_finish(status)
         return result
 
     def _on_pi_response(self, payload: dict[str, Any]) -> None:
@@ -2934,7 +3015,7 @@ class _Holder:
                     if result2 is not None:
                         sink_finish_status = "done"
         if sink_finish_status is not None:
-            self._finish_sink(sink_finish_status)
+            self._schedule_sink_finish(sink_finish_status)
 
     def run(self) -> int:
         launch: WorkerLaunch
@@ -3033,7 +3114,7 @@ class _Holder:
             return 1
         with suppress(OSError):
             self._launch_config_path.unlink()
-        self._refresh_sink(self._status_snapshot(state="starting"))
+        self._schedule_sink_refresh(self._status_snapshot(state="starting"))
         with self._cond:
             self._pending[self._startup_cmd_id] = "get_state"
         try:
@@ -3058,6 +3139,7 @@ class _Holder:
                     snapshot = dict(self._meta)
                 if snapshot:
                     _record_counters_from_meta(self._run_dir, self._name, snapshot)
+                self._stop_sink_thread()
                 self._close_log()
                 return 1
             self._cleanup_after_failure(server_thread)
@@ -3075,7 +3157,7 @@ class _Holder:
                 if refreshed_pgid > 0:
                     refresh_updates["pi_pgid"] = refreshed_pgid
         self._update_meta(state="idle", **refresh_updates)
-        self._refresh_sink(self._status_snapshot(state="idle"))
+        self._schedule_sink_refresh(self._status_snapshot(state="idle"))
         if self._shutting_down:
             self._terminate_pi()
         while True:
@@ -3094,6 +3176,7 @@ class _Holder:
                 snapshot = dict(self._meta)
             if snapshot:
                 _record_counters_from_meta(self._run_dir, self._name, snapshot)
+            self._stop_sink_thread()
             self._close_log()
             return 1
         with self._cond:
@@ -3115,9 +3198,10 @@ class _Holder:
                 result = self._finish_turn("worker_exited", last_text, stderr_tail)
             _ = result
         elif not shutting_down:
-            self._clear_sink()
+            self._schedule_clear_sink()
         if shutting_down and not finished_cancelled:
-            self._clear_sink()
+            self._schedule_clear_sink()
+        self._stop_sink_thread()
         self._close_server(server_thread)
         self._cleanup_and_record()
         self._close_log()
@@ -3142,6 +3226,7 @@ class _Holder:
             _remove_launch_if_generation(self._run_dir, self._name, self._generation)
 
     def _cleanup_after_failure(self, server_thread: threading.Thread | None) -> None:
+        self._stop_sink_thread()
         self._close_server(server_thread)
         if self._termination_failed:
             with self._meta_lock:
@@ -3194,6 +3279,8 @@ def _holder_main(argv: list[str]) -> int:
             _cleanup_if_generation(run_dir, name, generation)
         return 1
     finally:
+        with suppress(Exception):
+            holder._stop_sink_thread()
         holder._close_log()
 
 

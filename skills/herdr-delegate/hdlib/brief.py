@@ -68,17 +68,26 @@ def extract_red(brief: str) -> str:
 
 
 def extract_scope_paths(brief: str) -> list[str]:
+    paths: list[str] = []
+    in_scope = False
+    seen_scope = False
     for line in brief.split("\n"):
-        if not SCOPE_LINE.match(line):
+        if SECTION_HEADER.match(line):
+            if SCOPE_LINE.match(line) and not seen_scope:
+                seen_scope = True
+                in_scope = True
+            elif in_scope:
+                break
+            else:
+                continue
+        elif not in_scope:
             continue
-        paths: list[str] = []
         for token in BACKTICK.findall(line):
             path = token.strip("`")
             if path.startswith("./"):
                 path = path[2:]
             paths.append(path)
-        return paths
-    return []
+    return paths
 
 
 def validate_readonly_brief(role: str, brief: str) -> None:
@@ -185,6 +194,7 @@ def _validate_sections(brief: str) -> str:
     seam_seen = False
     scope_seen = False
     scope_bad = False
+    in_scope = False
     section = ""
     in_acceptance = False
     in_requirements = False
@@ -200,8 +210,10 @@ def _validate_sections(brief: str) -> str:
                 value = line.split(":", 1)[1] if ":" in line else ""
                 if value.strip(SPACE):
                     nonempty.add(section)
+            in_scope = False
             if section == "Scope" and not scope_seen:
                 scope_seen = True
+                in_scope = True
                 if not BACKTICK_NONEMPTY.search(line):
                     scope_bad = True
             if in_requirements:
@@ -218,6 +230,8 @@ def _validate_sections(brief: str) -> str:
                 seam_seen = True
         if section in ("Removes", "Traps") and line.strip(SPACE):
             nonempty.add(section)
+        if in_scope and BACKTICK_NONEMPTY.search(line):
+            scope_bad = False
 
     missing = [name for name in REQUIRED_SECTIONS if name not in seen]
     empty = [

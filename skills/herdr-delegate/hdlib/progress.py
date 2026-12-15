@@ -953,7 +953,9 @@ class SheprdProgressSink:
         if not completed:
             return
         delivery: DeliveryOutcome = "abandoned"
-        for _delivery_attempt in range(DELIVERY_ATTEMPTS):
+        switch_count = 0
+        delivery_attempts = 0
+        for _delivery_attempt in range(DELIVERY_ATTEMPTS + 1):
             selector_target = self._selector_target(effective_target)
             selector_dir = self._workspace_dir(selector_target)
             selector_state_path = selector_dir / "state.json"
@@ -1036,7 +1038,13 @@ class SheprdProgressSink:
                 return
             except OSError:
                 return
-            if switched or delivery == "delivered" or not retryable:
+            if switched:
+                switch_count += 1
+                if switch_count > 1:
+                    break
+                continue
+            delivery_attempts += 1
+            if delivery == "delivered" or not retryable or delivery_attempts >= DELIVERY_ATTEMPTS:
                 break
 
 

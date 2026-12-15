@@ -977,25 +977,6 @@ def _fallback_message(name: str) -> str:
     )
 
 
-def _answer_turn(
-    name: str,
-    message: str,
-    timeout: int,
-    tag: str,
-    note: str,
-    *,
-    transport: WorkerTransport,
-    deadline: float | None = None,
-) -> Settlement:
-    effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
-    _check_deadline(effective_deadline)
-    _prompt_turn(name, message, transport)
-    turn = _wait_turn(name, effective_deadline, transport)
-    if turn is None:
-        return Settlement(still_working(name, note, transport=transport), False)
-    return settle_ask(name, timeout, transport=transport, deadline=effective_deadline, turn=turn)
-
-
 def _claims_block(claims: verify.Claims) -> str:
     lines = [
         f"--- claims: {claims.cited} cited, {claims.bad} not found;"
