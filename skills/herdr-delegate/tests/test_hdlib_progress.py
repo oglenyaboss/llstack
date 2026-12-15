@@ -87,6 +87,11 @@ def main():
         payload = {"host": entry["host"], "workspace": entry["workspace"], "progress": None}
         sys.stdout.write(json.dumps(payload) + "\n")
         return 0
+    codes = config.get("exit_codes") or {}
+    if action and isinstance(codes.get(action), list):
+        scheduled = codes[action]
+        if count <= len(scheduled):
+            return int(scheduled[count - 1] or 0)
     return int(config.get("exit_code", 0) or 0)
 
 
@@ -104,6 +109,7 @@ def default_config() -> dict[str, Any]:
         },
         "status_exit": 0,
         "exit_code": 0,
+        "exit_codes": {},
         "status_stdout": None,
         "busy_sleep_s": 0.0,
         "busy_sleep_calls": 0,
@@ -641,7 +647,7 @@ def test_sheprd_nonzero_exit_and_missing_do_not_raise(
     sink = make_sink(tmp_path / "run-root")
     sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
     sink.clear_worker(TARGET_A, run_dir, "w1")
-    assert len(fake_sheprd.calls()) == 2
+    assert len(fake_sheprd.calls()) == 1 + progress.DELIVERY_ATTEMPTS
 
     empty = tmp_path / "empty-bin"
     empty.mkdir()
@@ -1427,6 +1433,93 @@ def test_review_f4_migration_preserves_selector_on_canonical_oserror(
         if isinstance(entry, dict)
     }
     assert names == {"w1"}
+
+
+def delivered_for_workspace(run_root: Path, workspace_key: str) -> dict[str, Any]:
+    path = run_root / "_progress" / progress._workspace_digest(workspace_key) / "delivered.json"
+    parsed: Any = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    return cast(dict[str, Any], parsed)
+
+
+def test_failed_terminal_delivery_is_retried_within_one_call(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "retry-root"
+    run_dir = tmp_path / "retry-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_codes={"done": [5, 0]})
+    fake_sheprd.clear_calls()
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    assert progress_argv(fake_sheprd.calls()) == [
+        ["progress", "done", "--label", "w1 · ok"],
+        ["progress", "done", "--label", "w1 · ok"],
+    ]
+    delivered = delivered_for_workspace(run_root, TARGET_A.workspace_key)
+    assert delivered["action"] == "done"
+    assert delivered["label"] == "w1 · ok"
+
+
+def test_failed_outcome_delivery_is_not_retried_within_one_call(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "failed-root"
+    run_dir = tmp_path / "failed-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_codes={"failed": [5, 0]})
+    fake_sheprd.clear_calls()
+    sink.finish_worker(TARGET_A, run_dir, "w1", "fail")
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "failed", "--label", "w1 · fail"]]
+
+
+def test_terminal_delivery_under_deadline_is_not_retried(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "deadline-root"
+    run_dir = tmp_path / "deadline-run"
+    run_dir.mkdir()
+    sink = SheprdProgressSink(
+        run_root, probe_fn=alive_probe, timeout_s=1.0, deadline=time.monotonic() + 30.0
+    )
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_codes={"done": [5, 0]})
+    fake_sheprd.clear_calls()
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "done", "--label", "w1 · ok"]]
+
+
+def test_hung_terminal_delivery_is_retried(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    fake_sheprd.set_config(done_sleep_s=5.0, done_sleep_calls=99)
+    run_root = tmp_path / "hung-terminal-root"
+    run_dir = tmp_path / "hung-terminal-run"
+    run_dir.mkdir()
+    sink = SheprdProgressSink(run_root, probe_fn=alive_probe, timeout_s=0.3)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.clear_calls()
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    assert (
+        progress_argv(fake_sheprd.calls())
+        == [
+            ["progress", "done", "--label", "w1 · ok"],
+        ]
+        * progress.DELIVERY_ATTEMPTS
+    )
+
+
+def test_hung_delivery_is_not_retried(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    fake_sheprd.set_config(busy_sleep_s=5.0, busy_sleep_calls=99)
+    run_root = tmp_path / "hung-root"
+    run_dir = tmp_path / "hung-run"
+    run_dir.mkdir()
+    sink = SheprdProgressSink(run_root, probe_fn=alive_probe, timeout_s=0.3)
+    started = time.monotonic()
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    assert time.monotonic() - started < 1.5
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "busy", "--label", "w1 · bash"]]
 
 
 def test_review_f6_failed_holder_delivery_retries_terminal(

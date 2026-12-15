@@ -36,7 +36,11 @@ DEFAULT_TIMEOUT_S = 2.0
 REMOTE_SHIM_TIMEOUT_S = 5.0
 SELECTOR_CACHE_TTL_S = 300.0
 DELIVERY_DEDUP_TTL_S = 600.0
+DELIVERY_ATTEMPTS = 3
+RETRYABLE_ACTIONS = frozenset({"done", "clear"})
 MAX_LABEL_LEN = 24
+
+DeliveryOutcome = Literal["delivered", "rejected", "abandoned"]
 
 
 def _clean_env(
@@ -620,12 +624,12 @@ class SheprdProgressSink:
 
     def _deliver(
         self, workspace_dir: Path, target: ProgressTarget, action: str, label: str | None
-    ) -> None:
+    ) -> DeliveryOutcome:
         effective_timeout_s: float | None = self._timeout_s
         if self._deadline is not None:
             rem = self._deadline - time.monotonic()
             if rem <= 0.02:
-                return
+                return "abandoned"
             effective_timeout_s = rem / 1.5
             if self._timeout_s is not None:
                 effective_timeout_s = min(self._timeout_s, effective_timeout_s)
@@ -638,16 +642,16 @@ class SheprdProgressSink:
             and isinstance(at_raw, (int, float))
             and time.time() - float(at_raw) < DELIVERY_DEDUP_TTL_S
         ):
-            return
+            return "delivered"
         args = ["sheprd", "progress", action]
         if label is not None:
             args += ["--label", label]
         result = _run_sheprd(args, target.env_var, target.value, effective_timeout_s)
         if result is None:
-            return
+            return "abandoned"
         returncode, _stdout = result
         if returncode != 0:
-            return
+            return "rejected"
         payload = {"action": action, "label": label, "at": time.time()}
         tmp_path = delivered_path.with_name(f".delivered.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
@@ -655,10 +659,11 @@ class SheprdProgressSink:
             tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp_path, delivered_path)
         except OSError:
-            return
+            pass
         finally:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
+        return "delivered"
 
     def refresh(
         self,
@@ -912,7 +917,8 @@ class SheprdProgressSink:
                 break
         if not completed:
             return
-        for _delivery_attempt in range(3):
+        delivery: DeliveryOutcome = "abandoned"
+        for _delivery_attempt in range(DELIVERY_ATTEMPTS):
             selector_target = self._selector_target(effective_target)
             selector_dir = self._workspace_dir(selector_target)
             selector_state_path = selector_dir / "state.json"
@@ -921,6 +927,7 @@ class SheprdProgressSink:
                 delivery_lock_paths.append(selector_dir / ".delivery.flock")
             ordered_delivery_lock_paths = sorted(delivery_lock_paths, key=lambda path: str(path))
             switched = False
+            retryable = False
             try:
                 with ExitStack() as delivery_stack:
                     for delivery_lock_path in ordered_delivery_lock_paths:
@@ -974,7 +981,8 @@ class SheprdProgressSink:
                             action, label = self._delivery_decision(
                                 current_entries, current_terminal
                             )
-                            self._deliver(workspace_dir, effective_target, action, label)
+                            retryable = action in RETRYABLE_ACTIONS and self._deadline is None
+                            delivery = self._deliver(workspace_dir, effective_target, action, label)
                     else:
                         with _locked(
                             workspace_dir / ".progress.flock",
@@ -987,12 +995,13 @@ class SheprdProgressSink:
                                 _current_imported,
                             ) = self._load_state(state_path)
                         action, label = self._delivery_decision(current_entries, current_terminal)
-                        self._deliver(workspace_dir, effective_target, action, label)
+                        retryable = action in RETRYABLE_ACTIONS and self._deadline is None
+                        delivery = self._deliver(workspace_dir, effective_target, action, label)
             except HdError:
                 return
             except OSError:
                 return
-            if not switched:
+            if switched or delivery == "delivered" or not retryable:
                 break
 
 
