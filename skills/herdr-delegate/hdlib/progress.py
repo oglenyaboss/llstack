@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -27,6 +28,7 @@ SELECTOR_VARS: tuple[Literal["HC_TERMINAL_ID", "HERDR_WORKSPACE_ID"], ...] = (
     "HERDR_WORKSPACE_ID",
 )
 CLEAN_ENV_VARS = ("PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "TMPDIR")
+REMOTE_SHIM = Path(".local/state/herdr/gpui/bin/herdr-gpui")
 ACTIVE_STATES = frozenset({"starting", "working", "blocked_ui"})
 INACTIVE_STATES = frozenset({"idle", "dead"})
 DEFAULT_TIMEOUT_S = 2.0
@@ -52,6 +54,17 @@ def _clean_env(
     return cleaned
 
 
+def _sheprd_command(env: Mapping[str, str]) -> str | None:
+    executable = shutil.which("sheprd", path=env.get("PATH", os.defpath))
+    if executable is not None:
+        return executable
+    home = Path(env.get("HOME") or os.path.expanduser("~"))
+    shim = home / REMOTE_SHIM
+    if shim.is_file() and os.access(shim, os.X_OK):
+        return str(shim)
+    return None
+
+
 def _run_sheprd(
     args: list[str],
     env_var: str,
@@ -60,9 +73,12 @@ def _run_sheprd(
     base: Mapping[str, str] | None = None,
 ) -> tuple[int, str] | None:
     env = _clean_env(env_var, value, base)
+    executable = _sheprd_command(env)
+    if executable is None:
+        return None
     try:
         process = subprocess.Popen(
-            args,
+            [executable, *args[1:]],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,

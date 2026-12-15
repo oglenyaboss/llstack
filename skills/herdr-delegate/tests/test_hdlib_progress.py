@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -147,6 +149,21 @@ class FakeSheprd:
 @pytest.fixture
 def fake_sheprd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSheprd:
     return FakeSheprd(tmp_path / "fake-sheprd", monkeypatch)
+
+
+def install_remote_shim(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    home = tmp_path / "remote-home"
+    shim = home / ".local/state/herdr/gpui/bin/herdr-gpui"
+    shim.parent.mkdir(parents=True)
+    shutil.copy2(fake_sheprd.bindir / "sheprd", shim)
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    (empty / "python3").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setenv("HOME", str(home))
+    return shim
 
 
 TARGET_A = transport.ProgressTarget("HC_TERMINAL_ID", "t2", "sheprd:Local:llstack")
@@ -325,8 +342,34 @@ def test_resolve_falls_back_when_sheprd_missing(
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     target = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"})
     assert target == transport.ProgressTarget("HC_TERMINAL_ID", "t2", "selector:HC_TERMINAL_ID:t2")
+
+
+def test_resolve_uses_managed_shim_when_sheprd_missing(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_remote_shim(fake_sheprd, tmp_path, monkeypatch)
+    target = progress.resolve_progress_target({"HC_TERMINAL_ID": "t2"})
+    assert target == TARGET_A
+    calls = fake_sheprd.calls()
+    assert len(calls) == 1
+    assert call_args(calls[0]) == ["progress", "status", "--json"]
+
+
+def test_refresh_uses_managed_shim_when_sheprd_missing(
+    fake_sheprd: FakeSheprd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_remote_shim(fake_sheprd, tmp_path, monkeypatch)
+    run_root = tmp_path / "run-root"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
+    calls = fake_sheprd.calls()
+    assert actions_for(calls, "llstack") == ["busy"]
+    assert call_env(calls[0])["HC_TERMINAL_ID"] == "t2"
 
 
 @pytest.mark.parametrize(
@@ -582,6 +625,7 @@ def test_sheprd_nonzero_exit_and_missing_do_not_raise(
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     sink.refresh(TARGET_A, run_dir, "w1", make_status("w1"))
     sink.clear_worker(TARGET_A, run_dir, "w1")
 
