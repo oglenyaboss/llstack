@@ -1510,6 +1510,78 @@ def test_hung_terminal_delivery_is_retried(fake_sheprd: FakeSheprd, tmp_path: Pa
     )
 
 
+def delivery_log_for_workspace(run_root: Path, workspace_key: str) -> str:
+    path = run_root / "_progress" / progress._workspace_digest(workspace_key) / "delivery.log"
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def test_failed_terminal_delivery_records_why(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    run_root = tmp_path / "logged-root"
+    run_dir = tmp_path / "logged-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_code=5)
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    log = delivery_log_for_workspace(run_root, TARGET_A.workspace_key)
+    assert "done" in log
+    assert "w1 · ok" in log
+    assert "rc=5" in log
+
+
+def test_delivery_log_keeps_only_recent_lines(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
+    run_root = tmp_path / "capped-root"
+    run_dir = tmp_path / "capped-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    fake_sheprd.set_config(exit_code=5)
+    for index in range(progress.DELIVERY_LOG_LINES + 15):
+        sink.finish_worker(TARGET_A, run_dir, f"w{index}", "ok")
+    log = delivery_log_for_workspace(run_root, TARGET_A.workspace_key)
+    assert len(log.splitlines()) == progress.DELIVERY_LOG_LINES
+    assert "w0 " not in log
+
+
+def test_terminal_delivery_keeps_the_deadline_bound_and_logs_it(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "deadline-timeout-root"
+    run_dir = tmp_path / "deadline-timeout-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(done_sleep_s=0.8, done_sleep_calls=99)
+    fake_sheprd.clear_calls()
+    squeezed = SheprdProgressSink(
+        run_root, probe_fn=alive_probe, timeout_s=2.0, deadline=time.monotonic() + 0.2
+    )
+    started = time.monotonic()
+    squeezed.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    assert time.monotonic() - started < 1.0
+    log = delivery_log_for_workspace(run_root, TARGET_A.workspace_key)
+    assert "timeout" in log
+    assert "done" in log
+
+
+def test_pending_terminal_report_is_delivered_on_the_next_report(
+    fake_sheprd: FakeSheprd, tmp_path: Path
+) -> None:
+    run_root = tmp_path / "pending-root"
+    run_dir = tmp_path / "pending-run"
+    run_dir.mkdir()
+    sink = make_sink(run_root)
+    sink.refresh(TARGET_A, run_dir, "w1", make_status("w1", tool="bash"))
+    fake_sheprd.set_config(exit_code=5)
+    sink.finish_worker(TARGET_A, run_dir, "w1", "ok")
+    delivered = delivered_for_workspace(run_root, TARGET_A.workspace_key)
+    assert delivered["action"] == "busy"
+    fake_sheprd.set_config(exit_code=0)
+    fake_sheprd.clear_calls()
+    sink.refresh(TARGET_A, run_dir, "w1", None)
+    assert progress_argv(fake_sheprd.calls()) == [["progress", "done", "--label", "w1 · ok"]]
+    assert delivered_for_workspace(run_root, TARGET_A.workspace_key)["action"] == "done"
+
+
 def test_hung_delivery_is_not_retried(fake_sheprd: FakeSheprd, tmp_path: Path) -> None:
     fake_sheprd.set_config(busy_sleep_s=5.0, busy_sleep_calls=99)
     run_root = tmp_path / "hung-root"

@@ -2410,9 +2410,9 @@ def test_review_f5_settle_cancelled_bounds_progress_by_deadline(
         value: str,
         timeout_s: float | None = None,
         base: Any = None,
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, str]:
         time.sleep(min(0.35, timeout_s) if timeout_s is not None else 0.35)
-        return 0, ""
+        return 0, "", ""
 
     monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
     started = time.monotonic()
@@ -2474,10 +2474,10 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
         value: str,
         timeout_s: float | None = None,
         base: Any = None,
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, str]:
         if timeout_s is not None:
             time.sleep(timeout_s)
-        return 0, ""
+        return 0, "", ""
 
     monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
     started = time.monotonic()

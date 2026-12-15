@@ -37,6 +37,7 @@ REMOTE_SHIM_TIMEOUT_S = 5.0
 SELECTOR_CACHE_TTL_S = 300.0
 DELIVERY_DEDUP_TTL_S = 600.0
 DELIVERY_ATTEMPTS = 3
+DELIVERY_LOG_LINES = 20
 RETRYABLE_ACTIONS = frozenset({"done", "clear"})
 MAX_LABEL_LEN = 24
 
@@ -84,7 +85,7 @@ def _run_sheprd(
     value: str,
     timeout_s: float | None = None,
     base: Mapping[str, str] | None = None,
-) -> tuple[int, str] | None:
+) -> tuple[int, str, str] | None:
     env = _clean_env(env_var, value, base)
     executable = _sheprd_command(env)
     if executable is None:
@@ -102,7 +103,7 @@ def _run_sheprd(
     except OSError:
         return None
     try:
-        stdout, _stderr = process.communicate(timeout=effective_timeout_s)
+        stdout, stderr = process.communicate(timeout=effective_timeout_s)
     except subprocess.TimeoutExpired:
         grace_s = min(1.5, effective_timeout_s * 0.5)
         try:
@@ -129,7 +130,11 @@ def _run_sheprd(
         return None
     except OSError:
         return None
-    return process.returncode, stdout.decode("utf-8", errors="replace")
+    return (
+        process.returncode,
+        stdout.decode("utf-8", errors="replace"),
+        stderr.decode("utf-8", errors="replace"),
+    )
 
 
 def _selector_digest(env_var: str, value: str) -> str:
@@ -247,7 +252,7 @@ def resolve_progress_target(
     )
     workspace_key: str | None = None
     if result is not None:
-        returncode, stdout = result
+        returncode, stdout, _stderr = result
         if returncode == 0:
             try:
                 data: Any = json.loads(stdout)
@@ -648,9 +653,13 @@ class SheprdProgressSink:
             args += ["--label", label]
         result = _run_sheprd(args, target.env_var, target.value, effective_timeout_s)
         if result is None:
+            self._record_failed_delivery(workspace_dir, action, label, "timeout", None, "")
             return "abandoned"
-        returncode, _stdout = result
+        returncode, _stdout, stderr = result
         if returncode != 0:
+            self._record_failed_delivery(
+                workspace_dir, action, label, "refused", returncode, stderr
+            )
             return "rejected"
         payload = {"action": action, "label": label, "at": time.time()}
         tmp_path = delivered_path.with_name(f".delivered.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -664,6 +673,32 @@ class SheprdProgressSink:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
         return "delivered"
+
+    def _record_failed_delivery(
+        self,
+        workspace_dir: Path,
+        action: str,
+        label: str | None,
+        outcome: str,
+        returncode: int | None,
+        stderr: str,
+    ) -> None:
+        detail = " ".join(stderr.split())[:400]
+        code = "rc=-" if returncode is None else f"rc={returncode}"
+        line = (
+            f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {action} {code}"
+            f" outcome={outcome} label={label!r} stderr={detail!r}"
+        )
+        log_path = workspace_dir / "delivery.log"
+        try:
+            existing = (
+                log_path.read_text(encoding="utf-8").splitlines() if log_path.is_file() else []
+            )
+            kept = (existing + [line])[-DELIVERY_LOG_LINES:]
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        except OSError:
+            return
 
     def refresh(
         self,
