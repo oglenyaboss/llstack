@@ -464,7 +464,7 @@ def test_brief_rejects_stub_checks() -> None:
 
 def test_run_check_timeout_kills_grandchild(tmp_path: Path) -> None:
     marker = tmp_path / "marker.txt"
-    command = f"( sleep 0.5; printf x > {shlex.quote(str(marker))} ) & sleep 10"
+    command = f"( sleep 0.5 && printf x > {shlex.quote(str(marker))} ) & sleep 10"
     started = time.monotonic()
     rc, _ = verify.run_check(command, cwd=tmp_path, timeout_s=0.2)
     assert rc == 124
@@ -547,7 +547,7 @@ def test_run_red_timeout_kills_grandchild_and_restores(tmp_path: Path) -> None:
     new.write_text("#!/bin/sh\n", encoding="utf-8")
     new.chmod(0o755)
     marker = tmp_path / "marker.txt"
-    command = f"( sleep 0.5; printf x > {shlex.quote(str(marker))} ) & sleep 10"
+    command = f"( sleep 0.5 && printf x > {shlex.quote(str(marker))} ) & sleep 10"
     red = tmp_path / "state" / "w1.red"
     red.parent.mkdir()
     rc = verify.run_red(
@@ -1734,7 +1734,7 @@ def test_run_check_sigterm_kills_process_group_and_records_124(tmp_path: Path) -
     environment["PYTHONPATH"] = f"{skill_dir}{os.pathsep}{existing}" if existing else str(skill_dir)
     command = (
         "echo $$ > child.pid; "
-        "( sleep 3; printf x > marker.txt ) & "
+        "( sleep 3 && printf x > marker.txt ) & "
         "echo $! > grandchild.pid; "
         "echo ready > ready.txt; "
         "sleep 60"
