@@ -447,6 +447,7 @@ def _turn_to_dict(result: TurnResult, request_id: str | None = None) -> dict[str
         "ctx": result.ctx,
         "blocked_ui": _blocked_to_dict(result.blocked_ui),
         "session_file": result.session_file,
+        "ended_ts": result.ended_ts,
     }
     if request_id is not None:
         payload["request_id"] = request_id
@@ -461,6 +462,7 @@ def _turn_from_dict(data: Mapping[str, Any]) -> TurnResult:
     generation = data.get("generation")
     error_value = data.get("error")
     session_value = data.get("session_file")
+    ended_value = data.get("ended_ts")
     return TurnResult(
         turn_id=turn_id if isinstance(turn_id, int) else 0,
         generation=generation if isinstance(generation, int) else 0,
@@ -470,6 +472,7 @@ def _turn_from_dict(data: Mapping[str, Any]) -> TurnResult:
         ctx=str(data.get("ctx", "")),
         blocked_ui=_blocked_from_dict(data.get("blocked_ui")),
         session_file=None if session_value is None else str(session_value),
+        ended_ts=ended_value if isinstance(ended_value, int) else None,
     )
 
 
@@ -1433,6 +1436,7 @@ class _RpcWaitHandle:
                         ctx=ctx,
                         blocked_ui=None,
                         session_file=session_file,
+                        ended_ts=int(time.time()),
                     )
             if deadline is not None and time.monotonic() >= deadline:
                 result3 = _read_turn_file(self._run_dir, self._name, self._turn_id)
@@ -3163,6 +3167,7 @@ class _Holder:
             ctx=self._ctx,
             blocked_ui=self._blocked_ui if status == "blocked_ui" else None,
             session_file=self._session_file or None,
+            ended_ts=int(time.time()),
         )
         finishing_request_id = self._current_request_id
         _persist_turn_result(self._run_dir, self._name, result, finishing_request_id)

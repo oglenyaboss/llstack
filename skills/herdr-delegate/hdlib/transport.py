@@ -107,6 +107,7 @@ class TurnResult:
     ctx: str
     blocked_ui: BlockedUi | None
     session_file: str | None
+    ended_ts: int | None = None
 
 
 class WaitHandle(Protocol):

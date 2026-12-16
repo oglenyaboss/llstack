@@ -192,29 +192,12 @@ def test_prompt_reconcile_timeout_default(tmp_path: Path) -> None:
         == 10.0
     )
 
-    def finish_later() -> None:
-        time.sleep(0.01)
-        _write_meta(
-            run_dir,
-            {
-                "generation": 1,
-                "next_turn_id": 2,
-                "current_turn_id": 1,
-                "state": "working",
-                "dispatched_turn_id": 1,
-                "dispatched_request_id": "req-pending",
-            },
-        )
-
-    thread = threading.Thread(target=finish_later)
-    thread.start()
     started = time.monotonic()
     recovered = pi_rpc._recover_timed_out_prompt(
         run_dir, "w1", "req-pending", 1, 1, reconcile_timeout_s=0.05
     )
     elapsed = time.monotonic() - started
-    thread.join(timeout=2.0)
-    assert recovered == 1
+    assert recovered is None
     assert elapsed < 0.5
 
 

@@ -762,6 +762,10 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
         state.remove(name, "archived-provider-errors")
         state.remove(name, "check-exit")
         state.remove(name, "check-out")
+        state.remove(name, "changed")
+        state.remove(name, "outside")
+        state.remove(name, "concurrent")
+        state.remove(name, "red-exit")
         state.remove(name, "turn-id")
         state.clear_pending(name)
         state.remove(name, "reply-text")
@@ -1152,21 +1156,23 @@ def _settle_ask_inner(
         lines = ["STATUS: cancelled"]
         if turn.error:
             lines.append(turn.error)
-        ended = int(time.time())
-        _close_turn_model_time(name, ended)
-        if not state.exists(name, "model-s"):
-            submit_ts = state.read_submit_ts(name)
-            if submit_ts is not None:
-                state.write_model_s(name, max(0, ended - submit_ts))
-        journal.journal_ask(
-            name,
-            None,
-            run_dir=directory,
-            run_root=environment.run_root(),
-            reply="\n".join(lines),
-            ctx=_ctx(name, transport),
-            status_override=f"STATUS: {turn.status}",
-        )
+        if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+            ended = turn.ended_ts if turn.ended_ts is not None else int(time.time())
+            if not state.exists(name, "reply-ts"):
+                state.write_reply_ts(name, ended)
+            _close_turn_model_time(name, ended)
+            if not state.exists(name, "model-s"):
+                submit_ts = state.read_submit_ts(name)
+                state.write_model_s(name, max(0, ended - submit_ts) if submit_ts is not None else 0)
+            journal.journal_ask(
+                name,
+                None,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                reply="\n".join(lines),
+                ctx=_ctx(name, transport),
+                status_override=f"STATUS: {turn.status}",
+            )
         _report_outcome(name, "clear", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "worker_exited":
@@ -1177,21 +1183,23 @@ def _settle_ask_inner(
             lines.append(turn.error)
         elif turn.text:
             lines.append(turn.text)
-        ended = int(time.time())
-        _close_turn_model_time(name, ended)
-        if not state.exists(name, "model-s"):
-            submit_ts = state.read_submit_ts(name)
-            if submit_ts is not None:
-                state.write_model_s(name, max(0, ended - submit_ts))
-        journal.journal_ask(
-            name,
-            None,
-            run_dir=directory,
-            run_root=environment.run_root(),
-            reply="\n".join(lines),
-            ctx=_ctx(name, transport),
-            status_override=f"STATUS: {turn.status}",
-        )
+        if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+            ended = turn.ended_ts if turn.ended_ts is not None else int(time.time())
+            if not state.exists(name, "reply-ts"):
+                state.write_reply_ts(name, ended)
+            _close_turn_model_time(name, ended)
+            if not state.exists(name, "model-s"):
+                submit_ts = state.read_submit_ts(name)
+                state.write_model_s(name, max(0, ended - submit_ts) if submit_ts is not None else 0)
+            journal.journal_ask(
+                name,
+                None,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                reply="\n".join(lines),
+                ctx=_ctx(name, transport),
+                status_override=f"STATUS: {turn.status}",
+            )
         _report_outcome(name, "exit", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "local_error":

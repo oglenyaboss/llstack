@@ -388,6 +388,22 @@ def test_stop_journals_open_ask_and_skips_closed_ask(
     assert len(after) == len(events)
 
 
+def test_stop_before_submit_journals_zero_model_s(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_transport)
+    state.write_ask_start("w1", 1000)
+    spawn.cmd_stop("w1", transport=fake_transport)
+    target = paths.run_root / "journal.jsonl"
+    events = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()]
+    asks = [event for event in events if event.get("event") == "ask" and event.get("name") == "w1"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: stopped"
+    assert asks[0]["model_s"] == 0
+    assert isinstance(asks[0]["reply_ts"], int)
+
+
 def test_cmd_stop_keeps_state_when_transport_stop_fails(
     paths: Paths, fake_transport: FakeTransport, fake_pi: Path
 ) -> None:

@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import hdlib.ask as ask
 import hdlib.brief as briefs
@@ -19,6 +19,7 @@ import hdlib.cli as cli
 import hdlib.gates as gates
 import hdlib.gitops as gitops
 import hdlib.locks as locks
+import hdlib.pi_rpc as pi_rpc
 import hdlib.reply as reply_module
 import hdlib.spawn as spawn
 import hdlib.state as state
@@ -529,6 +530,192 @@ def test_settle_worker_exited_journals_ask(paths: Paths, fake: FakeHerdr) -> Non
     assert len(asks) == 1
     assert asks[0]["status"] == "STATUS: worker_exited"
     assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+
+
+def test_stop_respects_settle_lock(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_base("w1", gitops.snapshot_tree(str(paths.repo)))
+    state.write_scope("w1", ["tracked.txt"])
+    state.write_head("w1", git(paths.repo, "rev-parse", "HEAD"))
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original = gates.run_concurrent
+
+    def paused(*args: Any, **kwargs: Any) -> list[str]:
+        entered.set()
+        release.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gates, "run_concurrent", paused)
+    errors: list[BaseException] = []
+
+    def run_finish() -> None:
+        try:
+            ask.finish("w1", 600000, transport=client_of(fake), turn=turn)
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            errors.append(error)
+
+    def run_stop() -> None:
+        try:
+            spawn.cmd_stop("w1", transport=client_of(fake))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            errors.append(error)
+
+    finish_thread = threading.Thread(target=run_finish)
+    finish_thread.start()
+    assert entered.wait(10)
+    stop_thread = threading.Thread(target=run_stop)
+    stop_thread.start()
+    time.sleep(0.3)
+    release.set()
+    finish_thread.join(timeout=10)
+    stop_thread.join(timeout=10)
+    assert not finish_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert errors == []
+    asks = [event for event in journal_events(paths) if event.get("event") == "ask"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: done"
+
+
+def test_followup_stop_clears_stale_gate_artifacts(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    make_ask_call(paths, fake, "w1", "First ask.", "--no-wait")
+    state.write_lines("w1", "changed", ["src/a.txt"])
+    state.write_lines("w1", "outside", ["src/b.txt"])
+    state.write_concurrent("w1", ["other"])
+    state.write("w1", "red-exit", "1")
+    fake.set_state("w1", "idle")
+    state.close_ask("w1")
+    make_ask_call(paths, fake, "w1", "Second ask.", "--no-wait")
+    spawn.cmd_stop("w1", transport=client_of(fake))
+    asks = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: stopped"
+    assert asks[0]["changed"] == []
+    assert asks[0]["outside_scope"] == []
+    assert asks[0]["concurrent"] == []
+    assert asks[0]["red_exit"] is None
+
+
+def test_settle_terminal_uses_turn_ended_ts(paths: Paths, fake: FakeHerdr) -> None:
+    original = TurnResult(
+        turn_id=7,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+        ended_ts=105,
+    )
+    assert pi_rpc._turn_from_dict(pi_rpc._turn_to_dict(original)).ended_ts == 105
+    legacy = pi_rpc._turn_to_dict(original)
+    del legacy["ended_ts"]
+    assert pi_rpc._turn_from_dict(legacy).ended_ts is None
+    cases: tuple[tuple[str, Literal["cancelled", "worker_exited"]], ...] = (
+        ("w1", "cancelled"),
+        ("w2", "worker_exited"),
+    )
+    for name, status in cases:
+        setup_agent(paths, fake, name)
+        state.write_ask_start(name, 100)
+        state.write_submit_ts(name, 100)
+        state.write_turn_start(name, 100)
+        turn = TurnResult(
+            turn_id=1,
+            generation=1,
+            status=status,
+            text="",
+            error=None,
+            ctx="",
+            blocked_ui=None,
+            session_file=None,
+            ended_ts=105,
+        )
+        result = ask.settle_ask(
+            name, 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+        )
+        assert result.settled
+        asks = [
+            event
+            for event in journal_events(paths)
+            if event.get("event") == "ask" and event.get("name") == name
+        ]
+        assert len(asks) == 1
+        assert asks[0]["model_s"] == 5
+        assert asks[0]["reply_ts"] == 105
+
+
+def test_settle_terminal_skips_closed_or_missing_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    target = paths.run_root / "journal.jsonl"
+
+    def ask_rows() -> list[dict[str, Any]]:
+        if not target.exists():
+            return []
+        return [event for event in journal_events(paths) if event.get("event") == "ask"]
+
+    statuses: tuple[Literal["cancelled", "worker_exited"], ...] = ("cancelled", "worker_exited")
+    for status in statuses:
+        turn = TurnResult(
+            turn_id=1,
+            generation=1,
+            status=status,
+            text="",
+            error=None,
+            ctx="",
+            blocked_ui=None,
+            session_file=None,
+            ended_ts=105,
+        )
+        result = ask.settle_ask(
+            "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+        )
+        assert result.settled
+    assert ask_rows() == []
+    state.write_ask_start("w1", 100)
+    state.write_ask_end("w1", 101)
+    for status in statuses:
+        turn = TurnResult(
+            turn_id=1,
+            generation=1,
+            status=status,
+            text="",
+            error=None,
+            ctx="",
+            blocked_ui=None,
+            session_file=None,
+            ended_ts=105,
+        )
+        result = ask.settle_ask(
+            "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+        )
+        assert result.settled
+    assert ask_rows() == []
 
 
 def test_cmd_ask_sidekick_ignores_check_and_red(paths: Paths, fake: FakeHerdr) -> None:
