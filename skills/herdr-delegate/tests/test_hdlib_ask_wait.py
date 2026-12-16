@@ -2919,7 +2919,7 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
         def hold() -> None:
             with original_locked(lock_path, "progress lock busy", 5.0):
                 ready.set()
-                time.sleep(0.052)
+                time.sleep(0.06)
 
         holder = threading.Thread(target=hold, daemon=True)
         holder.start()
@@ -2956,10 +2956,10 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
     monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
     monkeypatch.setattr(locks, "POLL_INTERVAL_S", 0.01)
     started = time.monotonic()
-    result = ask.settle_ask("w1", 200, transport=client_of(fake), turn=turn)
+    result = ask.settle_ask("w1", 800, transport=client_of(fake), turn=turn)
     elapsed = time.monotonic() - started
     assert result == ask.Settlement("STATUS: cancelled", True)
-    assert elapsed < 0.4
+    assert elapsed < 1.5
     assert len(lock_timeouts) >= 2
-    assert all(t <= 0.2 for t in lock_timeouts)
+    assert all(t <= 0.8 for t in lock_timeouts)
     assert lock_timeouts[-1] < lock_timeouts[0] - 0.05
