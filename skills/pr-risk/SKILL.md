@@ -45,9 +45,8 @@ The pack bundles six fixed sections from the committed `<base>...HEAD` snapshot 
 
 - You may raise the tier, never lower it. Policy changes require explicit approval based on recorded rework evidence, not an exception for an inconvenient PR.
 - A tier above the issue's expected risk stops work before review. Tell the owner; the change may have left its scope.
-- Follow the policy's gate table and rules for review rounds, evidence, PR separation, hotfixes, release PRs and findings.
-- For a High PR, when `E2E for High changes` is configured, run the affected specs before merge even on pre-launch or non-deploying branches. When it is `not set up`, record that in the PR body and run one stand verification against the live local/preview stand after review fixes before owner acceptance instead of blocking merge.
-- When `First hour after a High deploy` is `not set up`, record that in the PR body and do not block a merge that does not deploy to live production; establish what to watch before an actual live deploy (including merging into a branch with `Auto-deploy to live prod: yes`).
+- Follow the policy's gate table and rules for review rounds, evidence, PR separation, hotfixes, release PRs, findings, and merge approval — including its handling of `E2E for High changes` and `First hour after a High deploy` when either is `not set up`. Those rules live only in [references/review-policy.md](references/review-policy.md); this file does not restate them.
+- On merge, regular issues and epic sub-issues close by default: `Closes #N` auto-closes only when the PR targets the repository's default branch, while PRs targeting any non-default branch (including `epic/<name>`) must close each landed issue manually immediately after merge with a comment stating what landed and what verified it; the parent epic stays open until waves and final acceptance complete. Details: the merge-closing rule in [references/review-policy.md](references/review-policy.md).
 - Store recurring findings in the project's `docs/agents/recurring-findings.md`. Review briefs point at that file when it exists.
 
 ## Adopt it in a project

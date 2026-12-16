@@ -22,7 +22,7 @@ Changed:
 - product names, org names, project ids, absolute paths, and the author's handle are removed.
 - label strings default to the role names and can be mapped in the project's Workflow section.
 - the state list is limited to the five triage roles plus `rework`; board status is documented as a separate axis.
-- the completion ladder is explicit. The source docs contained both an automation that closed an issue on merge and a rule that the owner accepts before work is done. This build resolves the contradiction in one direction: a merged PR does not close the issue, and closing waits for a declared acceptance. The old automation is not reproduced or claimed to have been verified.
+- the completion ladder is explicit. The source docs contained both an automation that closed an issue on merge and a rule that the owner accepts before work is done. This build resolves the contradiction by separating tracker state from acceptance: regular issues and epic sub-issues close on PR merge by default (`Closes #N`, or an immediate post-merge close comment stating what landed and what verified it), while only the parent epic stays open until all waves and final acceptance complete, and a post-merge defect reopens the issue or files a `rework` follow-up. A closed-on-merge issue is not thereby accepted or deployed — the ladder still requires separate evidence for those stages.
 - the review policy moved out: `pr-risk` owns it, and this skill only estimates a tier.
 - tactical representation drift is repaired freely with an `old → new` comment while the promise holds; broken promises and unrecorded owner decisions still return the issue to `needs-info` instead of becoming a guess in a brief.
 

@@ -60,17 +60,17 @@ The loop above makes one API call per ready issue. For a large queue, fetch `iss
 
 ## Claiming
 
-Assign yourself before writing code:
+Assign yourself as the first write of the session, before any code work on the picked issue — and immediately after claiming, re-check the recorded `BASE_SHA` and facts per [execution-loop.md](execution-loop.md) step 2 before spawning a worker:
 
 ```bash
 gh issue edit "$N" --add-assignee @me
 ```
 
-That edit is the first write of the session. Release it with `--remove-assignee @me` when you stop without a PR.
+Release it with `--remove-assignee @me` when you stop without a PR, or when the post-claim re-check sends the issue to `needs-info`.
 
 ## Containers
 
-A large effort is a parent issue with sub-issues. The parent is a container, not a work item: it carries no readiness label and never appears in the frontier. Decompose it into child issues of size `s` or `m`, then work the children through the normal path. For epics with more than two implementation sub-issues (>2 implementation children), use [../templates/epic-container.md](../templates/epic-container.md) to document a Mermaid `flowchart TD` DAG and wave table (Wave 0 shared contracts/hotspots + live-surface pre-flight → disjoint-`Scope` parallel leaves → seam owner → terminal `Acceptance / Holdout` child); native `blocked_by` links remain the scheduling source of truth, and the diagram visualizes them for humans and `skeptic`.
+A large effort is a parent issue with sub-issues. The parent is a container, not a work item: it carries no readiness label and never appears in the frontier. Decompose it into child issues of size `s` or `m`, then work the children through the normal path. For epics with >2 implementation sub-issues (excluding the terminal `Acceptance / Holdout` child from the implementation count), use [../templates/epic-container.md](../templates/epic-container.md) to document a Mermaid `flowchart TD` DAG and wave table (Wave 0 shared contracts/hotspots + live-surface pre-flight → disjoint-`Scope` parallel leaves → seam owner → terminal `Acceptance / Holdout` child); native `blocked_by` links remain the scheduling source of truth, and the diagram visualizes them for humans and `skeptic`.
 
 ```bash
 gh issue create --title "..." --body-file body.md --parent "$PARENT"

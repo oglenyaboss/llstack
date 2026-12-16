@@ -1,6 +1,8 @@
 # Spec review (skeptic on owner request)
 
-An independent skeptic (`skeptic` slot in `hd`, a fresh session on a strong model; a different model family is optional) audits drafted specs before they receive `ready-for-agent` when the owner explicitly asks for one. The lead drafted the specs under high context pressure; the skeptic reads them fresh and tries to disprove that they are implementable as written.
+An independent skeptic audits drafted specs before they receive `ready-for-agent` when the owner explicitly asks for one. The lead drafted the specs under high context pressure; the skeptic reads them fresh and tries to disprove that they are implementable as written.
+
+The `skeptic` slot is **not built in**: `hd` ships only the builtin slots (`sidekick`, `worker`, `scout`, `reviewer`, `researcher`), so a project must configure a `skeptic` slot with an explicit reviewer role on a strong model before spawning it — a different model family is optional but never a substitute for that configuration. This spec-review `skeptic` is also not the optional strong post-Verify reviewer in the `pr-risk` policy: spec review happens at readiness, on owner request only, and earns no review credit.
 
 ## When to run
 

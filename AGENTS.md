@@ -10,7 +10,7 @@
 - E2E for High changes: `just check`
 - First hour after a High deploy: not set up
 - Auto-deploy to live prod: no
-- Reviewers: review-a (openai-codex/gpt-6.3-astra); strong: skeptic (openai-codex/gpt-6.3-astra)
+- Reviewers: review-a (openai-codex/gpt-6.3-astra); strong: review-a (openai-codex/gpt-6.3-astra)
 - GitHub Project: none
 
 ## Python tooling and invariants

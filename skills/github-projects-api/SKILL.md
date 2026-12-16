@@ -7,6 +7,8 @@ description: "Use when reading or editing a GitHub Projects v2 board through gh 
 
 The board is an optional planning view. Issues hold the record; readiness lives in issue labels. A card in a Done column is not owner acceptance, and a board status is not a triage role.
 
+If the Workflow section says `GitHub Project: none`, ignore the board entirely: issues are the record, and this skill does not run. Only when it names `GitHub Project: <owner>/<number>` below do the recipes apply.
+
 ## Rules
 
 - Never mirror every issue. Add what is being planned or worked, and leave the rest in the tracker.
@@ -17,10 +19,10 @@ The board is an optional planning view. Issues hold the record; readiness lives 
 
 ## Find the project
 
-`gh project` takes a project number and an owner, not a node id:
+`gh project` takes a project number and an owner, not a node id. When the Workflow section names none, stop here — there is no project to resolve:
 
 ```bash
-PROJECT=<number>   # from the Workflow section's "GitHub Project: <owner>/<number>", or ask
+PROJECT=<number>   # from the Workflow section's "GitHub Project: <owner>/<number>"; "none" means no board, or ask
 OWNER=<owner>
 
 gh project field-list "$PROJECT" --owner "$OWNER"

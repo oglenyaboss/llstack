@@ -15,10 +15,11 @@ Fill [skeptic-brief.md](skeptic-brief.md) with the whole task's diff: `hd diff w
 ```
 hd diff w1 > /tmp/w1.patch
 hd spawn sk-x skeptic                 # slot with "role": "reviewer", e.g. "harness": "pi"
-hd ask sk-x @skeptic.md
+hd ask sk-x @skeptic.md --no-wait --timeout 540000
+hd wait --any sk-x --timeout 540000
 ```
 
-The skeptic runs headless as a `pi --mode rpc` worker; if `hd ask` returns `STATUS: blocked_ui`, the turn is paused on an interactive dialog — do not re-submit the brief, and ask the user before cancelling or stopping it. Strong reasoning models are slow: keep working while it runs. Verify each finding like a reviewer's (open its file:line), fix confirmed ones through the Loop, and `hd note sk-x` only recurring or systemic false-alarm patterns.
+The skeptic runs headless as a `pi --mode rpc` worker; if `hd ask` returns `STATUS: blocked_ui`, the turn is paused on an interactive dialog — do not re-submit the brief, and ask the user before cancelling or stopping it. Strong reasoning models are slow: keep working while it runs — launch with `--no-wait` above, do other work, then collect it with the direct foreground `hd wait --any` (never wrap `hd ask`/`hd wait` in `codemode` or `Promise.allSettled`). The slot must be named `skeptic`: that literal name is exempt from the mechanical code-review cap in `hdlib/gates.py`, and it is distinct from `review-a`, the primary strong reviewer that stays under the cap (renaming the slot re-enables the cap). Verify each finding like a reviewer's (open its file:line), fix confirmed ones through the Loop, and `hd note sk-x` only recurring or systemic false-alarm patterns.
 
 ## Status
 

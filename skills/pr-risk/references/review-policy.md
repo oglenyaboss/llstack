@@ -20,7 +20,7 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 | review | none | one reviewer | one strong reviewer; a second reviewer from a different model family is opt-in (when the owner asks or a change spans several services; never a duplicate of an existing reviewer) |
 | evidence in the PR | none | test output, or a screenshot | test output, a screenshot, and how to roll back |
 | e2e before merge | none | none | the affected specs, run locally with the project's e2e command (when `E2E for High changes` is `not set up`, record that in the PR and run one stand verification against the live local/preview stand after review fixes before owner acceptance) |
-| the owner | nothing; the lead merges (unless live auto-deploy target) | autonomous merge in `execution-loop` or pre-approved runs into a known non-auto-deploying branch; otherwise "ok" on the evidence | autonomous merge into a known non-auto-deploying branch once checks and strong review pass (owner accepts on the verified stand before deploy); explicit "ok" on the exact commit when merging into a live auto-deploying branch or when requested |
+| the owner | nothing; the lead merges — unless the target auto-deploys to live production, which needs explicit owner confirmation on the exact commit | the lead merges into a known non-auto-deploying branch once gate checks pass; explicit owner "ok" on the exact commit when the target auto-deploys to live production or when the owner requests it | the lead merges into a known non-auto-deploying branch once checks and strong review pass (owner accepts on the verified stand before deploy); explicit "ok" on the exact commit when merging into a live auto-deploying branch or when requested |
 | first hour after deploy | none | none | errors and the product's failure signals (failed jobs, deliveries, queue backlogs), watched and reported after a live production deploy (deferred when merging without a live deploy) |
 
 ## Rules that hold across tiers
@@ -36,6 +36,7 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 - The release PR (release branch into the default branch) merges on green CI unless the target branch auto-deploys to live production, which still requires explicit owner confirmation. A hotfix opened while a release PR is open lands as a sync PR first, then the release PR runs again.
 - A slot that does not apply is recorded explicitly in the PR body rather than omitted silently. For a backend-only High change with no UI files, record `Screenshot: N/A (backend-only)` in the PR body without stopping for separate approval. When `E2E for High changes` is `not set up`, record that in the PR body and use a targeted stand verification after review fixes instead of blocking merge for a new command. When `First hour after a High deploy` is `not set up`, defer it only for merges that do not deploy to live production; an actual live deploy (including merging into a live auto-deploying branch) still requires establishing what to watch first.
 - Findings of this PR close in this PR: a fix, or a reply with the reason. A finding outside the PR's scope becomes an issue only when it is high or medium with a concrete scenario. Low findings, and bugs that predate the PR, get one line in the PR description: known, not fixing.
+- Merge closes regular issues and epic sub-issues by default: `Closes #N` auto-closes only when the PR targets the repository's default branch, while PRs targeting any non-default branch (including `epic/<name>`) must close each landed issue manually immediately after merge with a comment stating what landed and what verified it. The parent epic stays open until all waves are integrated and final acceptance completes. Closing on merge is tracker hygiene, not acceptance or deploy evidence; a post-merge defect reopens the issue or files a `rework` follow-up.
 
 ## Recurring findings
 
@@ -53,8 +54,8 @@ The policy text is generic; the `Workflow` section of the project's agent instru
 | E2E for High changes | the e2e command for the affected specs |
 | First hour after a High deploy | what to watch during the first hour after a live production deploy |
 | Auto-deploy to live prod | `yes` or `no` for the base branch (and any other deploying branches); if the PR's actual target branch is not covered, verify deploy/CI config once or ask the owner before allowing autonomous merge |
-| Reviewers | the Medium/High reviewer, an optional second reviewer from a different model family, and the strong/skeptic slot |
-| `.github/risk-tiers.yml` | the tier table |
+| Reviewers | names `review-a` (the default reviewer slot) and, for High, `strong: <slot>` (the strong reviewer). `strong: <slot>` must name an accounted strong reviewer slot (e.g., `review-a`, never `skeptic`): `skeptic` is an optional on-demand add-on excluded from the review ledger/cap in `hd` and never replaces mandatory review. An optional second reviewer must be from a different model family than every reviewer already on the diff |
+| Risk table (`.github/risk-tiers.yml`) | the tier table |
 
 ## Enforcement
 

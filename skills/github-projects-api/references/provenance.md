@@ -15,8 +15,7 @@ This skill was adapted from an operator's private GitHub Projects skill. The pri
 - Recipes use GraphQL variables instead of shell interpolation inside `-f query='...'`, which removes the whitespace class of failure rather than warning about it.
 - The iteration note was corrected from "the API cannot create iterations" to "the CLI cannot, the GraphQL mutation can", matching a later operator check. Both versions carried dates in the older notes; the later one wins.
 - A capability-notes reference separates what was verified locally in this build from what was carried forward. Nothing carried is described as verified.
-- Setup writes no ids into generated docs and creates no board files when the board is disabled.
-- The workflow checklist is presented as manual steps for a human, with no claim that setup performs them.
+- The workflow checklist is presented as manual steps for a human, with no claim that any setup performs them.
 
 ## Not copied
 

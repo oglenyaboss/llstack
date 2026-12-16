@@ -4,7 +4,7 @@ Two steps, deliberately separate. Capture records what someone saw. Readiness es
 
 ## Capture
 
-Fast, on the way past the problem. The body holds the observation, the location, and the reporter's words. Nothing else.
+Fast, on the way past the problem. The body holds the observation, the location, and the reporter's words. Nothing else — except that a decision ticket (below) also carries the question with options and a recommendation.
 
 A claim written at capture is a hypothesis. It has not been checked, and the readiness pass may delete it.
 
@@ -62,17 +62,17 @@ If a claim fails:
 
 ### 3. Brief-aligned spec (`Goal` through `Check`)
 
-A `ready-for-agent` issue uses the same nine sections as an executable worker brief (`skills/brief/SKILL.md` is the single source of truth for their rules): `Goal`, `Context` (with the pinned SHA, patterns to copy, and conflicting tests), `Decisions`, `Requirements` (`R1..Rn`), `Removes`, `Traps`, `Acceptance` (`Seam:` plus one concrete `input → expected` line per `R`, exercised at runtime), `Scope`, and `Check`.
+A `ready-for-agent` issue uses the same brief-aligned sections as an executable worker brief; the `brief` skill (`skills/brief/SKILL.md`) is the single source of truth for their format and rules, and [../templates/issue-ready.md](../templates/issue-ready.md) carries the issue-side layout. Two issue-side invariants stay here regardless of brief format: `Context` records the pinned SHA, patterns to copy, and conflicting tests, and `Acceptance` carries `Seam:` plus one concrete runtime `input → expected` line per `R`.
 
 Scouts return verified code facts (`path:line`) only; the lead defines task boundaries, `Traps`, and `Acceptance`.
 
 Capture design decisions, traps, and literal acceptance cases here at planning time so execution does not re-invent them. Use `nothing` for `Removes` and `none — <reason>` for `Traps` when nothing applies. Put each requirement ID and its `input → expected` on the same line; a heading above a list of cases does not count.
 
-Mechanical enforcement of the brief sections runs in `hd`. When the `herdr-delegate` skill is installed, write the final issue body to a file and run `hd validate <file>` before labeling: it applies the same worker-brief gate as `hd ask`, succeeds silently, prints every violation and exits 1, runs offline (no Herdr, config, or session), and executes nothing from the brief — `Check:` and `Red:` are read, never run. Without `hd`, check by hand that every `R<n>:` in `Requirements:` has its own Acceptance line.
+Mechanical enforcement of the brief sections runs in `hd`: when installed, write the final issue body to a file and run `hd validate <file>` before labeling (same worker-brief gate as `hd ask`; it executes nothing from the brief). Without `hd`, check by hand that every `R<n>:` in `Requirements:` has its own Acceptance line.
 
 Not acceptance cases: "refactor the module", "make it robust", "add tests". Those are means, not outcomes.
 
-For UI tickets: distinguish a new user-visible layout or interaction choice (needs an owner-approved visual reference — preferably the shipping `View` rendered on a dev mock host with real primitives, or a disposable sketch before primitives exist) from a regression or contract fix (e.g., lost padding, broken alignment), which needs no prototype. Point `Context` at the project's UI contract (`AGENTS.md` UI section or `DESIGN.md`), canonical primitives, and style check rather than restating token values. Include only the rendered edge states applicable to the change in `Acceptance` (e.g., empty/error states, narrow viewport + longest supported text without horizontal scroll, named controls with visible keyboard focus, rendered inset/padding, reduced-motion behavior). When IA is uncertain, first explore with the proposal-only `designer` in a non-primary worktree and hand the owner-accepted reference to a clean gated worker on the base branch (see [../../herdr-delegate/experimental/ui.md](../../herdr-delegate/experimental/ui.md)).
+For UI tickets: distinguish a new user-visible layout or interaction choice (needs an owner-approved visual reference — preferably the shipping `View` rendered on a dev mock host with real primitives, or a disposable sketch before primitives exist) from a regression or contract fix (e.g., lost padding, broken alignment), which needs no prototype. Point `Context` at the project's UI contract (`AGENTS.md` UI section or `DESIGN.md`), canonical primitives, and style check rather than restating token values. Include in `Acceptance` only the rendered edge states applicable to the change, per [../../herdr-delegate/references/ui.md](../../herdr-delegate/references/ui.md), which is the single source of truth for UI verification. When IA is uncertain, first explore with the proposal-only `designer` in a non-primary worktree and hand the owner-accepted reference to a clean gated worker on the base branch (see [../../herdr-delegate/references/ui.md](../../herdr-delegate/references/ui.md)).
 
 Template: [../templates/issue-ready.md](../templates/issue-ready.md).
 
@@ -98,11 +98,9 @@ An issue with a decision section that says "probably X" or holds the agent's rec
 
 ### Risk and size
 
-Estimate the risk tier by matching the paths the change will touch against `.github/risk-tiers.yml`: a path matching `high` is high, a path matching only `low` is low, anything else is medium, and the change takes the highest tier among its paths. Record the tier and the paths that produced it.
+Estimate the expected risk tier by matching the paths the change will touch against `.github/risk-tiers.yml`, using the classifier rule owned by `pr-risk` (see [../../pr-risk/SKILL.md](../../pr-risk/SKILL.md) and [../../pr-risk/references/review-policy.md](../../pr-risk/references/review-policy.md)): a path matching both `high` and `low` is medium — `High + Low = Medium` — a path matching only `high` is high, only `low` is low, anything else is medium, and the change takes the highest tier among its paths. Record the tier and the paths that produced it. The diff decides the actual tier at PR time; what an escalation does to the merge is the policy's call, not the issue author's.
 
-The estimate at readiness is the expected tier. The diff decides the actual tier at PR time, and the review policy decides whether the escalation blocks the merge. An agent may raise a tier. Lowering one belongs to the policy, not to the issue author.
-
-Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked ready. When splitting an epic into more than two child issues, group shared contracts and hotspot files plus the live-surface pre-flight into a serial Wave 0 ticket, keep parallel Wave 1..K leaves disjoint in `Scope` and semantics, assign an explicit seam owner for cross-module convergence, and end with the terminal `Acceptance / Holdout` child; record the resulting Mermaid DAG in the parent container per [../templates/epic-container.md](../templates/epic-container.md).
+Size goes in as `xs`, `s`, or `m`. Anything larger is split before it is marked ready. For epics with >2 implementation sub-issues (excluding the terminal `Acceptance / Holdout` child from the implementation count), group shared contracts and hotspot files plus the live-surface pre-flight into a serial Wave 0 ticket, keep parallel Wave 1..K leaves disjoint in `Scope` and semantics, assign an explicit seam owner for cross-module convergence, and end with the terminal `Acceptance / Holdout` child; record the resulting Mermaid DAG in the parent container per [../templates/epic-container.md](../templates/epic-container.md).
 
 ### Apply
 
@@ -119,7 +117,7 @@ A decision ticket moves to `ready-for-agent` only after the owner's words are in
 
 ## The mapping
 
-Each role is the label of the same name, unless the Workflow section maps it to another string:
+Each state role is the label of the same name, unless the Workflow section maps it to another string. `rework` is a marker, not a state role:
 
 | Role | Applied when |
 |---|---|
@@ -128,7 +126,7 @@ Each role is the label of the same name, unless the Workflow section maps it to 
 | `ready-for-agent` | All four conditions hold |
 | `ready-for-human` | Same, plus a reason an agent cannot do it |
 | `wontfix` | Closed with a reason |
-| `rework` | Redone, reverted, or hotfixed after merge |
+| `rework` | Marker, not a state: redone, reverted, or hotfixed after merge (extra label; coexists with the issue/PR's state) |
 
 When a role's label does not exist in the tracker, report it and stop. Do not invent a label string, and do not fall back to a similar one.
 
