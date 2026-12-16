@@ -520,7 +520,13 @@ def test_ask_scope_in_repo_without_index(hd_env: HdEnv) -> None:
     """run_case ask_scope_in_repo_without_index (test_ask.sh)."""
     import shutil
 
-    shutil.rmtree(hd_env.repo / ".git")
+    git_dir = hd_env.repo / ".git"
+    for _ in range(10):
+        shutil.rmtree(git_dir, ignore_errors=True)
+        if not git_dir.exists():
+            break
+        time.sleep(0.05)
+    assert not git_dir.exists()
     shutil.rmtree(hd_env.repo / "src")
     result = hd_env.git("init", "-q")
     assert result.returncode == 0, result.stderr

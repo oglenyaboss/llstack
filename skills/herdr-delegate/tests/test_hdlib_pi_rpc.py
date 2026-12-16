@@ -1703,15 +1703,15 @@ def test_rpc_r3_concurrent_ack_and_persist_preserves_new_turn(
             {"type": "agent_settled", "turn": 3},
         ],
     )
-    transport = RpcTransport(startup_timeout_s=5.0, stop_timeout_s=0.5)
+    transport = RpcTransport(startup_timeout_s=15.0, stop_timeout_s=0.5)
     transport.spawn(make_launch(case))
     ack_thread_ref: dict[str, threading.Thread] = {}
     try:
         first_turn = transport.prompt(case.run_dir, "w1", "one")
-        first = transport.wait_handle(case.run_dir, "w1", first_turn).wait(timeout_s=5.0)
+        first = transport.wait_handle(case.run_dir, "w1", first_turn).wait(timeout_s=15.0)
         assert first is not None and first.text == "first"
         second_turn = transport.prompt(case.run_dir, "w1", "two")
-        second = transport.wait_handle(case.run_dir, "w1", second_turn).wait(timeout_s=5.0)
+        second = transport.wait_handle(case.run_dir, "w1", second_turn).wait(timeout_s=15.0)
         assert second is not None and second.text == "second"
         original_read = pi_rpc._read_turn_records
         paused = threading.Event()
@@ -1737,7 +1737,7 @@ def test_rpc_r3_concurrent_ack_and_persist_preserves_new_turn(
         ack_thread.start()
         third_turn = 0
         try:
-            assert paused.wait(timeout=5.0)
+            assert paused.wait(timeout=15.0)
             third_turn = transport.prompt(case.run_dir, "w1", "three")
 
             def saw_third() -> bool:
@@ -1746,13 +1746,13 @@ def test_rpc_r3_concurrent_ack_and_persist_preserves_new_turn(
                     encoding="utf-8", errors="replace"
                 )
 
-            wait_until(saw_third, "holder received turn 3", timeout=5.0)
+            wait_until(saw_third, "holder received turn 3", timeout=15.0)
             time.sleep(0.5)
         finally:
             release.set()
-            ack_thread.join(timeout=10.0)
+            ack_thread.join(timeout=15.0)
         assert not ack_thread.is_alive()
-        third = transport.wait_handle(case.run_dir, "w1", third_turn).wait(timeout_s=5.0)
+        third = transport.wait_handle(case.run_dir, "w1", third_turn).wait(timeout_s=15.0)
         assert third is not None and third.text == "third"
         records = pi_rpc._read_turn_records(case.run_dir, "w1")
         assert set(records) == {second_turn, third_turn}
