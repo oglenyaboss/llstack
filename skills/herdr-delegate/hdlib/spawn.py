@@ -4,10 +4,11 @@ import contextlib
 import json
 import os
 import subprocess
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, gitops, progress, state, verify, wt
+from . import config, gitops, journal, progress, state, verify, wt
 from . import env as environment
 from .errors import HdError
 from .transport import ProgressSinkSpec, WorkerLaunch, WorkerStatus, WorkerTransport
@@ -423,6 +424,29 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
         state.write_session(name, session)
     state.remove(name, "mark")
     state.remove(name, "turn-id")
+    if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+        now = int(time.time())
+        reply_ts = state.read_reply_ts(name)
+        if reply_ts is None:
+            turn_start = state.read_turn_start(name)
+            start_ts = turn_start if turn_start is not None else state.read_submit_ts(name)
+            if start_ts is not None:
+                state.write_reply_ts(name, now)
+                state.write_model_s(name, state.read_model_s(name) + max(0, now - start_ts))
+        elif not state.exists(name, "model-s"):
+            turn_start = state.read_turn_start(name)
+            start_ts = turn_start if turn_start is not None else state.read_submit_ts(name)
+            if start_ts is not None:
+                state.write_model_s(name, max(0, reply_ts - start_ts))
+        journal.journal_ask(
+            name,
+            None,
+            run_dir=run_dir,
+            run_root=environment.run_root(),
+            reply="",
+            ctx="",
+            status_override="STATUS: stopped",
+        )
     state.close_ask(name)
     return f"stopped {name}; bring back with: hd resume {name}"
 

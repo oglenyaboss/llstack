@@ -67,6 +67,35 @@ def extract_red(brief: str) -> str:
     return _field(brief, RED_FIELD)
 
 
+def extract_red_followup(brief: str) -> str:
+    for line in brief.split("\n"):
+        match = RED_FIELD.match(line)
+        if match is None:
+            continue
+        value = line[match.end() :].strip(SPACE)
+        if is_red_skip(value):
+            return value
+        if not value.startswith("`"):
+            return ""
+        if value.startswith("``"):
+            quoted_empty = VALUE_FIELD.match(value)
+            if quoted_empty is not None and not quoted_empty.group(1).strip(SPACE):
+                raise HdError("- Red command cannot be empty")
+            return ""
+        quoted = VALUE_FIELD.match(value)
+        if quoted is None:
+            return ""
+        command = quoted.group(1).strip(SPACE)
+        if not command:
+            raise HdError("- Red command cannot be empty")
+        if is_red_skip(command):
+            return command
+        if command in STUB_CHECKS or STUB_PART in command:
+            raise HdError(f"- Red must run a real verification command (rejected stub: {command})")
+        return command
+    return ""
+
+
 def extract_scope_paths(brief: str, *, multiline: bool = True) -> list[str]:
     if not multiline:
         paths: list[str] = []

@@ -50,6 +50,8 @@ SOCK_PATH_LIMIT = 96
 DEFAULT_STARTUP_TIMEOUT_S = 10.0
 DEFAULT_STOP_TIMEOUT_S = 5.0
 DEFAULT_LOCK_TIMEOUT_S = 10.0
+PROMPT_SOCKET_TIMEOUT_S = 20.0
+PROMPT_RECONCILE_TIMEOUT_S = 10.0
 RPC_LOG_LINE_LIMIT = 4096
 RPC_LOG_SKIP_EVENTS = frozenset({"message_update", "tool_execution_update", "message_start"})
 RPC_LOG_SUMMARY_EVENTS = frozenset({"turn_end", "agent_end"})
@@ -1286,7 +1288,7 @@ def _recover_timed_out_prompt(
     before_gen: int,
     before_next: int,
     *,
-    reconcile_timeout_s: float = 5.0,
+    reconcile_timeout_s: float = PROMPT_RECONCILE_TIMEOUT_S,
 ) -> int | None:
     if not request_id:
         return None
@@ -1907,7 +1909,7 @@ class RpcTransport:
             response = _request_socket(
                 sock_path,
                 {"op": "prompt", "text": text, "request_id": request_id},
-                timeout_s=5.0,
+                timeout_s=PROMPT_SOCKET_TIMEOUT_S,
             )
         except HdError:
             recovered = _recover_timed_out_prompt(run, name, request_id, before_gen, before_next)

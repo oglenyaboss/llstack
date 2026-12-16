@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -360,6 +361,31 @@ def test_cmd_stop_leaves_ask_end_alone_without_an_open_ask(
     state.write_ask_end("w2", 5)
     spawn.cmd_stop("w2", transport=fake_transport)
     assert state.read_ask_end("w2") == 5
+
+
+def test_stop_journals_open_ask_and_skips_closed_ask(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_transport)
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    spawn.cmd_stop("w1", transport=fake_transport)
+    target = paths.run_root / "journal.jsonl"
+    events = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()]
+    asks = [event for event in events if event.get("event") == "ask" and event.get("name") == "w1"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: stopped"
+    assert asks[0]["submit_ts"] == submitted
+    assert asks[0]["reply_ts"] is not None
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+    spawn_pi(paths, fake_transport, name="w2")
+    state.write_ask_start("w2", submitted)
+    state.write_ask_end("w2", submitted + 1)
+    spawn.cmd_stop("w2", transport=fake_transport)
+    after = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()]
+    assert len(after) == len(events)
 
 
 def test_cmd_stop_keeps_state_when_transport_stop_fails(

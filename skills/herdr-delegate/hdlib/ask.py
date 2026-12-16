@@ -637,14 +637,34 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
     cwd = state.read_cwd(name)
     prefix.extend(_restore_interrupted_red(name, cwd))
     seq = len(list(directory.glob(f"{name}-*.md"))) + 1
+    already_validated = state.brief_validated(name)
     if briefs.should_validate_worker_brief(
         role,
         brief,
         brief_from_file=brief_from_file,
-        already_validated=state.brief_validated(name),
+        already_validated=already_validated,
     ):
         try:
             briefs.validate_worker_brief(brief, check)
+        except HdError as error:
+            reasons = [
+                line.strip()
+                for line in str(error).splitlines()
+                if line.strip() and line.strip() != "Fix the brief per skills/brief/SKILL.md."
+            ]
+            _log_rejected(
+                name,
+                "worker_brief",
+                reasons,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                role=role,
+                cwd=cwd,
+            )
+            raise
+    elif role == "worker" and already_validated:
+        try:
+            red_field = briefs.extract_red_followup(brief)
         except HdError as error:
             reasons = [
                 line.strip()
@@ -1132,6 +1152,21 @@ def _settle_ask_inner(
         lines = ["STATUS: cancelled"]
         if turn.error:
             lines.append(turn.error)
+        ended = int(time.time())
+        _close_turn_model_time(name, ended)
+        if not state.exists(name, "model-s"):
+            submit_ts = state.read_submit_ts(name)
+            if submit_ts is not None:
+                state.write_model_s(name, max(0, ended - submit_ts))
+        journal.journal_ask(
+            name,
+            None,
+            run_dir=directory,
+            run_root=environment.run_root(),
+            reply="\n".join(lines),
+            ctx=_ctx(name, transport),
+            status_override=f"STATUS: {turn.status}",
+        )
         _report_outcome(name, "clear", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "worker_exited":
@@ -1142,6 +1177,21 @@ def _settle_ask_inner(
             lines.append(turn.error)
         elif turn.text:
             lines.append(turn.text)
+        ended = int(time.time())
+        _close_turn_model_time(name, ended)
+        if not state.exists(name, "model-s"):
+            submit_ts = state.read_submit_ts(name)
+            if submit_ts is not None:
+                state.write_model_s(name, max(0, ended - submit_ts))
+        journal.journal_ask(
+            name,
+            None,
+            run_dir=directory,
+            run_root=environment.run_root(),
+            reply="\n".join(lines),
+            ctx=_ctx(name, transport),
+            status_override=f"STATUS: {turn.status}",
+        )
         _report_outcome(name, "exit", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "local_error":

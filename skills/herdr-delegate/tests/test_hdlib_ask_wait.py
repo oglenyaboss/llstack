@@ -444,6 +444,93 @@ def test_cmd_ask_worker_red_skip_with_reason(paths: Paths, fake: FakeHerdr) -> N
     assert state.read_red_cmd("w2") == "skip-check.sh"
 
 
+def test_followup_red_prose_ignored(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    make_ask_call(paths, fake, "w1", "Fix bug.\nRed: explain why it failed\n", "--no-wait")
+    assert state.read_red_cmd("w1") == ""
+    assert state.red_skip("w1") is False
+    assert len(fake.prompts) == 1
+
+
+def test_followup_red_backtick_and_skip(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    make_ask_call(paths, fake, "w1", "Fix bug.\nRed: `pytest -q tests/x.py`\n", "--no-wait")
+    assert state.read_red_cmd("w1") == "pytest -q tests/x.py"
+    assert state.red_skip("w1") is False
+    fake.set_state("w1", "idle")
+    state.close_ask("w1")
+    make_ask_call(paths, fake, "w1", "Fix bug.\nRed: skip (refactor)\n", "--no-wait")
+    assert state.red_skip("w1") is True
+    assert state.read_red_cmd("w1") == ""
+
+
+def test_followup_red_stub_rejected(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    with pytest.raises(HdError):
+        make_ask_call(paths, fake, "w1", "Fix bug.\nRed: `true`\n", "--no-wait")
+    assert fake.prompts == []
+    with pytest.raises(HdError):
+        make_ask_call(paths, fake, "w1", "Fix bug.\nRed: ``\n", "--no-wait")
+    assert fake.prompts == []
+
+
+def test_settle_cancelled_journals_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    result = ask.settle_ask(
+        "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.settled
+    assert result.output.startswith("STATUS: cancelled")
+    asks = [event for event in journal_events(paths) if event.get("event") == "ask"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: cancelled"
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+
+
+def test_settle_worker_exited_journals_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="worker_exited",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    result = ask.settle_ask(
+        "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.settled
+    assert result.output.startswith("STATUS: worker_exited")
+    asks = [event for event in journal_events(paths) if event.get("event") == "ask"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: worker_exited"
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+
+
 def test_cmd_ask_sidekick_ignores_check_and_red(paths: Paths, fake: FakeHerdr) -> None:
     setup_agent(paths, fake, "sk", role="sidekick")
     make_ask_call(

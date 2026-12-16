@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -154,6 +155,67 @@ def test_rpc_prompt_recovers_turn_id_after_timeout_when_holder_accepted(
 
     monkeypatch.setattr(pi_rpc, "_request_socket", fake_request)
     assert RpcTransport().prompt(run_dir, "w1", "go") == 1
+
+
+def test_prompt_dispatch_timeout_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_dir = tmp_path / "run"
+    _write_meta(run_dir, {"generation": 1, "next_turn_id": 1, "state": "idle"})
+    captured: list[float] = []
+
+    def fake_request(
+        sock_path: Path, payload: Mapping[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        captured.append(timeout_s)
+        return {"ok": True, "turn_id": 7}
+
+    monkeypatch.setattr(pi_rpc, "_request_socket", fake_request)
+    assert RpcTransport().prompt(run_dir, "w1", "hi") == 7
+    assert captured == [20.0]
+
+
+def test_prompt_reconcile_timeout_default(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    _write_meta(
+        run_dir,
+        {
+            "generation": 1,
+            "next_turn_id": 2,
+            "pending_turn_id": 1,
+            "pending_request_id": "req-pending",
+            "state": "working",
+        },
+    )
+    assert (
+        inspect.signature(pi_rpc._recover_timed_out_prompt)
+        .parameters["reconcile_timeout_s"]
+        .default
+        == 10.0
+    )
+
+    def finish_later() -> None:
+        time.sleep(0.01)
+        _write_meta(
+            run_dir,
+            {
+                "generation": 1,
+                "next_turn_id": 2,
+                "current_turn_id": 1,
+                "state": "working",
+                "dispatched_turn_id": 1,
+                "dispatched_request_id": "req-pending",
+            },
+        )
+
+    thread = threading.Thread(target=finish_later)
+    thread.start()
+    started = time.monotonic()
+    recovered = pi_rpc._recover_timed_out_prompt(
+        run_dir, "w1", "req-pending", 1, 1, reconcile_timeout_s=0.05
+    )
+    elapsed = time.monotonic() - started
+    thread.join(timeout=2.0)
+    assert recovered == 1
+    assert elapsed < 0.5
 
 
 def test_rpc_prompt_reraises_timeout_when_holder_did_not_accept(
