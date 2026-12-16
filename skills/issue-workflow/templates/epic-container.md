@@ -1,6 +1,6 @@
 ## Epic Contract
 
-One screen the owner signs. Children inherit the `L#` IDs below and keep their executable nine-section worker briefs; the owner signs this contract, not each child brief.
+One screen the owner signs. Use this container for epics with >2 implementation sub-issues (the terminal `Acceptance / Holdout` child is excluded from the implementation count). Children inherit the `L#` IDs below and keep their executable brief-aligned sections; the owner signs this contract, not each child brief. Child issues close when their PR merges; this parent epic stays open until all waves are integrated and final acceptance completes.
 
 - **Goal:** <one sentence: the user-visible or system-wide outcome of the epic>
 - **Non-goals:** <what this epic deliberately leaves out>
@@ -54,7 +54,7 @@ flowchart TD
 | Wave | Issues | Mode | Shared hotspots / Seam |
 |---|---|---|---|
 | Wave 0 | `#100` | serial | `<shared types, schemas, router, migrations>` + live-surface pre-flight |
-| Wave 1..K | `#101`, `#102` | parallel (`N=2`, disjoint `Scope`) | none |
+| Wave 1..K | `#101`, `#102` | parallel (disjoint `Scope`) | none |
 | Wave Last | `#103`, `#104` | serial | seam convergence, then terminal `Acceptance / Holdout` child |
 
 ## Sub-issues

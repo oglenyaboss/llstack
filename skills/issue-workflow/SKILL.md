@@ -42,7 +42,7 @@ Thirty seconds. Write what was seen, where, and the reporter's words, without in
 
 Do not write acceptance cases at capture. Do not write a decision the owner has not given.
 
-Template: [templates/issue-capture.md](templates/issue-capture.md). Done when the body names the observation, the location, and the reporter's words, and a decision ticket carries the question with options and a recommendation.
+Template: [templates/issue-capture.md](templates/issue-capture.md). Done when the body names the observation, the location, and the reporter's words (a decision ticket also carries the question with options and a recommendation), and no other content is added speculatively.
 
 ### 2. Triage
 
@@ -52,9 +52,9 @@ Done when every captured issue has exactly one state role, and every `needs-info
 
 ### 3. Readiness
 
-Fetch the base branch, pin the commit, and check every factual claim against that commit. Record the citation and the SHA. Fill the brief-aligned sections (`Goal`, `Context`, `Decisions`, `Requirements`, `Removes`, `Traps`, `Acceptance` with `Seam:` and `input → expected`, `Scope`, `Check`) per [templates/issue-ready.md](templates/issue-ready.md) and `skills/brief/SKILL.md`. Copy the owner's answer verbatim into `Decisions`. Set the expected risk and the size.
+Fetch the base branch, pin the commit, and check every factual claim against that commit. Record the citation and the SHA. Fill the sections per [templates/issue-ready.md](templates/issue-ready.md), with format and rules owned by the `brief` skill (`skills/brief/SKILL.md`). Copy the owner's answer verbatim into `Decisions`. Set the expected risk and the size.
 
-Procedure: [references/readiness.md](references/readiness.md). For epics (>2 children), run pre-epic research first and record the signed 1-screen Epic Contract in the parent per [templates/epic-container.md](templates/epic-container.md) (see `Epic research & brainstorm` in [references/readiness.md](references/readiness.md)); children inherit its `L#` IDs and keep nine-section briefs. Done when every claim has a `path:line` citation at the recorded SHA, the brief sections are complete (`Traps` and literal runtime `Acceptance` cases included), and the owner decision is either filled verbatim or marked as not required.
+Procedure: [references/readiness.md](references/readiness.md). For epics (>2 implementation sub-issues, excluding the terminal `Acceptance / Holdout` child from the implementation count), run pre-epic research first and record the signed 1-screen Epic Contract in the parent per [templates/epic-container.md](templates/epic-container.md) (see `Epic research & brainstorm` in [references/readiness.md](references/readiness.md)); children inherit its `L#` IDs and keep brief-aligned sections. Done when every claim has a `path:line` citation at the recorded SHA, the sections are complete (`Traps` and literal runtime `Acceptance` cases included), and the owner decision is either filled verbatim or marked as not required.
 
 A fact that fails, or a choice that belongs to the owner, sends the issue to `needs-info` with the question in a comment. Do not write a guess into the body.
 
@@ -62,28 +62,17 @@ A fact that fails, or a choice that belongs to the owner, sends the issue to `ne
 
 The first action after claiming a `ready-for-agent` issue is verifying that it records a resolvable `BASE_SHA` (`git rev-parse --verify <BASE_SHA>^{commit}` succeeds) and checking whether `git diff --name-only <BASE_SHA>..HEAD -- <Scope and Context paths>` exits 0 with empty output. When both hold, go straight to the worker with no recon scout; when paths were touched, re-check only the affected facts at the current base; without a valid recorded `BASE_SHA`, re-check the issue's facts against the current base. When reality differs, repair the technical representation freely — preserve the promise (`Locked decisions`, non-goals, methodology, live `Acceptance`) and record `old → new` in a comment. Send the issue to `needs-info` and move to the next issue only when reality breaks that promise or the fix needs an unrecorded owner choice. Procedure: [references/execution-loop.md](references/execution-loop.md) step 2.
 
-Batch selection, the PR shape, and the merge gate: [references/execution-loop.md](references/execution-loop.md) and [references/dependencies-and-frontier.md](references/dependencies-and-frontier.md). Parallel waves and pipelined review are the default for 2–3 disjoint `ready-for-agent` issues or disjoint non-trivial slices of one issue with a fixed contract and non-overlapping `Scope`: [references/parallel-waves.md](references/parallel-waves.md).
+Batch selection, the PR shape, and the merge gate: [references/execution-loop.md](references/execution-loop.md) and [references/dependencies-and-frontier.md](references/dependencies-and-frontier.md). Parallel waves via `hd wt` + `hd wait --any` are the default for all independent `ready-for-agent` issues and disjoint slices of one issue with a fixed contract and non-overlapping `Scope`; serialization is the explicit exception — see [references/parallel-waves.md](references/parallel-waves.md).
 
 ### 5. Completion
 
-Four different claims get confused in most trackers:
+Worker done, PR merged, deployed, and owner accepted are four different claims; the full ladder with evidence per stage lives in [references/execution-loop.md](references/execution-loop.md) (`The completion ladder`). Do not report "done" for work that reached only the merge stage; say which stage it reached.
 
-| Claim | What it proves | Evidence |
-|---|---|---|
-| Worker reports done | The code was written and the local check passed | Check exit code, scope block, a diff that was read |
-| PR merged | The gate for its risk tier passed | CI result, review record, merge commit |
-| Deployed | The artifact runs somewhere | Deploy record and, for high risk, the first-hour watch |
-| Owner accepted | The behavior is right in the place the owner uses it | A comment from the decision owner with what they checked |
-
-Only the last one closes the issue by default. A merged PR references the issue with `Refs #N` and leaves it open. `Closes #N` is reserved for the case where the Workflow section records auto-close on merge as a deliberate deviation; even then, record acceptance in a comment, because a closed issue is not an accepted one.
-
-Do not report "done" for work that reached the merge stage. Say which of the four it reached.
+Regular issues and epic sub-issues close on PR merge by default: the PR uses `Closes #N`, or the lead closes the issue immediately after merge with a short comment stating what landed and what verified it (check result, review or gate record). Merge closing a tracker item does not by itself prove deploy or owner acceptance. Only the parent epic stays open until all waves are integrated and final acceptance completes under its contract. A post-merge defect reopens the closed issue or opens a `rework` follow-up.
 
 ### 6. Rework
 
-Apply `rework` to the issue or PR that had to be redone, reverted, or hotfixed after merge. Once per cycle, take each `rework` item and answer one question: which layer should have caught it? Capture, readiness, the execution guardrail, review, or a decision nobody recorded.
-
-Fix the source, not the symptom: a test, a lint rule, a review brief question, a line in the project's agent instructions, or an ADR. A finding caught twice becomes a check. If the same class keeps arriving, the process is leaking at that layer, and another reminder will not fix it.
+Apply `rework` to the issue or PR that had to be redone, reverted, or hotfixed after merge. The per-cycle rework pass — which layer should have caught it, and fixing that source — is detailed in [references/execution-loop.md](references/execution-loop.md) (`After the cycle`).
 
 ## Sizes and the plan
 
@@ -95,7 +84,7 @@ When the Workflow section names a GitHub Project, the board is a planning view o
 
 ## Review policy
 
-Risk tiers, reviewers, evidence, and merge gates are owned by the `pr-risk` skill and its review policy; the Workflow section binds them to local commands and owners. This skill estimates a tier and never restates the gate. When an estimate and a gate disagree, the policy decides.
+Risk tiers, reviewers, evidence, and merge gates are owned by the `pr-risk` skill and its [review policy](../pr-risk/references/review-policy.md); the Workflow section binds them to local commands and owners. This skill estimates a tier and links to the policy instead of restating its gates. When an estimate and a gate disagree, the policy decides.
 
 ## Sources
 
