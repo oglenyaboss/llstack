@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import re
-import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 
 from .errors import HdError
-from .herdr import HerdrClient, json_field
 
-UNSAFE_RUN_DIR_CHARS = re.compile(r"[^A-Za-z0-9]")
+HD_SESSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def environment(env: Mapping[str, str] | None = None) -> Mapping[str, str]:
@@ -34,70 +32,45 @@ def run_root(env: Mapping[str, str] | None = None) -> Path:
     return base / "herdr-delegate"
 
 
-def pane_id(env: Mapping[str, str] | None = None) -> str:
-    return environment(env).get("HERDR_PANE_ID", "")
+def _sanitize(value: str) -> str:
+    return _UNSAFE_CHARS.sub("_", value)
 
 
-def lead_tag(pane: str) -> str:
-    return hashlib.md5(pane.encode()).hexdigest()[:4]
+def session_dir_name(env: Mapping[str, str] | None = None) -> str:
+    source = environment(env)
+    hd_session = source.get("HD_SESSION", "")
+    if hd_session:
+        if ".." in hd_session or not HD_SESSION_PATTERN.fullmatch(hd_session):
+            raise HdError(
+                f"invalid HD_SESSION {hd_session!r}: use 1-64 characters matching"
+                " [A-Za-z0-9][A-Za-z0-9._-]* with no '..'"
+            )
+        return f"s_{hd_session}"
+    terminal = source.get("HC_TERMINAL_ID", "")
+    if terminal:
+        return f"hc_{_sanitize(terminal)}"
+    pane = source.get("HERDR_PANE_ID", "")
+    if pane:
+        return f"h1_{_sanitize(pane)}"
+    raise HdError(
+        "no hd session configured: set HD_SESSION=<id>"
+        " (or HC_TERMINAL_ID / HERDR_PANE_ID) to scope hd state"
+    )
 
 
-def target(name: str, env: Mapping[str, str] | None = None) -> str:
-    return f"{name}-{lead_tag(pane_id(env))}"
+def sessions_root(env: Mapping[str, str] | None = None) -> Path:
+    return run_root(env) / "sessions"
+
+
+def session_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
+    root = sessions_root(env)
+    if not root.is_dir():
+        return []
+    return sorted(path for path in root.iterdir() if path.is_dir())
 
 
 def run_dir(env: Mapping[str, str] | None = None, *, create: bool = True) -> Path:
-    path = run_root(env) / UNSAFE_RUN_DIR_CHARS.sub("_", pane_id(env))
+    path = sessions_root(env) / session_dir_name(env)
     if create:
         path.mkdir(parents=True, exist_ok=True)
     return path
-
-
-def require_herdr_env(env: Mapping[str, str] | None = None) -> None:
-    if environment(env).get("HERDR_ENV") != "1":
-        raise HdError("not inside Herdr (HERDR_ENV!=1)")
-
-
-def ps_ppid(pid: int) -> int | None:
-    completed = subprocess.run(
-        ["ps", "-o", "ppid=", "-p", str(pid)],
-        capture_output=True,
-        text=True,
-    )
-    if completed.returncode != 0:
-        return None
-    raw = completed.stdout.strip()
-    return int(raw) if raw.isdigit() else None
-
-
-def _as_pid(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
-
-
-def in_own_pane(
-    pane: str,
-    client: HerdrClient,
-    *,
-    pid: int | None = None,
-    ppid: Callable[[int], int | None] | None = None,
-) -> bool:
-    payload = client.pane_process_info(pane)
-    shell_pid = _as_pid(json_field(payload, "result", "process_info", "shell_pid"))
-    if shell_pid is None:
-        return False
-    lookup = ps_ppid if ppid is None else ppid
-    current = os.getpid() if pid is None else pid
-    while current > 1:
-        if current == shell_pid:
-            return True
-        parent = lookup(current)
-        if parent is None:
-            return False
-        current = parent
-    return False

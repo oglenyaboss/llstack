@@ -8,28 +8,28 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import hdlib.ask as ask
 import hdlib.brief as briefs
 import hdlib.cli as cli
-import hdlib.env as hd_env
 import hdlib.gates as gates
-import hdlib.herdr as herdr
+import hdlib.gitops as gitops
 import hdlib.locks as locks
+import hdlib.pi_rpc as pi_rpc
+import hdlib.reply as reply_module
 import hdlib.spawn as spawn
 import hdlib.state as state
 import hdlib.verify as verify
 import hdlib.wait as wait
 import pytest
+from conftest import FakeTransport as BaseFakeTransport
 from conftest import pid_alive
 from hdlib.errors import HdError
-from hdlib.herdr import AgentWaitHandle, HerdrClient
-from hdlib.zcode_iface import NullZCodeAdapter, ZCodeAdapter
+from hdlib.transport import TurnResult, WorkerTransport
 
 VALID_BRIEF = """\
 Goal: add two observable behaviors.
@@ -110,7 +110,8 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "config-home"))
     monkeypatch.setenv("HD_CONFIG", str(config))
-    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.delenv("HD_SESSION", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
     monkeypatch.setenv("HERDR_PANE_ID", "test:p0")
     monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1")
     monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
@@ -124,7 +125,7 @@ def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
         repo=repo,
         config=config,
         sessions=sessions,
-        run_dir=cache / "herdr-delegate" / "test_p0",
+        run_dir=cache / "herdr-delegate" / "sessions" / "h1_test_p0",
         run_root=cache / "herdr-delegate",
     )
 
@@ -134,200 +135,97 @@ def fast_reply_settling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ask, "REPLY_SETTLE_DELAYS_S", (0.0, 0.0))
 
 
-@dataclass
-class Agent:
-    status: str = "idle"
-    pane: str = "p1"
-    session: Path = field(default_factory=Path)
+class FakeHerdr(BaseFakeTransport):
+    """FakeTransport adapter preserving the legacy prompt_handler test seam."""
 
-
-class FakeHandle:
-    def __init__(self, code: int) -> None:
-        self.code = code
-        self._poll: int | None = None
-        self.terminated = False
-        self.killed = False
-
-    def poll(self) -> int | None:
-        return self._poll
-
-    def wait(self, timeout: float | None = None) -> int:
-        self._poll = self.code
-        return self.code
-
-    def terminate(self) -> None:
-        self.terminated = True
-        self._poll = self.code
-
-    def kill(self) -> None:
-        self.killed = True
-        self._poll = self.code
-
-    def cancel(self, grace_s: float = 5.0) -> None:
-        self._poll = self.code
-
-
-class FakeHerdr:
     def __init__(self, checkout: Path, session_dir: Path) -> None:
+        super().__init__(session_dir)
         self.checkout = checkout
         self.session_dir = session_dir
-        self.agents: dict[str, Agent] = {}
-        self.sessions: dict[str, Path] = {}
-        self.prompts: list[tuple[str, str, bool, int | None]] = []
-        self.prompt_untils: list[tuple[str, ...] | None] = []
-        self.prompt_handler: Callable[[str, str, int], subprocess.CompletedProcess[str]] | None = (
-            None
-        )
+        self.prompt_handler: Any = None
         self.wait_rc = 0
         self.screens: dict[str, str] = {}
         self.pane_close_rc = 0
-        self.calls: list[list[str]] = []
-        self.tab_seq = 0
-        self.pane_seq = 0
-        self.panes: dict[str, list[str]] = {}
 
     def add_agent(self, name: str, *, status: str = "idle", kind: str = "pi") -> Path:
-        target = hd_env.target(name)
-        session = self.session_dir / f"{target}.jsonl"
+        assert self.session_dir is not None
+        session = self.session_dir / f"{name}.jsonl"
+        session.parent.mkdir(parents=True, exist_ok=True)
         session.write_text("", encoding="utf-8")
-        self.sessions[name] = session
-        self.pane_seq += 1
-        self.agents[target] = Agent(status=status, pane=f"p{self.pane_seq}", session=session)
+        mapped = {"blocked": "blocked_ui", "done": "idle"}.get(status, status)
+        self.add_worker(name, state=mapped, session_file=str(session))  # type: ignore[arg-type]
         return session
 
-    def agent_get(
-        self, target: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "get", target])
-        agent = self.agents.get(target)
-        if agent is None:
-            return completed(returncode=1, stderr=f"agent target {target} not found")
-        payload = {
-            "agent_status": agent.status,
-            "pane_id": agent.pane,
-            "agent_session": {"value": str(agent.session)},
-        }
-        return completed(json.dumps({"result": {"agent": payload}}))
-
-    def agent_prompt(
-        self,
-        target: str,
-        message: str,
-        *,
-        wait: bool = False,
-        until: Sequence[str] | None = None,
-        timeout_ms: int | None = None,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "prompt", target, message])
-        self.prompts.append((target, message, wait, timeout_ms))
-        self.prompt_untils.append(tuple(until) if until is not None else None)
-        name = target.rsplit("-", 1)[0]
+    def prompt(self, run_dir: Path, name: str, text: str) -> int:
+        self.calls.append(["prompt", name, text])
+        worker = self.workers.get(name)
+        if worker is None or self.probe(run_dir, name) == "dead":
+            raise HdError(f"no worker {name}")
+        turn_id = self.turn_counters.get(name, 0) + 1
+        self.turn_counters[name] = turn_id
+        self.prompts.append((name, text))
+        worker.state = "working"
+        handler_result: Any = None
         if self.prompt_handler is not None:
-            return self.prompt_handler(name, message, len(self.prompts))
-        return completed()
-
-    def agent_start(
-        self,
-        target: str,
-        *,
-        kind: str,
-        pane: str,
-        command: Sequence[str],
-        timeout_ms: int = 60000,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "start", target, "--kind", kind, "--pane", pane])
-        name = target.rsplit("-", 1)[0]
-        session = self.sessions.get(name)
-        if session is None:
-            session = self.session_dir / f"{target}.jsonl"
-            session.write_text("", encoding="utf-8")
-            self.sessions[name] = session
-        self.agents[target] = Agent(status="idle", pane=pane, session=session)
-        return completed("{}")
-
-    def agent_read(
-        self,
-        target: str,
-        *,
-        source: str = "recent-unwrapped",
-        lines: int = 40,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["agent", "read", target, "--source", source, "--lines", str(lines)])
-        return completed(self.screens.get(target, "SCREEN\n"))
-
-    def agent_wait_handle(self, target: str, *, timeout_ms: int | None = None) -> AgentWaitHandle:
-        self.calls.append(["agent", "wait", target])
-        return cast(AgentWaitHandle, FakeHandle(self.wait_rc))
-
-    def pane_read(
-        self, pane: str, *, source: str = "visible", timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "read", pane, "--source", source])
-        return completed(self.screens.get(pane, "SCREEN\n"))
-
-    def pane_close(
-        self, pane: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "close", pane])
-        if self.pane_close_rc:
-            return completed(returncode=self.pane_close_rc, stderr="pane close failed")
-        return completed()
-
-    def tab_create(
-        self,
-        workspace: str,
-        *,
-        cwd: str,
-        label: str,
-        env: Mapping[str, str] | None = None,
-        no_focus: bool = True,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["tab", "create", workspace, cwd, label])
-        self.tab_seq += 1
-        self.pane_seq += 1
-        pane = f"p{self.pane_seq}"
-        tab = f"{workspace}:t{self.tab_seq}"
-        self.panes[tab] = [pane]
-        payload = {"tab": {"tab_id": tab}, "root_pane": {"pane_id": pane}}
-        return completed(json.dumps({"result": payload}))
-
-    def pane_list(
-        self, workspace: str, *, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "list", workspace])
-        panes = [
-            {"pane_id": pane, "tab_id": tab, "scroll": {"viewport_rows": 52}}
-            for tab, values in self.panes.items()
-            for pane in values
-        ]
-        return completed(json.dumps({"result": {"panes": panes}}))
-
-    def pane_split(
-        self,
-        anchor: str,
-        *,
-        direction: str,
-        cwd: str,
-        env: Mapping[str, str] | None = None,
-        no_focus: bool = True,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(["pane", "split", anchor, direction, cwd])
-        self.pane_seq += 1
-        pane = f"p{self.pane_seq}"
-        for values in self.panes.values():
-            if anchor in values:
-                values.append(pane)
-                return completed(json.dumps({"result": {"pane": {"pane_id": pane}}}))
-        return completed(returncode=1, stderr=f"pane {anchor} not found")
-
-    def workspace_list(self, *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        entry = {"workspace_id": "w1", "worktree": {"checkout_path": str(self.checkout)}}
-        return completed(json.dumps({"result": {"workspaces": [entry]}}))
+            handler_result = self.prompt_handler(name, text, len(self.prompts))
+        if isinstance(handler_result, subprocess.CompletedProcess):
+            if handler_result.returncode != 0:
+                message = (handler_result.stdout + handler_result.stderr).strip()
+                raise HdError(message or f"prompt failed for {name}")
+            session_path = worker.session_file
+            reply_text = ""
+            provider = ""
+            if session_path and Path(session_path).is_file():
+                entries = (
+                    Path(session_path).read_text(encoding="utf-8", errors="replace").splitlines()
+                )
+                try:
+                    reply_text = reply_module.reply_text(entries)
+                    provider = reply_module.provider_error(entries)
+                except Exception:
+                    reply_text = ""
+                    provider = ""
+            status_value = "provider_error" if provider else "done"
+            result = TurnResult(
+                turn_id=turn_id,
+                generation=worker.generation,
+                status=status_value,  # type: ignore[arg-type]
+                text=reply_text or "done\nSTATUS: done",
+                error=provider or None,
+                ctx="",
+                blocked_ui=None,
+                session_file=session_path,
+            )
+        elif isinstance(handler_result, TurnResult):
+            result = TurnResult(
+                turn_id=turn_id,
+                generation=worker.generation,
+                status=handler_result.status,
+                text=handler_result.text,
+                error=handler_result.error,
+                ctx=handler_result.ctx,
+                blocked_ui=handler_result.blocked_ui,
+                session_file=handler_result.session_file or worker.session_file,
+            )
+        else:
+            queued = self.results.get(name, [])
+            template = queued.pop(0) if queued else None
+            result = TurnResult(
+                turn_id=turn_id,
+                generation=worker.generation,
+                status=template.status if template else "done",
+                text=template.text if template else "done\nSTATUS: done",
+                error=template.error if template else None,
+                ctx=template.ctx if template else "",
+                blocked_ui=template.blocked_ui if template else None,
+                session_file=worker.session_file,
+            )
+        self.pending[(name, turn_id)] = result
+        self.last_texts[name] = result.text
+        if result.status == "blocked_ui":
+            worker.state = "blocked_ui"
+            worker.blocked_ui = result.blocked_ui
+        return turn_id
 
 
 @pytest.fixture
@@ -335,8 +233,8 @@ def fake(paths: Paths) -> FakeHerdr:
     return FakeHerdr(paths.repo, paths.sessions)
 
 
-def client_of(fake: FakeHerdr) -> HerdrClient:
-    return cast(HerdrClient, fake)
+def client_of(fake: FakeHerdr) -> WorkerTransport:
+    return cast(WorkerTransport, fake)
 
 
 class Clock:
@@ -345,6 +243,9 @@ class Clock:
 
     def time(self) -> float:
         return self.now
+
+    def monotonic(self) -> float:
+        return time.monotonic()
 
     def sleep(self, seconds: float) -> None:
         _ = seconds
@@ -406,11 +307,11 @@ def setup_agent(
 
 
 def make_ask_call(paths: Paths, fake: FakeHerdr, *arguments: str) -> str:
-    return ask.cmd_ask(arguments, client_of(fake), NullZCodeAdapter())
+    return ask.cmd_ask(arguments, client_of(fake))
 
 
 def finish_agent(paths: Paths, fake: FakeHerdr, name: str = "w1") -> str:
-    return ask.finish(name, 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    return ask.finish(name, 600000, transport=client_of(fake))
 
 
 def journal_events(paths: Paths) -> list[dict[str, Any]]:
@@ -434,11 +335,9 @@ def test_cmd_ask_no_wait_writes_state_and_leaves_the_ask_open(
     assert state.read_base("w1")
     assert state.read_check("w1") == "true"
     assert len(fake.prompts) == 1
-    target, message, wait_flag, timeout_ms = fake.prompts[0]
-    assert target == hd_env.target("w1")
-    assert wait_flag is True
-    assert timeout_ms == 5000
-    assert fake.prompt_untils[0] == ("working", "blocked")
+    prompt_name, message = fake.prompts[0]
+    assert prompt_name == "w1"
+    assert state.read_turn_id("w1") is not None
     assert f"OUTPUT_FILE: {out}" in message
 
 
@@ -478,10 +377,7 @@ def test_cmd_ask_synchronous_passes_wait_without_until(paths: Paths, fake: FakeH
     output = make_ask_call(paths, fake, "w1", "Q", "--timeout", "12345")
     assert "STATUS: done" in output
     assert len(fake.prompts) == 1
-    _target, _message, wait_flag, timeout_ms = fake.prompts[0]
-    assert wait_flag is True
-    assert timeout_ms == 12345
-    assert fake.prompt_untils[0] is None
+    assert fake.prompts[0][0] == "w1"
 
 
 def test_cmd_ask_synchronous_done_has_no_unsettled_hint(paths: Paths, fake: FakeHerdr) -> None:
@@ -547,6 +443,473 @@ def test_cmd_ask_worker_red_skip_with_reason(paths: Paths, fake: FakeHerdr) -> N
     make_ask_call(paths, fake, "w2", VALID_BRIEF + "Red: skip-check.sh\n", "--no-wait")
     assert not state.red_skip("w2")
     assert state.read_red_cmd("w2") == "skip-check.sh"
+
+
+def test_followup_red_prose_ignored(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    make_ask_call(paths, fake, "w1", "Fix bug.\nRed: explain why it failed\n", "--no-wait")
+    assert state.read_red_cmd("w1") == ""
+    assert state.red_skip("w1") is False
+    assert len(fake.prompts) == 1
+
+
+def test_followup_red_backtick_and_skip(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    make_ask_call(paths, fake, "w1", "Fix bug.\nRed: `pytest -q tests/x.py`\n", "--no-wait")
+    assert state.read_red_cmd("w1") == "pytest -q tests/x.py"
+    assert state.red_skip("w1") is False
+    fake.set_state("w1", "idle")
+    state.close_ask("w1")
+    make_ask_call(paths, fake, "w1", "Fix bug.\nRed: skip (refactor)\n", "--no-wait")
+    assert state.red_skip("w1") is True
+    assert state.read_red_cmd("w1") == ""
+
+
+def test_followup_red_stub_rejected(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    with pytest.raises(HdError):
+        make_ask_call(paths, fake, "w1", "Fix bug.\nRed: `true`\n", "--no-wait")
+    assert fake.prompts == []
+    with pytest.raises(HdError):
+        make_ask_call(paths, fake, "w1", "Fix bug.\nRed: ``\n", "--no-wait")
+    assert fake.prompts == []
+
+
+def test_settle_cancelled_journals_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    result = ask.settle_ask(
+        "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.settled
+    assert result.output.startswith("STATUS: cancelled")
+    asks = [event for event in journal_events(paths) if event.get("event") == "ask"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: cancelled"
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+
+
+def test_settle_worker_exited_journals_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="worker_exited",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    result = ask.settle_ask(
+        "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.settled
+    assert result.output.startswith("STATUS: worker_exited")
+    asks = [event for event in journal_events(paths) if event.get("event") == "ask"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: worker_exited"
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+
+
+def test_stop_respects_settle_lock(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_base("w1", gitops.snapshot_tree(str(paths.repo)))
+    state.write_scope("w1", ["tracked.txt"])
+    state.write_head("w1", git(paths.repo, "rev-parse", "HEAD"))
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original = gates.run_concurrent
+
+    def paused(*args: Any, **kwargs: Any) -> list[str]:
+        entered.set()
+        release.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gates, "run_concurrent", paused)
+    errors: list[BaseException] = []
+
+    def run_finish() -> None:
+        try:
+            ask.finish("w1", 600000, transport=client_of(fake), turn=turn)
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            errors.append(error)
+
+    def run_stop() -> None:
+        try:
+            spawn.cmd_stop("w1", transport=client_of(fake))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            errors.append(error)
+
+    finish_thread = threading.Thread(target=run_finish)
+    finish_thread.start()
+    assert entered.wait(10)
+    stop_thread = threading.Thread(target=run_stop)
+    stop_thread.start()
+    time.sleep(0.3)
+    release.set()
+    finish_thread.join(timeout=10)
+    stop_thread.join(timeout=10)
+    assert not finish_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert errors == []
+    asks = [event for event in journal_events(paths) if event.get("event") == "ask"]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: done"
+
+
+def test_stop_during_failing_check_journals_worker_exited_once(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_base("w1", gitops.snapshot_tree(str(paths.repo)))
+    state.write_scope("w1", ["tracked.txt"])
+    state.write_head("w1", git(paths.repo, "rev-parse", "HEAD"))
+    state.write_check("w1", "exit 1")
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original = verify.run_check
+
+    def paused_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        entered.set()
+        release.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", paused_check)
+    finish_errors: list[BaseException] = []
+    stop_errors: list[BaseException] = []
+
+    def run_finish() -> None:
+        try:
+            ask.finish("w1", 600000, transport=client_of(fake), turn=turn)
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            finish_errors.append(error)
+
+    def run_stop() -> None:
+        try:
+            spawn.cmd_stop("w1", transport=client_of(fake))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            stop_errors.append(error)
+
+    finish_thread = threading.Thread(target=run_finish)
+    finish_thread.start()
+    assert entered.wait(10)
+    stop_thread = threading.Thread(target=run_stop)
+    stop_thread.start()
+    stop_deadline = time.monotonic() + 10
+    while "w1" not in fake.stops and time.monotonic() < stop_deadline:
+        time.sleep(0.05)
+    assert "w1" in fake.stops
+    release.set()
+    finish_thread.join(timeout=10)
+    stop_thread.join(timeout=10)
+    assert not finish_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert len(finish_errors) == 1
+    assert isinstance(finish_errors[0], HdError)
+    assert stop_errors == []
+    assert state.exists("w1", "ask-end")
+    asks = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: worker_exited"
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+    assert isinstance(asks[0]["reply_ts"], int)
+
+
+def test_dispatch_pending_prompt_journals_on_error_on_dead_worker(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 10
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_reply_ts("w1", submitted + 5)
+    state.write_model_s("w1", 5)
+    state.write_turn_id("w1", 1)
+    pending_data: dict[str, Any] = {
+        "rounds": 1,
+        "reasons": ["check"],
+        "output": "--- autofix 1/2: check",
+        "old_turn_id": 1,
+    }
+    state.write_pending("w1", "autofix", "fix it", pending_data)
+    fake.set_probe("w1", "dead")
+    with pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w1", transport=client_of(fake), deadline=time.monotonic() + 5)
+    assert state.read_pending("w1") is None
+    assert not state.exists("w1", "pending-prefix")
+    assert state.exists("w1", "ask-end")
+    asks = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: worker_exited"
+    assert asks[0]["reply_ts"] == submitted + 5
+    assert asks[0]["model_s"] == 5
+    state.write_pending("w1", "autofix", "fix it", pending_data)
+    with pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w1", transport=client_of(fake), deadline=time.monotonic() + 5)
+    assert state.read_pending("w1") is None
+    asks_after = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks_after) == 1
+    setup_agent(paths, fake, "w2")
+    state.write_ask_start("w2", submitted)
+    state.write_submit_ts("w2", submitted)
+    state.write_pending("w2", "autofix", "fix it", {"rounds": 1, "reasons": ["check"]})
+    fake.set_probe("w2", "dead")
+    with pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w2", transport=client_of(fake), deadline=time.monotonic() + 5)
+    assert state.exists("w2", "ask-end")
+    asks_w2 = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w2"
+    ]
+    assert len(asks_w2) == 1
+    assert asks_w2[0]["status"] == "STATUS: worker_exited"
+    assert isinstance(asks_w2[0]["reply_ts"], int)
+    assert isinstance(asks_w2[0]["model_s"], int) and asks_w2[0]["model_s"] >= 0
+
+
+def test_wait_dispatch_pending_respects_settle_lock(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_pending("w1", "autofix", "fix it", {"rounds": 1, "reasons": ["check"]})
+    entered = threading.Event()
+    release = threading.Event()
+    holder_errors: list[BaseException] = []
+    results: list[bool] = []
+    dispatch_errors: list[BaseException] = []
+
+    def hold_and_close() -> None:
+        try:
+            with locks.settle_lock(paths.run_dir, "w1"):
+                entered.set()
+                release.wait(timeout=10)
+                state.close_ask("w1")
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            holder_errors.append(error)
+
+    def run_dispatch() -> None:
+        try:
+            results.append(wait._dispatch_pending("w1", client_of(fake), time.monotonic() + 30))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            dispatch_errors.append(error)
+
+    holder_thread = threading.Thread(target=hold_and_close)
+    holder_thread.start()
+    assert entered.wait(10)
+    dispatch_thread = threading.Thread(target=run_dispatch)
+    dispatch_thread.start()
+    time.sleep(0.3)
+    assert dispatch_thread.is_alive()
+    assert results == []
+    release.set()
+    holder_thread.join(timeout=10)
+    dispatch_thread.join(timeout=10)
+    assert not holder_thread.is_alive()
+    assert not dispatch_thread.is_alive()
+    assert holder_errors == []
+    assert dispatch_errors == []
+    assert results == [False]
+    assert fake.prompts == []
+    assert state.exists("w1", "ask-end")
+    assert state.read_pending("w1") is not None
+    target = paths.run_root / "journal.jsonl"
+    asks: list[dict[str, Any]] = (
+        [event for event in journal_events(paths) if event.get("event") == "ask"]
+        if target.exists()
+        else []
+    )
+    assert asks == []
+
+
+def test_followup_stop_clears_stale_gate_artifacts(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    state.touch_brief_validated("w1")
+    make_ask_call(paths, fake, "w1", "First ask.", "--no-wait")
+    state.write_lines("w1", "changed", ["src/a.txt"])
+    state.write_lines("w1", "outside", ["src/b.txt"])
+    state.write_concurrent("w1", ["other"])
+    state.write("w1", "red-exit", "1")
+    fake.set_state("w1", "idle")
+    state.close_ask("w1")
+    make_ask_call(paths, fake, "w1", "Second ask.", "--no-wait")
+    spawn.cmd_stop("w1", transport=client_of(fake))
+    asks = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: stopped"
+    assert asks[0]["changed"] == []
+    assert asks[0]["outside_scope"] == []
+    assert asks[0]["concurrent"] == []
+    assert asks[0]["red_exit"] is None
+
+
+def test_settle_terminal_uses_turn_ended_ts(paths: Paths, fake: FakeHerdr) -> None:
+    original = TurnResult(
+        turn_id=7,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+        ended_ts=105,
+    )
+    assert pi_rpc._turn_from_dict(pi_rpc._turn_to_dict(original)).ended_ts == 105
+    legacy = pi_rpc._turn_to_dict(original)
+    del legacy["ended_ts"]
+    assert pi_rpc._turn_from_dict(legacy).ended_ts is None
+    cases: tuple[tuple[str, Literal["cancelled", "worker_exited"]], ...] = (
+        ("w1", "cancelled"),
+        ("w2", "worker_exited"),
+    )
+    for name, status in cases:
+        setup_agent(paths, fake, name)
+        state.write_ask_start(name, 100)
+        state.write_submit_ts(name, 100)
+        state.write_turn_start(name, 100)
+        turn = TurnResult(
+            turn_id=1,
+            generation=1,
+            status=status,
+            text="",
+            error=None,
+            ctx="",
+            blocked_ui=None,
+            session_file=None,
+            ended_ts=105,
+        )
+        result = ask.settle_ask(
+            name, 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+        )
+        assert result.settled
+        asks = [
+            event
+            for event in journal_events(paths)
+            if event.get("event") == "ask" and event.get("name") == name
+        ]
+        assert len(asks) == 1
+        assert asks[0]["model_s"] == 5
+        assert asks[0]["reply_ts"] == 105
+
+
+def test_settle_terminal_skips_closed_or_missing_ask(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    target = paths.run_root / "journal.jsonl"
+
+    def ask_rows() -> list[dict[str, Any]]:
+        if not target.exists():
+            return []
+        return [event for event in journal_events(paths) if event.get("event") == "ask"]
+
+    statuses: tuple[Literal["cancelled", "worker_exited"], ...] = ("cancelled", "worker_exited")
+    for status in statuses:
+        turn = TurnResult(
+            turn_id=1,
+            generation=1,
+            status=status,
+            text="",
+            error=None,
+            ctx="",
+            blocked_ui=None,
+            session_file=None,
+            ended_ts=105,
+        )
+        result = ask.settle_ask(
+            "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+        )
+        assert result.settled
+    assert ask_rows() == []
+    state.write_ask_start("w1", 100)
+    state.write_ask_end("w1", 101)
+    for status in statuses:
+        turn = TurnResult(
+            turn_id=1,
+            generation=1,
+            status=status,
+            text="",
+            error=None,
+            ctx="",
+            blocked_ui=None,
+            session_file=None,
+            ended_ts=105,
+        )
+        result = ask.settle_ask(
+            "w1", 5000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+        )
+        assert result.settled
+    assert ask_rows() == []
 
 
 def test_cmd_ask_sidekick_ignores_check_and_red(paths: Paths, fake: FakeHerdr) -> None:
@@ -636,7 +999,7 @@ def test_cmd_ask_logs_a_rejected_tree_exclusivity(paths: Paths, fake: FakeHerdr)
 
 def test_cmd_ask_logs_a_rejected_review_gate(paths: Paths, fake: FakeHerdr) -> None:
     setup_agent(paths, fake, "rv", role="reviewer")
-    root = str(herdr.tree_root(paths.repo))
+    root = str(gitops.tree_root(paths.repo))
     head = git(paths.repo, "rev-parse", "HEAD").strip()
     branch = git(paths.repo, "rev-parse", "--abbrev-ref", "HEAD").strip() or "HEAD"
     gates.record_review_ask(
@@ -656,7 +1019,7 @@ def test_cmd_ask_logs_a_rejected_review_gate(paths: Paths, fake: FakeHerdr) -> N
         head,
         "prov/m1",
         run_root=paths.run_root,
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
     assert refusal is not None and "already reviewed" in refusal, (
         root,
@@ -685,7 +1048,7 @@ def test_cmd_ask_operational_aborts_do_not_log_rejected_events(
         make_ask_call(paths, fake, "rv", "Review HEAD.", "--no-wait")
     assert not (paths.run_root / "journal.jsonl").exists()
 
-    fake.agents[hd_env.target("rv")].status = "idle"
+    fake.set_state("rv", "idle")
 
     def busy(*_arguments: Any, **_kwargs: Any) -> gates.ReviewAsk:
         raise HdError("review lock busy")
@@ -748,6 +1111,7 @@ def test_cmd_ask_restores_an_abandoned_red_once(paths: Paths, fake: FakeHerdr) -
     assert not red.exists()
     assert (paths.repo / "src" / "a.txt").read_text(encoding="utf-8") == "saved\n"
     state.write_ask_end("w1", int(time.time()))
+    fake.set_state("w1", "idle")
     second = make_ask_call(paths, fake, "w1", "Q2", "--no-wait")
     assert "restored" not in second
 
@@ -896,7 +1260,7 @@ def gate():
         "a" * 40,
         "prov/m1",
         run_root=os.environ["REVIEW_ROOT"],
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
 
 try:
@@ -1000,33 +1364,12 @@ def test_cmd_ask_timeout_prints_still_working_without_closing(
     paths: Paths, fake: FakeHerdr
 ) -> None:
     setup_agent(paths, fake)
-    fake.prompt_handler = lambda target, message, index: completed("timeout waiting", returncode=1)
+    fake.queue_result("w1", text="done\nSTATUS: done", delay=5.0)
     output = make_ask_call(paths, fake, "w1", "Q", "--timeout", "5")
     assert "STATUS: still_working" in output
     assert "w1 has not finished; continue with: hd wait w1" in output
     assert state.exists("w1", "ask-start")
     assert not state.exists("w1", "ask-end")
-    assert fake.prompts[0][3] == 5
-
-
-def test_cmd_ask_dispatch_stderr_timeout_leaves_the_ask_open(paths: Paths, fake: FakeHerdr) -> None:
-    setup_agent(paths, fake)
-    fake.prompt_handler = lambda target, message, index: completed(
-        stderr="timeout waiting", returncode=1
-    )
-    output = make_ask_call(paths, fake, "w1", "Q")
-    assert "STATUS: still_working" in output
-    assert state.exists("w1", "ask-start")
-    assert not state.exists("w1", "ask-end")
-
-
-def test_cmd_ask_no_wait_startup_timeout_keeps_the_ask_open(paths: Paths, fake: FakeHerdr) -> None:
-    setup_agent(paths, fake)
-    fake.prompt_handler = lambda target, message, index: completed("timeout waiting", returncode=1)
-    with pytest.raises(HdError, match="timeout waiting"):
-        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
-    assert not state.exists("w1", "ask-end")
-    assert state.exists("w1", "ask-start")
 
 
 def test_cmd_ask_no_wait_rejected_prompt_closes_the_ask(paths: Paths, fake: FakeHerdr) -> None:
@@ -1045,65 +1388,6 @@ def test_cmd_ask_dispatch_stderr_denied_closes_the_ask(paths: Paths, fake: FakeH
     with pytest.raises(HdError, match="denied"):
         make_ask_call(paths, fake, "w1", "Q")
     assert state.exists("w1", "ask-end")
-
-
-class DispatchZCode:
-    def __init__(self, verdict: str = "", error: str = "") -> None:
-        self.verdict = verdict
-        self.error = error
-        self.dispatches: list[tuple[str, str, int, str, bool]] = []
-        self.waits: list[tuple[str, int]] = []
-
-    def in_flight(self, name: str) -> bool:
-        return False
-
-    def dispatch_prompt(
-        self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
-    ) -> str:
-        self.dispatches.append((name, message, timeout_ms, tag, no_wait))
-        if self.error:
-            raise HdError(self.error)
-        return self.verdict
-
-    def wait_turn(self, name: str, timeout_ms: int) -> str:
-        self.waits.append((name, timeout_ms))
-        return "completed"
-
-    def ctx(self, name: str) -> str:
-        return ""
-
-
-def setup_zcode_agent(paths: Paths, fake: FakeHerdr, name: str = "z1") -> Path:
-    session = setup_agent(paths, fake, name)
-    state.write_kind(name, "zcode")
-    zdir = paths.run_dir / f"{name}.zcode"
-    zdir.mkdir(parents=True, exist_ok=True)
-    (zdir / "pane").write_text("p1\n", encoding="utf-8")
-    fake.agents["p1"] = Agent(status="idle", pane="p1", session=session)
-    return session
-
-
-def test_cmd_ask_zcode_returns_dispatch_verdict_without_a_second_wait(
-    paths: Paths, fake: FakeHerdr
-) -> None:
-    setup_zcode_agent(paths, fake)
-    zcode = DispatchZCode(verdict="timeout")
-    output = ask.cmd_ask(["z1", "Q", "--timeout", "5"], client_of(fake), cast(ZCodeAdapter, zcode))
-    assert len(zcode.dispatches) == 1
-    assert zcode.dispatches[0][2] == 5
-    assert zcode.waits == []
-    assert "STATUS: still_working" in output
-    assert state.exists("z1", "ask-start")
-    assert not state.exists("z1", "ask-end")
-
-
-def test_cmd_ask_zcode_dispatch_error_closes_the_ask(paths: Paths, fake: FakeHerdr) -> None:
-    setup_zcode_agent(paths, fake)
-    zcode = DispatchZCode(error="dispatch denied")
-    with pytest.raises(HdError, match="dispatch denied"):
-        ask.cmd_ask(["z1", "Q"], client_of(fake), cast(ZCodeAdapter, zcode))
-    assert len(zcode.dispatches) == 1
-    assert state.exists("z1", "ask-end")
 
 
 def test_finish_retries_once_then_switches_to_the_fallback_model(
@@ -1154,7 +1438,7 @@ def test_finish_retries_once_then_switches_to_the_fallback_model(
         else:
             fresh = session.with_name("fresh.jsonl")
             write_session(fresh, pi_reply("fallback done\nSTATUS: done"))
-            fake.agents[hd_env.target("w1")].session = fresh
+            fake.workers["w1"].session_file = str(fresh)
         return completed()
 
     fake.prompt_handler = respond
@@ -1172,100 +1456,6 @@ def test_finish_retries_once_then_switches_to_the_fallback_model(
         "prov/m2",
     ]
     assert events[-1]["provider_errors"] == ["earlier 503", "overloaded"]
-
-
-def _fallback_zcode_state(paths: Paths) -> tuple[Path, Path]:
-    paths.run_dir.mkdir(parents=True, exist_ok=True)
-    state.write_role("z1", "worker")
-    state.write_slot("z1", "worker")
-    state.write_kind("z1", "zcode")
-    state.write_model("z1", "prov/m1")
-    state.write_cwd("z1", str(paths.repo))
-    state.write_raw(
-        "z1",
-        "fallback",
-        '[{"harness":"zcode","model":"prov/m2","thinking":""}]\n',
-    )
-    out = paths.run_dir / "z1-01.md"
-    out.write_text("partial\n", encoding="utf-8")
-    state.write_out("z1", str(out))
-    state.write_mark("z1", "/sessions/z1.jsonl", 0)
-    log_dir = paths.run_dir / "z1.zcode" / "log"
-    log_dir.mkdir(parents=True)
-    (log_dir / "entry.log").write_text("old log\n", encoding="utf-8")
-    return out, log_dir
-
-
-def test_fallback_switch_moves_the_adapter_log_dir_and_rewrites_the_error(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    out, log_dir = _fallback_zcode_state(paths)
-    zcode = FakeZCode()
-    zcode.panes["z1"] = "p9"
-    zcode.log_dirs["z1"] = str(log_dir)
-    spawned: list[tuple[str, str, dict[str, Any]]] = []
-
-    def fake_spawn(name: str, slot: str, **kwargs: Any) -> str:
-        spawned.append((name, slot, kwargs))
-        return "spawned"
-
-    monkeypatch.setattr(spawn, "cmd_spawn", fake_spawn)
-    line = ask._fallback_switch(
-        "z1",
-        f"provider failed in {log_dir}",
-        client=client_of(fake),
-        zcode=cast(ZCodeAdapter, zcode),
-    )
-    moved = paths.run_dir / "z1.zcode-log-1"
-    assert not log_dir.exists()
-    assert (moved / "entry.log").read_text(encoding="utf-8") == "old log\n"
-    assert str(moved) in line
-    assert str(log_dir) not in line
-    assert state.read_tried("z1") == ["prov/m1"]
-    assert state.read_tried_errors("z1") == [f"provider failed in {moved}"]
-    assert json.loads(state.read_fallback("z1")) == []
-    assert state.read_out("z1") == str(out)
-    assert not state.exists("z1", "mark")
-    assert spawned[0][0:2] == ("z1", "worker")
-    assert spawned[0][2]["keep_ask_state"] is True
-    assert spawned[0][2]["model"] == "prov/m2"
-
-
-def test_fallback_switch_keeps_state_when_pane_close_fails(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    out, log_dir = _fallback_zcode_state(paths)
-    fake.pane_close_rc = 1
-    zcode = FakeZCode()
-    zcode.panes["z1"] = "p9"
-    zcode.log_dirs["z1"] = str(log_dir)
-    before = {
-        "fallback": state.read_fallback("z1"),
-        "out": state.read_out("z1"),
-        "mark": state.read_mark("z1"),
-    }
-    spawned: list[str] = []
-
-    def fake_spawn(name: str, slot: str, **kwargs: Any) -> str:
-        spawned.append(name)
-        return "spawned"
-
-    monkeypatch.setattr(spawn, "cmd_spawn", fake_spawn)
-    with pytest.raises(HdError, match="pane close failed"):
-        ask._fallback_switch(
-            "z1",
-            f"provider failed in {log_dir}",
-            client=client_of(fake),
-            zcode=cast(ZCodeAdapter, zcode),
-        )
-    assert state.read_tried("z1") == []
-    assert state.read_tried_errors("z1") == []
-    assert state.read_fallback("z1") == before["fallback"]
-    assert state.read_out("z1") == before["out"]
-    assert state.read_mark("z1") == before["mark"]
-    assert (log_dir / "entry.log").read_text(encoding="utf-8") == "old log\n"
-    assert not (paths.run_dir / "z1.zcode-log-1").exists()
-    assert spawned == []
 
 
 def _claims_output(missing: int, wrong: int, found: int) -> str:
@@ -1325,95 +1515,6 @@ def test_claims_autofix_skip_boundary(
         assert "--- autofix 2/2" not in output
 
 
-class FakeZCode:
-    def __init__(self) -> None:
-        self.settled: dict[str, str] = {}
-        self.exits: dict[str, str] = {}
-        self.replies: dict[str, str] = {}
-        self.panes: dict[str, str] = {}
-        self.log_dirs: dict[str, str] = {}
-
-    def settled_state(self, name: str) -> str:
-        return self.settled.get(name, "")
-
-    def exit_marker(self, name: str) -> str:
-        return self.exits.get(name, "")
-
-    def print_exit(self, name: str) -> str:
-        return "STATUS: tui_exited"
-
-    def reply_text(self, name: str) -> str:
-        return self.replies.get(name, "")
-
-    def provider_error(self, name: str) -> str:
-        return ""
-
-    def ctx(self, name: str) -> str:
-        return "7k"
-
-    def pane(self, name: str) -> str:
-        return self.panes.get(name, "")
-
-    def log_dir(self, name: str) -> str:
-        return self.log_dirs.get(name, "")
-
-
-class RetryingZCode(FakeZCode):
-    def __init__(self) -> None:
-        super().__init__()
-        self.tags: list[str] = []
-
-    def provider_error(self, name: str) -> str:
-        return "z-overloaded" if self.settled.get(name) == "failed" else ""
-
-    def dispatch_prompt(
-        self, name: str, message: str, *, timeout_ms: int, tag: str, no_wait: bool
-    ) -> str:
-        self.tags.append(tag)
-        self.settled[name] = "completed"
-        self.replies[name] = "STATUS: done"
-        return "completed"
-
-
-def test_settle_ask_preserves_zcode_error_across_retry(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    setup_zcode_agent(paths, fake, "z1")
-    state.write_ask_start("z1", 100)
-    state.write_submit_ts("z1", 100)
-    state.write_turn_start("z1", 100)
-    zcode = RetryingZCode()
-    zcode.settled["z1"] = "failed"
-    adapter = cast(ZCodeAdapter, zcode)
-    monkeypatch.setattr(ask, "time", Clock(105))
-    output = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert "STATUS: done" in output
-    assert zcode.tags == ["retry"]
-    event = journal_events(paths)[-1]
-    assert event["provider_errors"] == ["z-overloaded"]
-    assert state.read_archived_provider_errors("z1") == ["z-overloaded"]
-
-
-def test_settle_ask_retries_an_empty_reply(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    session = setup_agent(paths, fake)
-    write_session(session, pi_reply("done\nSTATUS: done"))
-    replies = iter(["", "done\nSTATUS: done"])
-    slept: list[float] = []
-    monkeypatch.setattr(ask, "REPLY_SETTLE_DELAYS_S", (0.0, 0.0))
-    monkeypatch.setattr(time, "sleep", lambda seconds: slept.append(seconds))
-    monkeypatch.setattr(
-        ask, "_reply_text", lambda name, client, zcode: next(replies, "done\nSTATUS: done")
-    )
-    monkeypatch.setattr(ask, "_provider_error", lambda name, client, zcode: "")
-    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
-    assert slept == [0.0]
-    assert result.settled
-    assert result.output.startswith("done\nSTATUS: done\nctx=")
-    assert "STATUS: no_reply" not in result.output
-
-
 def test_settle_ask_readonly_dirty_tree_checks_against_current_head(
     paths: Paths, fake: FakeHerdr
 ) -> None:
@@ -1432,7 +1533,7 @@ def test_settle_ask_readonly_dirty_tree_checks_against_current_head(
     state.write_head("sc", start_head)
     state.write_base("sc", start_tree)
     state.write_scope("sc", ["src/a.txt"])
-    settled = ask.settle_ask("sc", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    settled = ask.settle_ask("sc", 600000, transport=client_of(fake))
     assert state.read_lines("sc", "changed") == ["scratch.txt"]
     assert state.read_lines("sc", "outside") == ["scratch.txt"]
     assert "checked uncommitted files against current HEAD" in settled.output
@@ -1448,7 +1549,7 @@ def test_settle_ask_records_recovered_errors_and_timing(
     state.write_submit_ts("w1", 1700000000)
     state.write_turn_start("w1", 1700000000)
     monkeypatch.setattr(ask, "time", Clock(1700000060))
-    result = ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+    result = ask.settle_ask("w1", 600000, transport=client_of(fake))
     assert result.settled
     assert "--- timing: model=60s gates=0s provider_errors=1" in result.output
     assert state.read_reply_ts("w1") == 1700000060
@@ -1506,7 +1607,7 @@ def test_cmd_ask_records_submit_at_dispatch_after_the_snapshot(
     session = setup_agent(paths, fake)
     clock = Clock(100)
     monkeypatch.setattr(ask, "time", clock)
-    original = herdr.snapshot_tree
+    original = gitops.snapshot_tree
 
     def snapshot(*args: Any, **kwargs: Any) -> str:
         clock.now += 30
@@ -1520,7 +1621,7 @@ def test_cmd_ask_records_submit_at_dispatch_after_the_snapshot(
         write_session(session, timestamped_reply("STATUS: done", iso_ts(135)))
         return completed()
 
-    monkeypatch.setattr(herdr, "snapshot_tree", snapshot)
+    monkeypatch.setattr(gitops, "snapshot_tree", snapshot)
     fake.prompt_handler = respond
     make_ask_call(paths, fake, "w1", "Q")
     assert state.read_ask_start("w1") == 100
@@ -1632,7 +1733,7 @@ def test_settle_ask_model_time_is_idempotent_after_interrupted_gates(
 
     monkeypatch.setattr(verify, "run_check", interrupted_once)
     with pytest.raises(KeyboardInterrupt):
-        ask.finish("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+        ask.finish("w1", 600000, transport=client_of(fake))
     result = finish_agent(paths, fake)
     assert "--- timing: model=5s gates=0s" in result
     assert state.read_model_s("w1") == 5
@@ -1654,7 +1755,7 @@ def test_settle_ask_does_not_duplicate_archived_errors_when_fallback_brief_missi
     state.write_out("w1", str(out_file))
     write_session(session, pi_error("first"), pi_error("second"))
     with pytest.raises(HdError, match="cannot read"):
-        ask.finish("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+        ask.finish("w1", 600000, transport=client_of(fake))
     assert state.read_archived_provider_errors("w1") == []
 
     brief_file.write_text("do it\n", encoding="utf-8")
@@ -1662,7 +1763,7 @@ def test_settle_ask_does_not_duplicate_archived_errors_when_fallback_brief_missi
 
     def spawn_fallback(name: str, slot: str, **kwargs: Any) -> str:
         state.write_model(name, "prov/m2")
-        fake.agents[hd_env.target(name)].session = new_session
+        fake.add_worker(name, session_file=str(new_session))
         return "spawned"
 
     def succeed(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
@@ -1679,34 +1780,6 @@ def test_settle_ask_does_not_duplicate_archived_errors_when_fallback_brief_missi
     assert journal_events(paths)[-1]["provider_errors"] == ["first", "second"]
 
 
-def test_settle_ask_uses_zcode_stop_timestamp_on_late_wait(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from hdlib.zcode import ZCodeExecutor
-
-    setup_zcode_agent(paths, fake, "z1")
-    zdir = paths.run_dir / "z1.zcode"
-    zdir.mkdir(parents=True, exist_ok=True)
-    (zdir / "settled").write_text("completed\n", encoding="utf-8")
-    (zdir / "turn").write_text("s1 t1\n", encoding="utf-8")
-    stop_event = {
-        "hookEventName": "Stop",
-        "sessionId": "s1",
-        "turnId": "t1",
-        "responseText": "STATUS: done",
-        "timestamp": iso_ts(105),
-    }
-    (zdir / "events.jsonl").write_text(json.dumps(stop_event) + "\n", encoding="utf-8")
-    state.write_ask_start("z1", 100)
-    state.write_submit_ts("z1", 100)
-    state.write_turn_start("z1", 100)
-    monkeypatch.setattr(ask, "time", Clock(160))
-    executor = ZCodeExecutor(client=client_of(fake))
-    result = ask.finish("z1", 600000, client=client_of(fake), zcode=executor)
-    assert "--- timing: model=5s gates=0s" in result
-    assert journal_events(paths)[-1]["reply_ts"] == 105
-
-
 def test_settle_ask_leaves_no_reply_unstamped(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1720,35 +1793,6 @@ def test_settle_ask_leaves_no_reply_unstamped(
     assert "--- timing:" not in result
     assert state.read_reply_ts("w1") is None
     assert journal_events(paths)[-1]["reply_ts"] is None
-
-
-def test_settle_ask_handles_zcode_terminal_states(paths: Paths, fake: FakeHerdr) -> None:
-    zcode = FakeZCode()
-    adapter = cast(ZCodeAdapter, zcode)
-    paths.run_dir.mkdir(parents=True, exist_ok=True)
-    state.write_role("z1", "worker")
-    state.write_slot("z1", "worker")
-    state.write_kind("z1", "zcode")
-    state.write_cwd("z1", str(paths.repo))
-    state.write_raw("z1", "fallback", "[]\n")
-    zcode.settled["z1"] = "cancelled"
-    cancelled = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert cancelled.startswith("STATUS: cancelled")
-    state.remove("z1", "ask-end")
-    marker = paths.run_dir / "z1.exit"
-    marker.write_text("1\n", encoding="utf-8")
-    zcode.settled["z1"] = "running"
-    zcode.exits["z1"] = str(marker)
-    exited = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert exited == "STATUS: tui_exited"
-    state.remove("z1", "ask-end")
-    zcode.settled["z1"] = "completed"
-    zcode.exits.pop("z1")
-    zcode.replies["z1"] = "done\nSTATUS: done"
-    completed = ask.finish("z1", 600000, client=client_of(fake), zcode=adapter)
-    assert "done" in completed
-    assert "ctx=7k" in completed
-    assert state.exists("z1", "ask-end")
 
 
 def test_needs_decision_claims_sends_one_autofix_round(paths: Paths, fake: FakeHerdr) -> None:
@@ -1843,7 +1887,7 @@ def test_settle_ask_does_not_journal_after_cancellation_during_gates(
     monkeypatch.setattr(gates, "run_concurrent", cancel)
     try:
         with pytest.raises(SystemExit) as raised:
-            ask.settle_ask("w1", 600000, client=client_of(fake), zcode=NullZCodeAdapter())
+            ask.settle_ask("w1", 600000, transport=client_of(fake))
         assert raised.value.code == 130
     finally:
         verify.end_cancellation()
@@ -1905,174 +1949,77 @@ def test_skeptic_slot_keeps_the_readonly_check_refusal(paths: Paths, fake: FakeH
     assert fake.prompts == []
 
 
-def test_cmd_wait_runs_the_batch_concurrently_and_settles_in_order(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+def _wait_setup(
+    paths: Paths,
+    fake: FakeHerdr,
+    name: str,
+    *,
+    text: str = "",
+    delay: float = 0.0,
+    status: str = "done",
+    error: str | None = None,
 ) -> None:
-    barrier = threading.Barrier(2)
-    seen: list[str] = []
-    seen_lock = threading.Lock()
+    session = setup_agent(paths, fake, name)
+    body = text or f"ready {name}\nSTATUS: done"
+    write_session(session, pi_reply(body))
+    turn_id = fake.queue_pending(name, text=body, status=status, error=error, delay=delay)
+    state.write_turn_id(name, turn_id)
+    state.write_ask_start(name, 100)
 
-    def blocked(
-        name: str,
-        timeout: int,
-        *,
-        client: HerdrClient,
-        zcode: Any,
-        handles: Any = None,
-        cancelled: Any = None,
-    ) -> str:
-        with seen_lock:
-            seen.append(name)
-        barrier.wait(timeout=5)
-        return "timeout"
 
-    monkeypatch.setattr(wait, "_wait_state", blocked)
-    output = wait.cmd_wait(["a", "b"], client_of(fake), NullZCodeAdapter())
-    assert sorted(seen) == ["a", "b"]
+def test_cmd_wait_runs_the_batch_and_settles_in_order(paths: Paths, fake: FakeHerdr) -> None:
+    _wait_setup(paths, fake, "a", delay=0.2)
+    _wait_setup(paths, fake, "b", delay=0.0)
+    output = wait.cmd_wait(["a", "b"], client_of(fake))
     assert output.index("=== a ===") < output.index("=== b ===")
-    assert output.count("STATUS: still_working") == 2
+    assert "ready a" in output
+    assert "ready b" in output
+    assert state.exists("a", "ask-end")
+    assert state.exists("b", "ask-end")
+    assert sorted(name for name, _turn in fake.acks) == ["a", "b"]
 
 
-def test_cmd_wait_any_settles_the_first_finish_and_cancels_pending(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+def test_cmd_wait_any_settles_the_first_finish_and_cancels_only_local_handles(
+    paths: Paths, fake: FakeHerdr
 ) -> None:
-    setup_agent(paths, fake, "a")
-    ready = setup_agent(paths, fake, "b")
-    write_session(ready, pi_reply("ready b\nSTATUS: done"))
-    a_registered = threading.Event()
-    cancelled_names: list[str] = []
-
-    class Handle:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.done = threading.Event()
-
-        def poll(self) -> int | None:
-            return 0 if self.done.is_set() else None
-
-        def wait(self, timeout: float | None = None) -> int:
-            self.done.wait(timeout=5)
-            self.done.set()
-            return 0 if self.name == "b" else 143
-
-        def terminate(self) -> None:
-            cancelled_names.append(self.name)
-            self.done.set()
-
-        def kill(self) -> None:
-            self.done.set()
-
-        def cancel(self, grace_s: float = 5.0) -> None:
-            self.done.set()
-
-    def wait_state(
-        name: str,
-        timeout: int,
-        *,
-        client: HerdrClient,
-        zcode: Any,
-        handles: Any,
-        cancelled: threading.Event,
-    ) -> str:
-        handle = Handle(name)
-        handles.add(name, handle)
-        if name == "a":
-            a_registered.set()
-            handle.done.wait(timeout=15)
-            return "timeout"
-        assert a_registered.wait(timeout=15)
-        return "ready"
-
-    monkeypatch.setattr(wait, "_wait_state", wait_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    _wait_setup(paths, fake, "a", delay=5.0)
+    _wait_setup(paths, fake, "b", delay=0.0)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert output.startswith("=== b ===\n")
     assert "ready b\nSTATUS: done" in output
     assert output.endswith("--- still_working: a")
     assert "=== a ===" not in output
-    assert cancelled_names == ["a"]
+    assert "a" in fake.cancelled_handles
+    assert fake.aborts == []
+    assert fake.stops == []
+    assert ("b", 1) in fake.acks
+    assert ("a", 1) in fake.pending
     assert not state.exists("a", "ask-end")
 
 
-def test_cmd_wait_any_ignores_a_timeout_while_another_agent_runs(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+def test_cmd_wait_any_streaming_loser_then_resume_settles_once(
+    paths: Paths, fake: FakeHerdr
 ) -> None:
-    setup_agent(paths, fake, "a")
-    ready = setup_agent(paths, fake, "b")
-    write_session(ready, pi_reply("ready b\nSTATUS: done"))
-    timed_out = threading.Event()
-    cancelled_names: list[str] = []
-
-    class Handle:
-        def __init__(self, name: str) -> None:
-            self.name = name
-            self.done = threading.Event()
-
-        def poll(self) -> int | None:
-            return 0 if self.done.is_set() else None
-
-        def wait(self, timeout: float | None = None) -> int:
-            self.done.wait(timeout=5)
-            self.done.set()
-            return 0 if self.name == "b" else 143
-
-        def terminate(self) -> None:
-            self.done.set()
-
-        def kill(self) -> None:
-            self.done.set()
-
-        def cancel(self, grace_s: float = 5.0) -> None:
-            cancelled_names.append(self.name)
-            self.done.set()
-
-    def wait_state(
-        name: str,
-        timeout: int,
-        *,
-        client: HerdrClient,
-        zcode: Any,
-        handles: Any,
-        cancelled: threading.Event,
-    ) -> str:
-        handle = Handle(name)
-        handles.add(name, handle)
-        if name == "a":
-            timed_out.set()
-            return "timeout"
-        assert timed_out.wait(timeout=5)
-        time.sleep(0.2)
-        return "ready"
-
-    monkeypatch.setattr(wait, "_wait_state", wait_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
-    assert cancelled_names == []
-    assert output.startswith("=== b ===\n")
-    assert output.endswith("--- still_working: a")
+    _wait_setup(paths, fake, "a", delay=0.0)
+    _wait_setup(paths, fake, "b", delay=0.4)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
+    assert output.startswith("=== a ===\n")
+    assert output.endswith("--- still_working: b")
+    waited = wait.cmd_wait(["b"], client_of(fake))
+    assert "ready b" in waited.output if hasattr(waited, "output") else "ready b" in waited
+    assert fake.acks.count(("b", 1)) == 1
+    assert len([e for e in journal_events(paths) if e["name"] == "b"]) == 1
 
 
-def test_cmd_wait_any_falls_back_to_the_batch_verdict(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    setup_agent(paths, fake, "a")
-    setup_agent(paths, fake, "b")
-
-    def timeout_state(
-        name: str,
-        timeout: int,
-        *,
-        client: HerdrClient,
-        zcode: Any,
-        handles: Any,
-        cancelled: threading.Event,
-    ) -> str:
-        return "timeout"
-
-    monkeypatch.setattr(wait, "_wait_state", timeout_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+def test_cmd_wait_any_falls_back_to_the_batch_verdict(paths: Paths, fake: FakeHerdr) -> None:
+    _wait_setup(paths, fake, "a", delay=5.0)
+    _wait_setup(paths, fake, "b", delay=5.0)
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "200"], client_of(fake))
     assert output.count("=== a ===") == 1
     assert output.count("=== b ===") == 1
     assert output.count("STATUS: still_working") == 2
     assert "--- still_working:" not in output
+    assert fake.aborts == []
 
 
 def test_cmd_wait_any_with_one_name_delegates_to_wait_one(
@@ -2084,84 +2031,50 @@ def test_cmd_wait_any_with_one_name_delegates_to_wait_one(
         name: str,
         timeout: int,
         *,
-        client: HerdrClient,
-        zcode: Any,
+        transport: WorkerTransport,
+        deadline: float | None = None,
     ) -> str:
         seen.append((name, timeout))
         return f"single {name}"
 
     monkeypatch.setattr(wait, "wait_one", fake_wait_one)
-    client = cast(HerdrClient, object())
-    zcode = NullZCodeAdapter()
-    assert wait.cmd_wait(["--any", "a", "--timeout", "1000"], client, zcode) == "single a"
+    client = cast(WorkerTransport, object())
+    assert wait.cmd_wait(["--any", "a", "--timeout", "1000"], client) == "single a"
     assert seen == [("a", 1000)]
 
 
-def test_cmd_wait_any_preserves_a_ready_race_during_cancellation(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+def test_cmd_wait_any_both_ready_simultaneously_returns_both_without_footer(
+    paths: Paths, fake: FakeHerdr
 ) -> None:
-    first = setup_agent(paths, fake, "a")
-    second = setup_agent(paths, fake, "b")
-    write_session(first, pi_reply("ready a\nSTATUS: done"))
-    write_session(second, pi_reply("ready b\nSTATUS: done"))
-    b_started = threading.Event()
-
-    def wait_state(
-        name: str,
-        timeout: int,
-        *,
-        client: HerdrClient,
-        zcode: Any,
-        handles: Any,
-        cancelled: threading.Event,
-    ) -> str:
-        if name == "b":
-            b_started.set()
-            assert cancelled.wait(timeout=5)
-            return "ready"
-        assert b_started.wait(timeout=5)
-        return "ready"
-
-    monkeypatch.setattr(wait, "_wait_state", wait_state)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    _wait_setup(paths, fake, "a", delay=0.0)
+    _wait_setup(paths, fake, "b", delay=0.0)
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert "=== a ===" in output
     assert "=== b ===" in output
     assert "--- still_working:" not in output
+    assert state.exists("a", "ask-end")
+    assert state.exists("b", "ask-end")
+    assert fake.aborts == []
 
 
 def test_cmd_wait_any_keeps_an_autofix_timeout_winner_in_still_working_footer(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    setup_agent(paths, fake, "a")
-    setup_agent(paths, fake, "b")
-    state.write_ask_start("a", 100)
-    state.write_ask_start("b", 100)
-
-    def wait_phase(
-        names: Sequence[str],
-        timeout: int,
-        *,
-        client: HerdrClient,
-        zcode: Any,
-        handles: Any,
-        cancelled: threading.Event,
-        stop: dict[str, int],
-        wait_any: bool = False,
-    ) -> dict[str, str]:
-        return {"a": "ready", "b": "still_working"}
+    _wait_setup(paths, fake, "a", delay=0.0)
+    _wait_setup(paths, fake, "b", delay=5.0)
 
     def fake_finish(
         name: str,
         timeout: int,
         *,
-        client: HerdrClient,
-        zcode: Any,
+        transport: WorkerTransport,
+        deadline: float | None = None,
+        turn: TurnResult | None = None,
     ) -> str:
         return "STATUS: still_working\nctx=10k elapsed=1s\na was sent an autofix round"
 
-    monkeypatch.setattr(wait, "_wait_phase", wait_phase)
     monkeypatch.setattr(wait, "finish", fake_finish)
-    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake), NullZCodeAdapter())
+    output = wait.cmd_wait(["--any", "a", "b"], client_of(fake))
     assert "=== a ===" in output
     assert output.endswith("--- still_working: a b")
 
@@ -2169,17 +2082,21 @@ def test_cmd_wait_any_keeps_an_autofix_timeout_winner_in_still_working_footer(
 def test_cmd_wait_isolates_a_broken_agent_and_returns_one(
     paths: Paths, fake: FakeHerdr, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    broken = setup_agent(paths, fake, "a")
-    healthy = setup_agent(paths, fake, "b")
-    broken.unlink()
-    write_session(healthy, pi_reply("healthy b\nSTATUS: done"))
+    _wait_setup(paths, fake, "a")
+    _wait_setup(paths, fake, "b")
+    # Break a by removing its session file and clearing its queued turn so
+    # settlement must resolve it from the (missing) session.
+    fake.pending.pop(("a", 1), None)
+    fake.set_probe("a", "dead")
+    state.remove("a", "turn-id")
+    Path(state.read_session("a") or fake.workers["a"].session_file or "").unlink(missing_ok=True)
     with pytest.raises(SystemExit) as raised:
-        wait.cmd_wait(["a", "b"], client_of(fake), NullZCodeAdapter())
+        wait.cmd_wait(["a", "b"], client_of(fake))
     assert raised.value.code == 1
     captured = capsys.readouterr()
     assert "=== a ===" in captured.out
     assert "=== b ===" in captured.out
-    assert "healthy b" in captured.out
+    assert "ready b" in captured.out
     assert "no session file for a" in captured.err
     assert state.exists("b", "ask-end")
 
@@ -2187,19 +2104,17 @@ def test_cmd_wait_isolates_a_broken_agent_and_returns_one(
 def test_cmd_wait_isolates_a_non_hd_error_and_settles_the_next_agent(
     paths: Paths, fake: FakeHerdr, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    first = setup_agent(paths, fake, "a")
-    second = setup_agent(paths, fake, "b")
-    write_session(first, pi_reply("broken a\nSTATUS: done"))
-    write_session(second, pi_reply("healthy b\nSTATUS: done"))
+    _wait_setup(paths, fake, "a")
+    _wait_setup(paths, fake, "b")
     state.write_cwd("a", str(paths.tmp / "deleted-cwd"))
     state.write_check("a", "true")
     with pytest.raises(SystemExit) as raised:
-        wait.cmd_wait(["a", "b"], client_of(fake), NullZCodeAdapter())
+        wait.cmd_wait(["a", "b"], client_of(fake))
     assert raised.value.code == 1
     captured = capsys.readouterr()
     assert "=== a ===" in captured.out
     assert "=== b ===" in captured.out
-    assert "healthy b" in captured.out
+    assert "ready b" in captured.out
     assert "hd:" in captured.err
     assert "deleted-cwd" in captured.err
     assert state.exists("b", "ask-end")
@@ -2209,44 +2124,68 @@ def test_cmd_wait_isolates_a_non_hd_error_and_settles_the_next_agent(
 
 def test_cmd_wait_rejects_duplicate_agent_names(paths: Paths, fake: FakeHerdr) -> None:
     with pytest.raises(HdError, match="duplicate agent name in wait: a"):
-        wait.cmd_wait(["a", "a"], client_of(fake), NullZCodeAdapter())
+        wait.cmd_wait(["a", "a"], client_of(fake))
 
 
-SIGNAL_HERDR = """#!/usr/bin/env bash
-set -u
-printf '%s\\n' "$$" > "${PID_DIR}/$3.$$.pid"
-case "$1 $2" in
-  "agent wait")
-    if [[ "$3" == stubborn-* ]]; then
-      trap '' TERM INT HUP
-      ( sleep 30 ) &
-      printf '%s\\n' "$!" > "${PID_DIR}/$3.child.$$.pid"
-      wait
-    else
-      exec sleep 30
-    fi
-    ;;
-esac
-exit 0
-"""
-
-WAIT_HELPER = """
+WAIT_FAKE_HELPER = """
+import json
+import os
 import sys
-from hdlib.herdr import SubprocessHerdr
-from hdlib.wait import cmd_wait
-from hdlib.zcode_iface import NullZCodeAdapter
+from pathlib import Path
 
-cmd_wait(sys.argv[1:], SubprocessHerdr(), NullZCodeAdapter())
+from conftest import FakeTransport
+from hdlib import state
+from hdlib.wait import cmd_wait
+
+transport = FakeTransport()
+delay = float(os.environ.get("PENDING_DELAY", "30"))
+mode = os.environ.get("WAIT_MODE", "single")
+names = ["a"] if mode == "single" else ["a", "b"]
+for name in names:
+    transport.add_worker(name)
+    turn_id = transport.queue_pending(name, delay=delay)
+    state.write_turn_id(name, turn_id)
+    state.write_ask_start(name, 100)
+Path(os.environ["MARKER"]).write_text("ready")
+code = 0
+try:
+    cmd_wait([*names, "--timeout", "60000"], transport)
+except SystemExit as error:
+    code = error.code if isinstance(error.code, int) else 1
+finally:
+    result_path = os.environ.get("RESULT_FILE")
+    if result_path:
+        with open(result_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "code": code,
+                    "alive": {
+                        name: transport.probe(state.path(name, "role").parent, name)
+                        for name in names
+                    },
+                    "acks": list(transport.acks),
+                    "aborts": list(transport.aborts),
+                },
+                handle,
+            )
+raise SystemExit(code)
 """
 
-SINGLE_WAIT_HELPER = """
-import sys
-from hdlib.herdr import SubprocessHerdr
-from hdlib.wait import cmd_wait
-from hdlib.zcode_iface import NullZCodeAdapter
 
-cmd_wait([sys.argv[1], "--timeout", "60000"], SubprocessHerdr(), NullZCodeAdapter())
-"""
+def _wait_helper_env(paths: Paths, marker: Path, result_file: Path, mode: str) -> dict[str, str]:
+    environment = dict(os.environ)
+    skill_dir = Path(__file__).resolve().parents[1]
+    existing = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = (
+        str(skill_dir)
+        + os.pathsep
+        + str(skill_dir / "tests")
+        + (os.pathsep + existing if existing else "")
+    )
+    environment["MARKER"] = str(marker)
+    environment["RESULT_FILE"] = str(result_file)
+    environment["WAIT_MODE"] = mode
+    return environment
 
 
 @pytest.mark.parametrize(
@@ -2257,32 +2196,24 @@ cmd_wait([sys.argv[1], "--timeout", "60000"], SubprocessHerdr(), NullZCodeAdapte
         (signal.SIGHUP, 129),
     ],
 )
-def test_single_wait_signal_reaps_a_stubborn_child(paths: Paths, signum: int, code: int) -> None:
-    bin_dir = paths.tmp / f"single-signal-{signum}"
-    bin_dir.mkdir()
-    executable = bin_dir / "herdr"
-    executable.write_text(SIGNAL_HERDR, encoding="utf-8")
-    executable.chmod(0o755)
-    pid_dir = paths.tmp / f"single-pids-{signum}"
-    pid_dir.mkdir()
-    environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
-    environment["PID_DIR"] = str(pid_dir)
+def test_single_wait_signal_exits_without_touching_the_worker(
+    paths: Paths, signum: int, code: int
+) -> None:
+    marker = paths.tmp / f"single-ready-{signum}"
+    result_file = paths.tmp / f"single-result-{signum}.json"
     process = subprocess.Popen(
-        [sys.executable, "-c", SINGLE_WAIT_HELPER, "stubborn"],
-        env=environment,
+        [sys.executable, "-c", WAIT_FAKE_HELPER],
+        env=_wait_helper_env(paths, marker, result_file, "single"),
         cwd=str(paths.repo),
     )
     try:
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if len(list(pid_dir.iterdir())) >= 2:
-                break
+        while time.monotonic() < deadline and not marker.exists():
             if process.poll() is not None:
                 pytest.fail(f"single wait helper exited early: {process.returncode}")
             time.sleep(0.01)
-        assert len(list(pid_dir.iterdir())) >= 2
+        assert marker.exists()
+        time.sleep(0.3)
         started = time.monotonic()
         process.send_signal(signum)
         exit_code = process.wait(timeout=10)
@@ -2290,61 +2221,42 @@ def test_single_wait_signal_reaps_a_stubborn_child(paths: Paths, signum: int, co
         if process.poll() is None:
             process.kill()
             process.wait()
-    elapsed = time.monotonic() - started
     assert exit_code == code
-    assert elapsed < 1.0
-    pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
-    deadline = time.monotonic() + 2
-    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert [pid for pid in pids if pid_alive(pid)] == []
+    assert time.monotonic() - started < 3.0
+    result = json.loads(result_file.read_text(encoding="utf-8"))
+    assert result["code"] == code
+    assert result["alive"] == {"a": "alive"}
+    assert result["acks"] == []
+    assert result["aborts"] == []
 
 
-def test_sigterm_cancels_parallel_wait_children_including_a_stubborn_one(
-    paths: Paths,
-) -> None:
-    bin_dir = paths.tmp / "signal-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "herdr"
-    executable.write_text(SIGNAL_HERDR, encoding="utf-8")
-    executable.chmod(0o755)
-    pid_dir = paths.tmp / "pids"
-    pid_dir.mkdir()
-    skill_dir = Path(__file__).resolve().parents[1]
-    environment = dict(os.environ)
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = str(skill_dir) + (os.pathsep + existing if existing else "")
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
-    environment["PID_DIR"] = str(pid_dir)
+def test_sigterm_cancels_parallel_wait_without_stopping_workers(paths: Paths) -> None:
+    marker = paths.tmp / "batch-ready"
+    result_file = paths.tmp / "batch-result.json"
     process = subprocess.Popen(
-        [sys.executable, "-c", WAIT_HELPER, "a", "stubborn", "--timeout", "60000"],
-        env=environment,
+        [sys.executable, "-c", WAIT_FAKE_HELPER],
+        env=_wait_helper_env(paths, marker, result_file, "batch"),
         cwd=str(paths.repo),
     )
     try:
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            files = list(pid_dir.iterdir())
-            if len(files) >= 3:
-                break
+        while time.monotonic() < deadline and not marker.exists():
             if process.poll() is not None:
                 pytest.fail(f"wait helper exited early: {process.returncode}")
             time.sleep(0.01)
+        assert marker.exists()
         started = time.monotonic()
         process.send_signal(signal.SIGTERM)
-        code = process.wait(timeout=10)
+        exit_code = process.wait(timeout=10)
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
-    elapsed = time.monotonic() - started
-    assert code == 143
-    assert elapsed < 1.0
-    pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
-    deadline = time.monotonic() + 2
-    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert [pid for pid in pids if pid_alive(pid)] == []
+    assert exit_code == 143
+    assert time.monotonic() - started < 3.0
+    result = json.loads(result_file.read_text(encoding="utf-8"))
+    assert result["alive"] == {"a": "alive", "b": "alive"}
+    assert result["aborts"] == []
 
 
 SIGNAL_LOCK_HELPER = """
@@ -2352,38 +2264,17 @@ import os
 import signal
 from hdlib import wait
 
-handles = wait._Handles()
 stop = {"code": 0}
-previous = wait._install_handlers(stop, handles)
+previous = wait._install_handlers(stop)
 try:
-    with handles._lock:
-        os.kill(os.getpid(), signal.SIGTERM)
+    os.kill(os.getpid(), signal.SIGTERM)
     print(stop["code"])
 finally:
     wait._restore_handlers(previous)
 """
 
-ZCANCEL_HELPER = """
-import os
-import time
-from hdlib.herdr import SubprocessHerdr
-from hdlib.wait import cmd_wait
 
-class ZCode:
-    def has_pending_request(self, name):
-        return True
-
-    def wait_turn(self, name, timeout_ms):
-        with open(os.environ["ZCODE_MARKER"], "w") as handle:
-            handle.write("started")
-        time.sleep(timeout_ms / 1000.0)
-        return "timeout"
-
-cmd_wait(["z1", "a", "--timeout", "30000"], SubprocessHerdr(), ZCode())
-"""
-
-
-def test_signal_handler_does_not_acquire_the_handle_lock(paths: Paths) -> None:
+def test_signal_handler_records_stop_without_a_handle_lock(paths: Paths) -> None:
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     try:
@@ -2395,95 +2286,34 @@ def test_signal_handler_does_not_acquire_the_handle_lock(paths: Paths) -> None:
             timeout=5,
         )
     except subprocess.TimeoutExpired:
-        pytest.fail("signal handler blocked on the handle registry lock")
+        pytest.fail("signal handler blocked")
     assert completed_process.returncode == 0, completed_process.stderr
     assert completed_process.stdout.strip() == "143"
 
-
-def test_sigterm_stops_a_parallel_zcode_waiter_and_a_herdr_child(
-    paths: Paths,
-) -> None:
-    paths.run_dir.mkdir(parents=True, exist_ok=True)
-    state.write_kind("z1", "zcode")
-    bin_dir = paths.tmp / "zcancel-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "herdr"
-    executable.write_text(SIGNAL_HERDR, encoding="utf-8")
-    executable.chmod(0o755)
-    pid_dir = paths.tmp / "zcancel-pids"
-    pid_dir.mkdir()
-    marker = paths.tmp / "zcode.started"
-    environment = dict(os.environ)
-    existing = environment.get("PYTHONPATH")
-    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + (
-        os.pathsep + existing if existing else ""
-    )
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
-    environment["PID_DIR"] = str(pid_dir)
-    environment["ZCODE_MARKER"] = str(marker)
-    process = subprocess.Popen(
-        [sys.executable, "-c", ZCANCEL_HELPER],
-        env=environment,
-        cwd=str(paths.repo),
-    )
-    try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if marker.exists() and any(pid_dir.iterdir()):
-                break
-            if process.poll() is not None:
-                pytest.fail(f"zcode wait helper exited early: {process.returncode}")
-            time.sleep(0.01)
-        assert marker.exists()
-        assert any(pid_dir.iterdir())
-        started = time.monotonic()
-        process.send_signal(signal.SIGTERM)
-        code = process.wait(timeout=3)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-    elapsed = time.monotonic() - started
-    assert code == 143
-    assert elapsed < 1.0
-    pids = [int(path.read_text(encoding="utf-8")) for path in pid_dir.iterdir()]
-    deadline = time.monotonic() + 2
-    while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert [pid for pid in pids if pid_alive(pid)] == []
-
-
-SETTLE_HERDR = """#!/usr/bin/env bash
-case "$1 $2" in
-  "agent wait") exit 0 ;;
-  "agent get")
-    printf '{"result":{"agent":{"agent_status":"idle","pane_id":"p1",'
-    printf '"agent_session":{"value":"%s"}}}}' "$SESSION_FILE"
-    ;;
-  "agent read") echo SCREEN ;;
-  "pane read") echo SCREEN ;;
-  *) echo '{}' ;;
-esac
-"""
 
 SETTLE_CANCEL_HELPER = """
 import json
 import os
 import signal
-from hdlib.herdr import SubprocessHerdr
+from conftest import FakeTransport
+from hdlib import state
 from hdlib.wait import cmd_wait
-from hdlib.zcode_iface import NullZCodeAdapter
 
+transport = FakeTransport()
+for name in ("a", "b"):
+    transport.add_worker(name, session_file=os.environ["SESSION_FILE"])
+    turn_id = transport.queue_pending(name, text="done\\nSTATUS: done")
+    state.write_turn_id(name, turn_id)
 code = 0
 signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 expected = {signum: signal.getsignal(signum) for signum in signals}
 try:
-    cmd_wait(["a", "b", "--timeout", "60000"], SubprocessHerdr(), NullZCodeAdapter())
+    cmd_wait(["a", "b", "--timeout", "60000"], transport)
 except SystemExit as error:
     code = error.code if isinstance(error.code, int) else 1
 finally:
     restored = all(signal.getsignal(signum) is expected[signum] for signum in signals)
-    with open(os.environ["RESULT_FILE"], "w") as handle:
+    with open(os.environ["RESULT_FILE"], "w", encoding="utf-8") as handle:
         json.dump({"code": code, "restored": restored}, handle)
 raise SystemExit(code)
 """
@@ -2516,15 +2346,10 @@ def test_signal_during_settlement_check_aborts_without_autofix(
     script.write_text(LONG_CHECK, encoding="utf-8")
     script.chmod(0o755)
     state.write_check("a", f"{script} {marker} {check_child}")
-    bin_dir = paths.tmp / "settle-bin"
-    bin_dir.mkdir()
-    executable = bin_dir / "herdr"
-    executable.write_text(SETTLE_HERDR, encoding="utf-8")
-    executable.chmod(0o755)
     result_file = paths.tmp / "settle-result.json"
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-    environment["PATH"] = str(bin_dir) + os.pathsep + environment["PATH"]
+    skill_dir = Path(__file__).resolve().parents[1]
+    environment["PYTHONPATH"] = str(skill_dir) + os.pathsep + str(skill_dir / "tests")
     environment["SESSION_FILE"] = str(session)
     environment["RESULT_FILE"] = str(result_file)
     process = subprocess.Popen(
@@ -2549,9 +2374,8 @@ def test_signal_during_settlement_check_aborts_without_autofix(
         if process.poll() is None:
             process.kill()
             process.wait()
-    elapsed = time.monotonic() - started
+    assert time.monotonic() - started < 5.0
     assert exit_code == 130
-    assert elapsed < 5.0
     result = json.loads(result_file.read_text(encoding="utf-8"))
     assert result == {"code": 130, "restored": True}
     assert not state.exists("a", "ask-end")
@@ -2667,14 +2491,465 @@ def test_cli_dispatches_ask_and_wait_to_the_default_implementations(
     fake.prompt_handler = reply
     cli.main(
         ["ask", "w1", "hi", "--no-wait"],
-        client=client_of(fake),
-        zcode=NullZCodeAdapter(),
+        transport=client_of(fake),
     )
     assert capsys.readouterr().out == "asked w1\n"
     assert state.exists("w1", "ask-start")
-    cli.main(["wait", "w1"], client=client_of(fake), zcode=NullZCodeAdapter())
+    cli.main(["wait", "w1"], transport=client_of(fake))
     captured = capsys.readouterr()
     assert "done" in captured.out
     assert "ctx=" in captured.out
     assert "=== w1 ===" not in captured.out
     assert state.exists("w1", "ask-end")
+
+
+def test_fallback_refusal_rejects_retired_saved_harness_before_holder_stop(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    paths.config.write_text(
+        json.dumps({"default": {"harness": "pi", "model": "prov/m1"}}),
+        encoding="utf-8",
+    )
+    setup_agent(paths, fake)
+    state.write_raw(
+        "w1",
+        "fallback",
+        '[{"harness":"codex","model":"old","thinking":""}]\n',
+    )
+    refusal = ask._fallback_refusal("w1")
+    assert refusal
+    assert '"codex"' in refusal
+    assert '"pi"' in refusal
+    assert fake.stops == []
+    with pytest.raises(HdError, match="codex"):
+        ask._fallback_switch_inner("w1", "provider failed", transport=client_of(fake))
+    assert fake.stops == []
+
+
+def test_fallback_refusal_rejects_config_drift_before_holder_stop(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    paths.config.write_text(
+        json.dumps(
+            {
+                "default": {"harness": "pi", "model": "prov/m1"},
+                "slots": {
+                    "worker": {
+                        "harness": "pi",
+                        "model": "prov/m1",
+                        "fallback": [{"harness": "codex", "model": "gpt-x"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    setup_agent(paths, fake)
+    state.write_raw(
+        "w1",
+        "fallback",
+        '[{"harness":"pi","model":"prov/m2","thinking":""}]\n',
+    )
+    refusal = ask._fallback_refusal("w1")
+    assert refusal
+    assert '"codex"' in refusal
+    assert '"pi"' in refusal
+    assert fake.stops == []
+    with pytest.raises(HdError, match="codex"):
+        ask._fallback_switch_inner("w1", "provider failed", transport=client_of(fake))
+    assert fake.stops == []
+
+
+def test_settle_expired_deadline_provider_does_not_ack_or_retry(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_error("overloaded"))
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() - 1)
+    assert result.output.startswith("STATUS: still_working")
+    assert not result.settled
+    assert fake.acks == []
+    assert fake.prompts == []
+    assert not state.retried("w1")
+
+
+def test_settle_expired_deadline_fallback_does_not_ack_or_switch(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    state.touch_retried("w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("partial\n", encoding="utf-8")
+    (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    write_session(session, pi_error("overloaded"))
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() - 1)
+    assert result.output.startswith("STATUS: still_working")
+    assert fake.acks == []
+    assert fake.prompts == []
+    assert fake.stops == []
+    assert state.read_archived_provider_errors("w1") == []
+
+
+def test_settle_deadline_during_check_does_not_ack_or_autofix(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    state.write_check("w1", "sleep 5; true")
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() + 0.3)
+    assert result.output.startswith("STATUS: still_working")
+    assert not result.settled
+    assert fake.acks == []
+    assert fake.prompts == []
+    assert state.read_autofix("w1") == 0
+    assert not (paths.run_root / "journal.jsonl").exists()
+
+
+def test_cmd_wait_batch_timeout_not_multiplied_by_handles(paths: Paths, fake: FakeHerdr) -> None:
+    names = [f"s{index}" for index in range(5)]
+    for name in names:
+        _wait_setup(paths, fake, name, delay=10.0)
+    started = time.monotonic()
+    output = wait.cmd_wait([*names, "--timeout", "40"], client_of(fake))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.15
+    assert output.count("STATUS: still_working") == 5
+
+
+def test_cmd_wait_any_initially_settled_wins_immediately(paths: Paths, fake: FakeHerdr) -> None:
+    session_a = setup_agent(paths, fake, "a")
+    write_session(session_a, pi_reply("ready a\nSTATUS: done"))
+    state.write_ask_start("a", 100)
+    state.write_ask_end("a", 101)
+    _wait_setup(paths, fake, "b", delay=10.0)
+    started = time.monotonic()
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "5000"], client_of(fake))
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0
+    assert "=== a ===" in output
+    assert "ready a" in output
+    assert "=== b ===" not in output
+    assert output.endswith("--- still_working: b")
+
+
+def test_cmd_wait_any_drains_peer_ready_during_winner_settlement(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _wait_setup(paths, fake, "a", delay=0.0)
+    b_turn = None
+    _wait_setup(paths, fake, "b", delay=10.0)
+    b_turn = state.read_turn_id("b")
+    original_finish = ask.finish
+    flipped = False
+
+    def finish_wrapper(
+        name: str,
+        timeout: int,
+        *,
+        transport: Any,
+        deadline: float | None = None,
+        turn: Any = None,
+    ) -> str:
+        nonlocal flipped
+        result = original_finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+        if name == "a" and not flipped:
+            flipped = True
+            assert b_turn is not None
+            fake.ready_at[("b", b_turn)] = 0.0
+        return result
+
+    monkeypatch.setattr(wait, "finish", finish_wrapper)
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "5000"], client_of(fake))
+    assert flipped
+    assert "=== a ===" in output
+    assert "=== b ===" in output
+    assert "ready b" in output
+    assert "--- still_working:" not in output
+    assert state.exists("a", "ask-end")
+    assert state.exists("b", "ask-end")
+
+
+def test_cmd_wait_missing_name_does_not_spin(paths: Paths, fake: FakeHerdr) -> None:
+    started_cpu = time.process_time()
+    started_wall = time.monotonic()
+    output = wait.cmd_wait(["nosuch", "--timeout", "150"], client_of(fake))
+    wall = time.monotonic() - started_wall
+    cpu = time.process_time() - started_cpu
+    assert "STATUS: still_working" in output
+    assert wall >= 0.14
+    assert cpu < 0.08
+
+
+def test_wait_one_missing_name_does_not_spin(paths: Paths, fake: FakeHerdr) -> None:
+    started_cpu = time.process_time()
+    output = wait.wait_one("nosuch", 150, transport=client_of(fake))
+    cpu = time.process_time() - started_cpu
+    assert "STATUS: still_working" in output
+    assert cpu < 0.08
+
+
+def test_settle_slow_error_ts_expiry_does_not_count_retry(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_error("overloaded"))
+
+    def slow_error_ts(name: str, transport: Any) -> int:
+        time.sleep(0.15)
+        return int(time.time())
+
+    original_error_ts = ask._error_ts
+    monkeypatch.setattr(ask, "_error_ts", slow_error_ts)
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() + 0.05)
+    assert result.output.startswith("STATUS: still_working")
+    assert not state.retried("w1")
+    assert fake.acks == []
+    assert fake.prompts == []
+
+    monkeypatch.setattr(ask, "_error_ts", original_error_ts)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    settled = ask.settle_ask("w1", 600000, transport=client_of(fake))
+    assert settled.settled
+    assert state.retried("w1")
+    assert len(fake.prompts) == 1
+
+
+def test_settle_slow_ack_autofix_pending_resumes_on_wait(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    slow_ack_done = False
+    original_ack = fake.ack_turn
+
+    def slow_ack(run_dir_arg: Any, name: str, turn_id: int) -> None:
+        nonlocal slow_ack_done
+        if not slow_ack_done:
+            slow_ack_done = True
+            time.sleep(1.0)
+        original_ack(run_dir_arg, name, turn_id)
+
+    monkeypatch.setattr(fake, "ack_turn", slow_ack)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 1:
+            write_session(session, pi_reply("did it\nSTATUS: done"))
+        else:
+            (paths.repo / "src" / "missing.txt").write_text("x\n", encoding="utf-8")
+            write_session(session, pi_reply("fixed\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    first = make_ask_call(
+        paths, fake, "w1", "Do the work.\nCheck: `test -f src/missing.txt`", "--timeout", "800"
+    )
+    assert "STATUS: still_working" in first
+    assert len(fake.prompts) == 1
+    assert state.read_autofix("w1") == 0
+    assert state.read_pending("w1") is not None
+    assert not state.exists("w1", "ask-end")
+
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "--- autofix 1/2" in waited
+    assert "fixed" in waited
+    assert len(fake.prompts) == 2
+    assert state.read_autofix("w1") == 1
+    assert state.read_pending("w1") is None
+    assert state.exists("w1", "ask-end")
+
+
+def test_settle_fallback_expiry_during_spawn_resumes_pending_prompt(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths.config.write_text(
+        json.dumps(
+            {
+                "default": {"harness": "pi", "model": "prov/m1"},
+                "slots": {
+                    "worker": {
+                        "harness": "pi",
+                        "model": "prov/m1",
+                        "fallback": [{"harness": "pi", "model": "prov/m2"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_dir = paths.tmp / "bin"
+    bin_dir.mkdir()
+    pi = bin_dir / "pi"
+    pi.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "sys.stdout.write('provider model\\nprov m1\\nprov m2\\n')\n",
+        encoding="utf-8",
+    )
+    pi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    session = setup_agent(paths, fake)
+    state.touch_retried("w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("partial\n", encoding="utf-8")
+    (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    write_session(session, pi_error("overloaded"))
+
+    original_spawn = fake.spawn
+
+    def slow_spawn(launch: Any) -> Any:
+        status = original_spawn(launch)
+        time.sleep(0.4)
+        return status
+
+    monkeypatch.setattr(fake, "spawn", slow_spawn)
+    result = ask.settle_ask("w1", 1000, transport=client_of(fake), deadline=time.monotonic() + 0.25)
+    assert result.output.startswith("STATUS: still_working")
+    assert fake.prompts == []
+    pending = state.read_pending("w1")
+    assert pending is not None and pending["kind"] == "fallback"
+    assert pending["data"]["phase"] == "prompt"
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        current_session = Path(fake.workers["w1"].session_file or str(session))
+        write_session(current_session, pi_reply("fallback done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "--- fallback: prov/m1 → prov/m2: overloaded" in waited
+    assert "STATUS: done" in waited
+    assert "no_reply" not in waited
+    assert len(fake.prompts) == 1
+    assert state.read_pending("w1") is None
+    assert state.read_model("w1") == "prov/m2"
+
+
+def test_wait_keeps_dispatch_in_progress_ask_pending(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+
+    def publish() -> None:
+        time.sleep(0.02)
+        state.write_ask_start("w1", int(time.time()))
+        time.sleep(0.23)
+        turn_id = fake.queue_pending("w1", delay=10.0)
+        state.write_turn_id("w1", turn_id)
+
+    publisher = threading.Thread(target=publish, daemon=True)
+    publisher.start()
+    result = wait.wait_one("w1", 150, transport=client_of(fake))
+    publisher.join(timeout=5)
+    assert result.startswith("STATUS: still_working")
+    assert "no_reply" not in result
+    assert not state.exists("w1", "ask-end")
+
+    fake.ready_at[("w1", 1)] = 0.0
+    settled = wait.wait_one("w1", 5000, transport=client_of(fake))
+    assert "STATUS: done" in settled
+    assert state.exists("w1", "ask-end")
+
+
+def test_review_f5_settle_cancelled_bounds_progress_by_deadline(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hdlib.progress as progress_module
+
+    setup_agent(paths, fake)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+
+    def slow_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Any = None,
+    ) -> tuple[int, str, str]:
+        time.sleep(min(0.35, timeout_s) if timeout_s is not None else 0.35)
+        return 0, "", ""
+
+    monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
+    started = time.monotonic()
+    result = ask.settle_ask(
+        "w1", 100, transport=client_of(fake), deadline=time.monotonic() + 0.1, turn=turn
+    )
+    elapsed = time.monotonic() - started
+    assert result == ask.Settlement("STATUS: cancelled", True)
+    assert elapsed < 0.25
+
+
+def test_review_r5_contended_locks_share_single_ask_deadline(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    import hdlib.progress as progress_module
+
+    setup_agent(paths, fake)
+    progress_module._write_selector_cache(
+        paths.run_root, "HERDR_WORKSPACE_ID", "w1", "sheprd:Local:llstack"
+    )
+    original_locked = locks._locked
+
+    @contextmanager
+    def contend(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        ready = threading.Event()
+
+        def hold() -> None:
+            with original_locked(lock_path, "progress lock busy", 5.0):
+                ready.set()
+                time.sleep(0.052)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        ready.wait(timeout=2)
+        try:
+            with original_locked(lock_path, *args, **kwargs) as locked:
+                yield locked
+        finally:
+            holder.join(timeout=2)
+
+    monkeypatch.setattr(progress_module, "_locked", contend)
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="cancelled",
+        text="",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+
+    def slow_run(
+        args: list[str],
+        env_var: str,
+        value: str,
+        timeout_s: float | None = None,
+        base: Any = None,
+    ) -> tuple[int, str, str]:
+        if timeout_s is not None:
+            time.sleep(timeout_s)
+        return 0, "", ""
+
+    monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
+    started = time.monotonic()
+    result = ask.settle_ask("w1", 200, transport=client_of(fake), turn=turn)
+    elapsed = time.monotonic() - started
+    assert result == ask.Settlement("STATUS: cancelled", True)
+    assert elapsed < 0.28

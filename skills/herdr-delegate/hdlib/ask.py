@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -13,16 +13,27 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import brief as briefs
-from . import config, gates, herdr, inspect, journal, locks, reply, spawn, state, verify, wt
+from . import (
+    config,
+    gates,
+    gitops,
+    inspect,
+    journal,
+    locks,
+    progress,
+    reply,
+    spawn,
+    state,
+    verify,
+    wt,
+)
 from . import env as environment
 from .errors import HdError
-from .herdr import HerdrClient, json_field
 from .locks import settle_lock
-from .zcode_iface import ZCodeAdapter
+from .transport import TurnResult, WorkerTransport
 
-DEFAULT_TIMEOUT_MS = 600000
+DEFAULT_TIMEOUT_MS = 540000
 AUTOFIX_LIMIT = 2
-CODEX_DIALOG = re.compile(r"hooks? needs? review|trust this folder\?", re.IGNORECASE)
 READONLY_ROLES = ("reviewer", "scout", "advisor")
 REPLY_SETTLE_DELAYS_S: tuple[float, ...] = (0.05, 0.1, 0.15, 0.2)
 
@@ -99,77 +110,74 @@ def _kind(name: str) -> str:
     return state.read_kind(name)
 
 
-def _agent_status(name: str, client: HerdrClient) -> str:
-    completed = client.agent_get(state.agent_target(name))
-    value = json_field(completed, "result", "agent", "agent_status")
-    return value if isinstance(value, str) else ""
+def _agent_status(name: str, transport: WorkerTransport) -> str:
+    return transport.status(environment.run_dir(), name).state
 
 
-def _alive_name(client: HerdrClient) -> Callable[[str], bool]:
+def _alive_name(transport: WorkerTransport) -> Callable[[str], bool]:
     def alive(name: str) -> bool:
-        return client.agent_get(state.agent_target(name)).returncode == 0
+        return transport.probe(environment.run_dir(), name) == "alive"
 
     return alive
 
 
-def _alive_target(client: HerdrClient) -> Callable[[str], bool]:
-    def alive(target: str) -> bool:
-        return client.agent_get(target).returncode == 0
+def _alive_target(transport: WorkerTransport) -> Callable[[Path, str], bool]:
+    def alive(run_dir: Path, target: str) -> bool:
+        return transport.probe(run_dir, target) == "alive"
 
     return alive
 
 
-def _session_entries(name: str, client: HerdrClient) -> list[str]:
-    session = state.agent_session(name, client)
+def _session_entries(name: str, transport: WorkerTransport) -> list[str]:
+    session = state.agent_session(name, transport)
     if not session or not Path(session).is_file():
         raise HdError(f"no session file for {name}")
     mark = reply.read_mark_file(state.path(name, "mark"))
     return reply.new_entries(session, mark)
 
 
-def _reply_text(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.reply_text(name)
-    return reply.reply_text(_session_entries(name, client), _kind(name))
+def _turn_text_and_errors(name: str, transport: WorkerTransport) -> tuple[str, list[str]]:
+    session = state.agent_session(name, transport)
+    if not session or not Path(session).is_file():
+        return state.read_reply_text(name), []
+    try:
+        entries = _session_entries(name, transport)
+    except HdError:
+        return state.read_reply_text(name), []
+    return reply.reply_text(entries), reply.provider_errors(entries)
 
 
-def _provider_error(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.provider_error(name)
-    return reply.provider_error(_session_entries(name, client), _kind(name))
+def _reply_text(name: str, transport: WorkerTransport) -> str:
+    return _turn_text_and_errors(name, transport)[0]
 
 
-def _provider_errors(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> list[str]:
-    kind = _kind(name)
-    if kind == "zcode":
-        return []
-    session = state.agent_session(name, client)
+def _provider_error(name: str, transport: WorkerTransport) -> str:
+    session = state.agent_session(name, transport)
+    if not session or not Path(session).is_file():
+        return ""
+    return reply.provider_error(_session_entries(name, transport))
+
+
+def _provider_errors(name: str, transport: WorkerTransport) -> list[str]:
+    session = state.agent_session(name, transport)
     if not session or not Path(session).is_file():
         return []
-    return reply.provider_errors(_session_entries(name, client), kind)
+    return reply.provider_errors(_session_entries(name, transport))
 
 
-def _reply_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
-    kind = _kind(name)
-    if kind == "zcode":
-        reader = getattr(zcode, "reply_ts", None)
-        replied = reader(name) if callable(reader) else None
-        return replied if isinstance(replied, int) else int(time.time())
-    session = state.agent_session(name, client)
+def _reply_ts(name: str, transport: WorkerTransport) -> int:
+    session = state.agent_session(name, transport)
     if not session or not Path(session).is_file():
         return int(time.time())
-    replied = reply.reply_ts(_session_entries(name, client), kind)
+    replied = reply.reply_ts(_session_entries(name, transport))
     return replied if replied is not None else int(time.time())
 
 
-def _error_ts(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> int:
-    kind = _kind(name)
-    if kind == "zcode":
-        return int(time.time())
-    session = state.agent_session(name, client)
+def _error_ts(name: str, transport: WorkerTransport) -> int:
+    session = state.agent_session(name, transport)
     if not session or not Path(session).is_file():
         return int(time.time())
-    failed = reply.error_ts(_session_entries(name, client), kind)
+    failed = reply.error_ts(_session_entries(name, transport))
     return failed if failed is not None else int(time.time())
 
 
@@ -181,14 +189,12 @@ def _close_turn_model_time(name: str, ended: int) -> None:
     state.remove(name, "turn-start")
 
 
-def _ctx(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.ctx(name)
-    return state.agent_ctx(name, client)
+def _ctx(name: str, transport: WorkerTransport) -> str:
+    return state.agent_ctx(name, transport)
 
 
-def _screen_tail(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    return inspect.screen_tail(name, client=client, zcode=zcode)
+def _screen_tail(name: str, transport: WorkerTransport) -> str:
+    return inspect.screen_tail(name, transport=transport)
 
 
 def _elapsed(name: str) -> str:
@@ -201,16 +207,317 @@ def _elapsed(name: str) -> str:
     return f"{seconds // 60}m{seconds % 60}s"
 
 
+class _DeadlineExceeded(Exception):
+    pass
+
+
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise _DeadlineExceeded
+
+
+def _gate_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DeadlineExceeded
+    return remaining
+
+
+def _ack_turn(name: str, turn: TurnResult, transport: WorkerTransport) -> None:
+    if turn.turn_id and turn.turn_id > 0:
+        transport.ack_turn(environment.run_dir(), name, turn.turn_id)
+
+
+def _wait_turn(name: str, deadline: float, transport: WorkerTransport) -> TurnResult | None:
+    turn_id = state.read_turn_id(name)
+    if turn_id is None:
+        status_obj = transport.status(environment.run_dir(), name)
+        if status_obj.state == "blocked_ui":
+            return TurnResult(
+                turn_id=0,
+                generation=status_obj.generation,
+                status="blocked_ui",
+                text="",
+                error=None,
+                ctx=status_obj.ctx,
+                blocked_ui=status_obj.blocked_ui,
+                session_file=status_obj.session_file,
+            )
+        session_path = state.agent_session(name, transport)
+        if session_path and not Path(session_path).is_file() and state.exists(name, "ask-start"):
+            raise HdError(f"no session file for {name}")
+        text, errors = _turn_text_and_errors(name, transport)
+        provider = _provider_error(name, transport)
+        status = "provider_error" if provider else "done"
+        return TurnResult(
+            turn_id=0,
+            generation=0,
+            status=status,  # type: ignore[arg-type]
+            text=text,
+            error=provider or None,
+            ctx="",
+            blocked_ui=None,
+            session_file=state.agent_session(name, transport) or None,
+        )
+    handle = transport.wait_handle(environment.run_dir(), name, turn_id)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return handle.wait(timeout_s=remaining)
+    finally:
+        with contextlib.suppress(Exception):
+            handle.cancel()
+
+
+def _prompt_turn(
+    name: str, message: str, transport: WorkerTransport, *, close_on_error: bool = True
+) -> int:
+    state.write_turn_start(name, int(time.time()))
+    try:
+        turn_id = transport.prompt(environment.run_dir(), name, message)
+    except HdError as error:
+        if close_on_error:
+            state.close_ask(name)
+        raise HdError(str(error)) from None
+    state.write_turn_id(name, turn_id)
+    return turn_id
+
+
+def _report_phase(
+    name: str, phase: str, transport: WorkerTransport, deadline: float | None = None
+) -> None:
+    if deadline is not None and deadline - time.monotonic() <= 0.02:
+        return
+    try:
+        run_dir = environment.run_dir()
+        target = progress.resolve_cached_progress_target(
+            environment.environment(),
+            run_root=environment.run_root(),
+            run_dir=run_dir,
+            name=name,
+        )
+        if target is not None:
+            progress.report_phase(
+                environment.run_root(),
+                target,
+                run_dir,
+                name,
+                phase,
+                owner="gate",
+                probe_fn=transport.probe,
+                deadline=deadline,
+            )
+    except Exception:
+        return
+
+
+def _report_outcome(
+    name: str, outcome: str, transport: WorkerTransport, deadline: float | None = None
+) -> None:
+    if deadline is not None and deadline - time.monotonic() <= 0.02:
+        return
+    try:
+        run_dir = environment.run_dir()
+        target = progress.resolve_cached_progress_target(
+            environment.environment(),
+            run_root=environment.run_root(),
+            run_dir=run_dir,
+            name=name,
+        )
+        if target is not None:
+            progress.report_outcome(
+                environment.run_root(),
+                target,
+                run_dir,
+                name,
+                outcome,
+                owner="gate",
+                probe_fn=transport.probe,
+                deadline=deadline,
+            )
+    except Exception:
+        return
+
+
+def _pending_superseded(name: str, pending: dict[str, Any]) -> bool:
+    old_turn_id = pending["data"].get("old_turn_id")
+    current_turn_id = state.read_turn_id(name)
+    return (
+        isinstance(old_turn_id, int)
+        and current_turn_id is not None
+        and current_turn_id != old_turn_id
+    )
+
+
+def dispatch_pending_prompt(
+    name: str,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+    record_prefix: bool = True,
+) -> bool:
+    """Commit counters and dispatch a persisted pending prompt exactly once."""
+    pending = state.read_pending(name)
+    if pending is None:
+        return False
+    if _pending_superseded(name, pending):
+        state.clear_pending(name)
+        state.remove(name, "pending-prefix")
+        return False
+    _check_deadline(deadline)
+    kind = str(pending["kind"])
+    data = pending["data"]
+    if kind == "retry":
+        state.touch_retried(name)
+        _close_turn_model_time(name, int(data.get("failed_at") or time.time()))
+    elif kind == "autofix":
+        state.write_autofix(name, int(data.get("rounds") or 0))
+        reasons = data.get("reasons")
+        new_reasons = [str(item) for item in reasons] if isinstance(reasons, list) else []
+        existing_reasons = state.read_lines(name, "autofix-reasons")
+        state.write_lines(
+            name,
+            "autofix-reasons",
+            [*existing_reasons, *[key for key in new_reasons if key not in existing_reasons]],
+        )
+    prefix = ""
+    if kind == "fallback":
+        prefix = str(data.get("line") or "")
+    elif kind == "autofix":
+        prefix = str(data.get("output") or "")
+    if record_prefix and prefix:
+        state.write(name, "pending-prefix", prefix)
+    if kind == "fallback":
+        _report_phase(name, "fallback", transport, deadline=deadline)
+    try:
+        _prompt_turn(name, str(pending["message"]), transport, close_on_error=False)
+    except HdError:
+        state.clear_pending(name)
+        state.remove(name, "pending-prefix")
+        if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+            now = int(time.time())
+            reply_ts = state.read_reply_ts(name)
+            if reply_ts is None:
+                state.write_reply_ts(name, now)
+                turn_start = state.read_turn_start(name)
+                start_ts = turn_start if turn_start is not None else state.read_submit_ts(name)
+                if start_ts is not None:
+                    state.write_model_s(name, state.read_model_s(name) + max(0, now - start_ts))
+                elif not state.exists(name, "model-s"):
+                    state.write_model_s(name, 0)
+            elif not state.exists(name, "model-s"):
+                turn_start = state.read_turn_start(name)
+                start_ts = turn_start if turn_start is not None else state.read_submit_ts(name)
+                if start_ts is not None:
+                    state.write_model_s(name, max(0, reply_ts - start_ts))
+                else:
+                    state.write_model_s(name, 0)
+            status_override = (
+                "STATUS: worker_exited"
+                if transport.probe(environment.run_dir(), name) == "dead"
+                else "STATUS: failed"
+            )
+            journal.journal_ask(
+                name,
+                None,
+                run_dir=environment.run_dir(),
+                run_root=environment.run_root(),
+                reply="",
+                ctx="",
+                status_override=status_override,
+            )
+        state.close_ask(name)
+        raise
+    if kind == "autofix":
+        state.remove(name, "reply-ts")
+    state.clear_pending(name)
+    return True
+
+
+def advance_fallback_pending(
+    name: str,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+) -> dict[str, Any] | None:
+    pending = state.read_pending(name)
+    if pending is None or pending["kind"] != "fallback":
+        return pending
+    data = pending["data"]
+    if data.get("phase") != "pre":
+        return pending
+    _check_deadline(deadline)
+    _report_phase(name, "fallback", transport, deadline=deadline)
+    line = _fallback_switch(name, str(data.get("error") or "provider error"), transport=transport)
+    archived = data.get("archived")
+    state.append_archived_provider_errors(
+        name,
+        [str(item) for item in archived] if isinstance(archived, list) else [],
+    )
+    _close_turn_model_time(name, int(data.get("failed_at") or time.time()))
+    new_data = {**data, "phase": "prompt", "line": line}
+    state.write_pending(name, "fallback", str(pending["message"]), new_data)
+    return state.read_pending(name)
+
+
+def resume_pending(
+    name: str,
+    timeout: int,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+) -> Settlement | None:
+    pending = state.read_pending(name)
+    if pending is None:
+        return None
+    if _pending_superseded(name, pending):
+        state.clear_pending(name)
+        return None
+    kind = str(pending["kind"])
+    prefix = ""
+    if kind == "fallback":
+        advanced = advance_fallback_pending(name, transport=transport, deadline=deadline)
+        if advanced is None:
+            return None
+        pending = advanced
+        prefix = str(pending["data"].get("line") or "")
+    elif kind == "autofix":
+        prefix = str(pending["data"].get("output") or "")
+    note = {
+        "retry": "was retried after a provider error",
+        "fallback": "moved to a fallback model",
+        "autofix": "was sent an autofix round",
+    }.get(kind, "has not finished")
+    try:
+        dispatched = dispatch_pending_prompt(
+            name, transport=transport, deadline=deadline, record_prefix=False
+        )
+    except HdError:
+        if kind == "autofix" and prefix:
+            sys.stdout.write(prefix + "\n")
+            sys.stdout.flush()
+        raise
+    if not dispatched:
+        return None
+    turn = _wait_turn(name, deadline, transport)
+    if turn is None:
+        parts = [part for part in (prefix, still_working(name, note, transport=transport)) if part]
+        return Settlement("\n".join(parts), False)
+    settled = settle_ask(name, timeout, transport=transport, deadline=deadline, turn=turn)
+    parts = [part for part in (prefix, settled.output) if part]
+    return Settlement("\n".join(parts), settled.settled)
+
+
 def still_working(
     name: str,
     note: str,
     *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
+    transport: WorkerTransport,
 ) -> str:
     lines = [
         "STATUS: still_working",
-        f"ctx={_ctx(name, client, zcode)} elapsed={_elapsed(name)}",
+        f"ctx={_ctx(name, transport)} elapsed={_elapsed(name)}",
     ]
     if note:
         lines.append(f"{name} {note}; continue with: hd wait {name}")
@@ -230,47 +537,6 @@ def _git(cwd: str | Path, *args: str) -> str:
     if completed.returncode != 0:
         return ""
     return completed.stdout.strip()
-
-
-def _dispatch_prompt(
-    name: str,
-    message: str,
-    timeout: int,
-    tag: str,
-    no_wait: bool,
-    *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
-) -> tuple[int, str]:
-    if _kind(name) == "zcode":
-        try:
-            return 0, zcode.dispatch_prompt(
-                name, message, timeout_ms=timeout, tag=tag, no_wait=no_wait
-            )
-        except HdError:
-            state.close_ask(name)
-            raise
-    if no_wait:
-        response = client.agent_prompt(
-            state.agent_target(name),
-            message,
-            wait=True,
-            until=("working", "blocked"),
-            timeout_ms=5000,
-        )
-    else:
-        response = client.agent_prompt(
-            state.agent_target(name),
-            message,
-            wait=True,
-            timeout_ms=timeout,
-        )
-    return response.returncode, response.stdout + response.stderr
-
-
-def _dispatch_error(name: str, output: str, code: int) -> NoReturn:
-    state.close_ask(name)
-    raise HdError(output.strip() or f"could not prompt {name} (exit {code})")
 
 
 def _display_path(value: str) -> str:
@@ -294,7 +560,7 @@ def _restore_interrupted_red(name: str, cwd: str) -> list[str]:
     with settle_lock(directory, name):
         if not (red / "list").is_file():
             return []
-        restored = verify.restore_red(herdr.tree_root(cwd), red)
+        restored = verify.restore_red(gitops.tree_root(cwd), red)
     return [f"hd: restored {restored} files from an interrupted red run"]
 
 
@@ -332,7 +598,7 @@ def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]
     return name, brief, timeout, no_wait
 
 
-def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) -> str:
+def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
     name, brief, timeout, no_wait = _parse_ask_arguments(arguments)
     directory = environment.run_dir()
     prefix: list[str] = []
@@ -342,8 +608,8 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     check = briefs.extract_check(brief)
     red_field = briefs.extract_red(brief)
     role = state.read_role(name) or "unknown"
-    if name == "sk" and client.agent_get(state.agent_target(name)).returncode != 0:
-        prefix.append(spawn.cmd_spawn(name, "sidekick", client=client, zcode=zcode))
+    if name == "sk" and transport.probe(directory, name) == "dead":
+        prefix.append(spawn.cmd_spawn(name, "sidekick", transport=transport))
         role = state.read_role(name) or "unknown"
     try:
         briefs.validate_readonly_brief(role, brief)
@@ -401,38 +667,41 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         check = ""
         red_field = ""
 
-    status = _agent_status(name, client)
+    status = _agent_status(name, transport)
     if status not in ("idle", "done"):
         raise HdError(f"{name} is {status}, not ready for input")
-
-    if _kind(name) == "codex":
-        pane = json_field(client.agent_get(state.agent_target(name)), "result", "agent", "pane_id")
-        if isinstance(pane, str) and pane:
-            screen = client.pane_read(pane, source="visible")
-            if screen.returncode == 0 and CODEX_DIALOG.search(screen.stdout):
-                kept = [line for line in screen.stdout.splitlines() if line.strip()]
-                blocked = [
-                    "STATUS: blocked_ui",
-                    f"codex shows a startup dialog in pane {pane}; answer it there once the"
-                    " user agrees, then hd ask again",
-                    *kept[-15:],
-                ]
-                return "\n".join([*prefix, *blocked])
-
-    if _kind(name) == "zcode" and zcode.in_flight(name):
-        raise HdError(f"{name} has an ask in flight; continue with: hd wait {name}")
 
     cwd = state.read_cwd(name)
     prefix.extend(_restore_interrupted_red(name, cwd))
     seq = len(list(directory.glob(f"{name}-*.md"))) + 1
+    already_validated = state.brief_validated(name)
     if briefs.should_validate_worker_brief(
         role,
         brief,
         brief_from_file=brief_from_file,
-        already_validated=state.brief_validated(name),
+        already_validated=already_validated,
     ):
         try:
             briefs.validate_worker_brief(brief, check)
+        except HdError as error:
+            reasons = [
+                line.strip()
+                for line in str(error).splitlines()
+                if line.strip() and line.strip() != "Fix the brief per skills/brief/SKILL.md."
+            ]
+            _log_rejected(
+                name,
+                "worker_brief",
+                reasons,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                role=role,
+                cwd=cwd,
+            )
+            raise
+    elif role == "worker" and already_validated:
+        try:
+            red_field = briefs.extract_red_followup(brief)
         except HdError as error:
             reasons = [
                 line.strip()
@@ -461,8 +730,8 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             role,
             run_dir=directory,
             cwd=cwd,
-            alive=_alive_name(client),
-            status=lambda agent_name: _agent_status(agent_name, client),
+            alive=_alive_name(transport),
+            status=lambda agent_name: _agent_status(agent_name, transport),
         )
         if refusal:
             _log_rejected(
@@ -476,7 +745,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
             )
             raise HdError(refusal)
         if role == "reviewer" and state.read_slot(name) != "skeptic" and head:
-            root = str(herdr.tree_root(cwd))
+            root = str(gitops.tree_root(cwd))
             model = state.read_model(name)
 
             review_refusal: str | None = None
@@ -490,7 +759,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
                     head,
                     model,
                     run_root=run_root,
-                    alive=_alive_target(client),
+                    alive=_alive_target(transport),
                 )
                 return review_refusal
 
@@ -530,6 +799,13 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         state.remove(name, "archived-provider-errors")
         state.remove(name, "check-exit")
         state.remove(name, "check-out")
+        state.remove(name, "changed")
+        state.remove(name, "outside")
+        state.remove(name, "concurrent")
+        state.remove(name, "red-exit")
+        state.remove(name, "turn-id")
+        state.clear_pending(name)
+        state.remove(name, "reply-text")
         state.clear_critic_disposition(name)
         state.clear_critic_state(name)
         if role != "worker":
@@ -537,7 +813,7 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
         state.touch_brief_validated(name)
 
     out = directory / f"{name}-{seq:02d}.md"
-    session = state.agent_session(name, client)
+    session = state.agent_session(name, transport)
     state.remove(name, "retried")
     state.remove(name, "tried")
     state.remove(name, "tried-errors")
@@ -550,9 +826,9 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     state.write_check(name, check)
     state.set_red_skip(name, briefs.is_red_skip(red_field))
     state.write_red_cmd(name, red_field if red_field and not briefs.is_red_skip(red_field) else "")
-    state.write_scope(name, briefs.extract_scope_paths(brief))
+    state.write_scope(name, briefs.extract_scope_paths(brief, multiline=(role != "designer")))
     try:
-        tree = herdr.snapshot_tree(cwd)
+        tree = gitops.snapshot_tree(cwd)
     except HdError:
         tree = ""
     state.write_base(name, tree)
@@ -572,32 +848,16 @@ def cmd_ask(arguments: Sequence[str], client: HerdrClient, zcode: ZCodeAdapter) 
     state.write_submit_ts(name, submitted)
     state.write_turn_start(name, submitted)
     message = _ask_message(brief, str(out))
-    code, result = _dispatch_prompt(
-        name,
-        message,
-        timeout,
-        out.name,
-        no_wait,
-        client=client,
-        zcode=zcode,
-    )
-    if code != 0:
-        if no_wait:
-            if "timeout" in result or "agent_prompt_stalled" in result:
-                raise HdError(result.strip() or f"could not confirm start for {name} (exit {code})")
-            _dispatch_error(name, result, code)
-        if "timeout" in result:
-            return "\n".join(
-                [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
-            )
-        _dispatch_error(name, result, code)
-    if _kind(name) == "zcode" and result == "timeout":
-        return "\n".join(
-            [*prefix, still_working(name, "has not finished", client=client, zcode=zcode)]
-        )
+    deadline = time.monotonic() + timeout / 1000.0
+    _prompt_turn(name, message, transport)
     if no_wait:
         return "\n".join([*prefix, f"asked {name}"])
-    return "\n".join([*prefix, finish(name, timeout, client=client, zcode=zcode)])
+    turn = _wait_turn(name, deadline, transport)
+    if turn is None:
+        return "\n".join([*prefix, still_working(name, "has not finished", transport=transport)])
+    return "\n".join(
+        [*prefix, finish(name, timeout, transport=transport, deadline=deadline, turn=turn)]
+    )
 
 
 def _fallback_ready(name: str) -> bool:
@@ -609,6 +869,21 @@ def _fallback_ready(name: str) -> bool:
     except json.JSONDecodeError:
         return False
     return isinstance(entries, list) and len(entries) > 0
+
+
+def _check_effective_chain_harnesses(slot: str, harness: str, model: str, thinking: str) -> None:
+    path = config.config_path()
+    if not path.is_file():
+        return
+    cfg = config.load_config(path)
+    if not config.slot_known(cfg, slot):
+        return
+    resolved = config.resolve_slot(
+        cfg, slot, harness=harness or None, model=model or None, thinking=thinking or None
+    )
+    config.check_harness(path, slot, resolved.harness)
+    for entry in resolved.fallback:
+        config.check_harness(path, f"{slot} fallback", entry.harness)
 
 
 def _fallback_refusal(name: str) -> str:
@@ -631,6 +906,21 @@ def _fallback_refusal(name: str) -> str:
         except json.JSONDecodeError:
             entries = []
         if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                item_harness = str(item.get("harness") or "")
+                if not item_harness:
+                    continue
+                try:
+                    config.check_harness(path, slot, item_harness)
+                except HdError:
+                    if item_harness in config.RETIRED_HARNESSES:
+                        return (
+                            f'fallback skipped: saved fallback harness "{item_harness}" is retired;'
+                            ' hd workers are pi-only now; use "pi"'
+                        )
+                    return f"fallback skipped: saved fallback harness '{item_harness}' is not valid"
             next_harness = str(entries[0].get("harness") or "")
             next_model = str(entries[0].get("model") or "")
             next_thinking = str(entries[0].get("thinking") or "")
@@ -642,6 +932,7 @@ def _fallback_refusal(name: str) -> str:
                     model=next_model or None,
                     thinking=next_thinking or None,
                 )
+                _check_effective_chain_harnesses(slot, next_harness, next_model, next_thinking)
                 if resolved.disallowed_models:
                     chain_entries: list[tuple[str, str, str]] = []
                     for idx, item in enumerate(entries):
@@ -664,21 +955,12 @@ def _fallback_refusal(name: str) -> str:
     return f"fallback skipped: slot {slot} no longer resolves to role {role} in {path}"
 
 
-def _agent_pane(name: str, client: HerdrClient, zcode: ZCodeAdapter) -> str:
-    if _kind(name) == "zcode":
-        return zcode.pane(name)
-    value = json_field(client.agent_get(state.agent_target(name)), "result", "agent", "pane_id")
-    return value if isinstance(value, str) else ""
-
-
 def _fallback_switch_inner(
     name: str,
     error: str,
     *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
+    transport: WorkerTransport,
 ) -> str:
-    directory = environment.run_dir()
     try:
         entries = json.loads(state.read_fallback(name))
     except json.JSONDecodeError:
@@ -690,28 +972,23 @@ def _fallback_switch_inner(
     harness = str(entry.get("harness") or "")
     model = str(entry.get("model") or "")
     thinking = str(entry.get("thinking") or "")
+    slot = state.read(name, "slot") or state.read_role(name)
+    if harness:
+        config.check_harness(config.config_path(), slot, harness)
+    _check_effective_chain_harnesses(slot, harness, model, thinking)
     old = state.read_model(name)
     out = state.read_out(name)
-    pane = _agent_pane(name, client, zcode)
-    if pane:
-        closed = client.pane_close(pane)
-        if closed.returncode != 0:
-            raise HdError(closed.stderr.strip() or f"could not close pane {pane} for {name}")
+    run_dir = environment.run_dir()
+    transport.stop(run_dir, name)
+    if transport.probe(run_dir, name) != "dead":
+        raise HdError(f"cannot confirm {name} holder is dead before fallback spawn")
     state.append_tried(name, old)
-    count = len(state.read_tried(name))
-    if _kind(name) == "zcode":
-        log_dir = Path(zcode.log_dir(name))
-        if log_dir.is_dir():
-            moved = directory / f"{name}.zcode-log-{count}"
-            log_dir.rename(moved)
-            error = error.replace(str(log_dir), str(moved))
     line = f"--- fallback: {old} → {model}: {error}"
     state.write_tried_errors(name, [*state.read_tried_errors(name), error.replace("\n", " ")])
     spawn.cmd_spawn(
         name,
         state.read(name, "slot") or state.read_role(name),
-        client=client,
-        zcode=zcode,
+        transport=transport,
         cwd=state.read_cwd(name),
         agent=harness or None,
         model=model or None,
@@ -727,6 +1004,8 @@ def _fallback_switch_inner(
     state.write_out(name, out)
     state.remove(name, "mark")
     state.remove(name, "retried")
+    state.remove(name, "turn-id")
+    state.remove(name, "reply-text")
     return line
 
 
@@ -734,13 +1013,12 @@ def _fallback_switch(
     name: str,
     error: str,
     *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
+    transport: WorkerTransport,
 ) -> str:
     from . import wt
 
     with wt.admission(state.read_cwd(name)):
-        return _fallback_switch_inner(name, error, client=client, zcode=zcode)
+        return _fallback_switch_inner(name, error, transport=transport)
 
 
 def _fallback_message(name: str) -> str:
@@ -758,30 +1036,6 @@ def _fallback_message(name: str) -> str:
         " working tree may hold its unfinished changes: check git status and git diff before"
         f" you start.\n\n{_ask_message(brief, out)}"
     )
-
-
-def _answer_turn(
-    name: str,
-    message: str,
-    timeout: int,
-    tag: str,
-    note: str,
-    *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
-) -> Settlement:
-    code, result = _dispatch_prompt(name, message, timeout, tag, False, client=client, zcode=zcode)
-    if _kind(name) == "zcode":
-        marker = zcode.exit_marker(name)
-        if marker and Path(marker).is_file():
-            return Settlement(zcode.print_exit(name), True)
-        if code != 0 or result == "timeout":
-            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
-    elif code != 0:
-        if "timeout" in result:
-            return Settlement(still_working(name, note, client=client, zcode=zcode), False)
-        _dispatch_error(name, result, code)
-    return settle_ask(name, timeout, client=client, zcode=zcode)
 
 
 def _claims_block(claims: verify.Claims) -> str:
@@ -891,38 +1145,115 @@ def settle_ask(
     name: str,
     timeout: int,
     *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
+    transport: WorkerTransport,
+    deadline: float | None = None,
+    turn: TurnResult | None = None,
+) -> Settlement:
+    effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
+    try:
+        result = _settle_ask_inner(
+            name, timeout, transport=transport, deadline=effective_deadline, turn=turn
+        )
+    except _DeadlineExceeded:
+        return Settlement(still_working(name, "has not finished", transport=transport), False)
+    prefix = state.read(name, "pending-prefix")
+    if prefix:
+        state.remove(name, "pending-prefix")
+        if not result.output.startswith(prefix):
+            result = Settlement(prefix + "\n" + result.output, result.settled)
+    return result
+
+
+def _settle_ask_inner(
+    name: str,
+    timeout: int,
+    *,
+    transport: WorkerTransport,
+    deadline: float,
+    turn: TurnResult | None,
 ) -> Settlement:
     verify.raise_if_cancelled()
+    resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+    if resumed is not None:
+        return resumed
     directory = environment.run_dir()
     kind = _kind(name)
-    state_value = ""
-    if kind == "zcode":
-        state_value = zcode.settled_state(name)
-        if state_value == "cancelled":
-            return Settlement(
-                "STATUS: cancelled\n--- screen tail:\n" + _screen_tail(name, client, zcode),
-                True,
-            )
-        marker = zcode.exit_marker(name)
-        if state_value != "completed" and marker and Path(marker).is_file():
-            return Settlement(zcode.print_exit(name), True)
-    status = "" if kind == "zcode" and state_value == "completed" else _agent_status(name, client)
-    if status == "blocked":
+    if turn is None:
+        turn = _wait_turn(name, deadline, transport)
+        if turn is None:
+            return Settlement(still_working(name, "has not finished", transport=transport), False)
+    if turn.status == "blocked_ui":
         return Settlement(
-            "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, client, zcode),
-            True,
+            "STATUS: blocked_ui\n--- screen tail:\n" + _screen_tail(name, transport),
+            False,
         )
-    text = _reply_text(name, client, zcode)
-    error = _provider_error(name, client, zcode)
-    if kind != "zcode" and not text and not error:
-        for delay in REPLY_SETTLE_DELAYS_S:
-            time.sleep(delay)
-            text = _reply_text(name, client, zcode)
-            error = _provider_error(name, client, zcode)
-            if text or error:
-                break
+    if turn.status == "cancelled":
+        _check_deadline(deadline)
+        _ack_turn(name, turn, transport)
+        lines = ["STATUS: cancelled"]
+        if turn.error:
+            lines.append(turn.error)
+        if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+            ended = turn.ended_ts if turn.ended_ts is not None else int(time.time())
+            if not state.exists(name, "reply-ts"):
+                state.write_reply_ts(name, ended)
+            _close_turn_model_time(name, ended)
+            if not state.exists(name, "model-s"):
+                submit_ts = state.read_submit_ts(name)
+                state.write_model_s(name, max(0, ended - submit_ts) if submit_ts is not None else 0)
+            journal.journal_ask(
+                name,
+                None,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                reply="\n".join(lines),
+                ctx=_ctx(name, transport),
+                status_override=f"STATUS: {turn.status}",
+            )
+        _report_outcome(name, "clear", transport, deadline=deadline)
+        return Settlement("\n".join(lines), True)
+    if turn.status == "worker_exited":
+        _check_deadline(deadline)
+        _ack_turn(name, turn, transport)
+        lines = ["STATUS: worker_exited"]
+        if turn.error:
+            lines.append(turn.error)
+        elif turn.text:
+            lines.append(turn.text)
+        if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+            ended = turn.ended_ts if turn.ended_ts is not None else int(time.time())
+            if not state.exists(name, "reply-ts"):
+                state.write_reply_ts(name, ended)
+            _close_turn_model_time(name, ended)
+            if not state.exists(name, "model-s"):
+                submit_ts = state.read_submit_ts(name)
+                state.write_model_s(name, max(0, ended - submit_ts) if submit_ts is not None else 0)
+            journal.journal_ask(
+                name,
+                None,
+                run_dir=directory,
+                run_root=environment.run_root(),
+                reply="\n".join(lines),
+                ctx=_ctx(name, transport),
+                status_override=f"STATUS: {turn.status}",
+            )
+        _report_outcome(name, "exit", transport, deadline=deadline)
+        return Settlement("\n".join(lines), True)
+    if turn.status == "local_error":
+        _check_deadline(deadline)
+        _ack_turn(name, turn, transport)
+        lines = [
+            "STATUS: local_error",
+            turn.error or "local error",
+            f"agent={kind} model={state.read_model(name)}",
+        ]
+        _report_outcome(name, "err", transport, deadline=deadline)
+        return Settlement("\n".join(lines), True)
+    text = turn.text or _reply_text(name, transport)
+    if turn.status == "provider_error":
+        error = turn.error or _provider_error(name, transport) or "provider error"
+    else:
+        error = ""
     if error:
         if state.retried(name):
             skip = ""
@@ -930,32 +1261,29 @@ def settle_ask(
                 skip = _fallback_refusal(name)
                 if not skip:
                     message = _fallback_message(name)
-                    if kind == "zcode":
-                        archived_errors = [reply.sanitize_provider_error(error)]
-                    else:
-                        archived_errors = [
-                            reply.sanitize_provider_error(item)
-                            for item in _provider_errors(name, client, zcode)
-                        ]
-                    failed_at = _error_ts(name, client, zcode)
-                    line = _fallback_switch(name, error, client=client, zcode=zcode)
-                    if kind == "zcode":
-                        tried_errors = state.read_tried_errors(name)
-                        if tried_errors:
-                            archived_errors = [reply.sanitize_provider_error(tried_errors[-1])]
-                    state.append_archived_provider_errors(name, archived_errors)
-                    _close_turn_model_time(name, failed_at)
-                    state.write_turn_start(name, int(time.time()))
-                    result = _answer_turn(
+                    archived_errors = [
+                        reply.sanitize_provider_error(item)
+                        for item in _provider_errors(name, transport)
+                    ]
+                    failed_at = _error_ts(name, transport)
+                    _check_deadline(deadline)
+                    state.write_pending(
                         name,
-                        message,
-                        timeout,
                         "fallback",
-                        "moved to a fallback model",
-                        client=client,
-                        zcode=zcode,
+                        message,
+                        {
+                            "phase": "pre",
+                            "error": error,
+                            "archived": archived_errors,
+                            "failed_at": failed_at,
+                            "old_turn_id": turn.turn_id,
+                        },
                     )
-                    return Settlement("\n".join([line, result.output]), result.settled)
+                    _check_deadline(deadline)
+                    _ack_turn(name, turn, transport)
+                    resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+                    if resumed is not None:
+                        return resumed
             lines = [
                 "STATUS: provider_error",
                 f"{error} (already retried once; check the working tree, then re-ask or re-brief)",
@@ -964,6 +1292,8 @@ def settle_ask(
             ]
             if skip:
                 lines.append(skip)
+            _check_deadline(deadline)
+            _ack_turn(name, turn, transport)
             if state.read_role(name) == "ui-critic":
                 critic_kind_p: str | None = None
                 critic_reason_p = ""
@@ -1041,7 +1371,7 @@ def settle_ask(
                 else:
                     state.write_critic_disposition(name, "provider_error", error)
                 archived_p = state.read_archived_provider_errors(name)
-                session_p = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+                session_p = _provider_errors(name, transport)
                 state.write_provider_errors(
                     name,
                     [
@@ -1055,36 +1385,45 @@ def settle_ask(
                     run_dir=directory,
                     run_root=environment.run_root(),
                     reply=text,
-                    ctx=_ctx(name, client, zcode),
+                    ctx=_ctx(name, transport),
                     status_override=(
                         f"STATUS: {critic_kind_p}"
                         if critic_kind_p is not None
                         else "STATUS: provider_error"
                     ),
                 )
+            _report_outcome(
+                name,
+                "fail" if lines and lines[0] == "STATUS: failed" else "err",
+                transport,
+                deadline=deadline,
+            )
             return Settlement("\n".join(lines), True)
-        state.touch_retried(name)
-        _close_turn_model_time(name, _error_ts(name, client, zcode))
-        if kind == "zcode":
-            state.append_archived_provider_errors(name, [reply.sanitize_provider_error(error)])
-        state.write_turn_start(name, int(time.time()))
-        return _answer_turn(
-            name,
+        failed_at = _error_ts(name, transport)
+        retry_message = (
             "Previous turn died on a provider error"
             f" ({error}). Continue the same task from where you stopped, then end with the"
-            " report envelope.",
-            timeout,
-            "retry",
-            "was retried after a provider error",
-            client=client,
-            zcode=zcode,
+            " report envelope."
         )
+        _check_deadline(deadline)
+        state.write_pending(
+            name,
+            "retry",
+            retry_message,
+            {"failed_at": failed_at, "old_turn_id": turn.turn_id},
+        )
+        _check_deadline(deadline)
+        _ack_turn(name, turn, transport)
+        resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+        if resumed is not None:
+            return resumed
+        return Settlement(still_working(name, "has not finished", transport=transport), False)
     archived_errors = state.read_archived_provider_errors(name)
     if text:
-        replied = _reply_ts(name, client, zcode)
+        replied = _reply_ts(name, transport)
         state.write_reply_ts(name, replied)
         _close_turn_model_time(name, replied)
-    session_errors = [] if kind == "zcode" else _provider_errors(name, client, zcode)
+    session_errors = _provider_errors(name, transport)
     state.write_provider_errors(
         name,
         [*archived_errors, *[reply.sanitize_provider_error(item) for item in session_errors]],
@@ -1105,9 +1444,16 @@ def settle_ask(
     check_env.update(wt.worktree_env(cwd))
     gate_start = int(time.time())
     if check and role != "ui-critic":
+        _report_phase(name, "check", transport, deadline=deadline)
         check_rc_value, check_out = verify.run_check(
-            check, cwd=cwd, run_dir=directory, name=name, env=check_env
+            check,
+            cwd=cwd,
+            run_dir=directory,
+            name=name,
+            env=check_env,
+            timeout_s=_gate_timeout(deadline),
         )
+        _check_deadline(deadline)
         block_lines = [f"--- check: {check}", f"exit={check_rc_value}"]
         tail = "\n".join(check_out.rstrip("\n").splitlines()[-20:])
         if tail:
@@ -1290,7 +1636,7 @@ def settle_ask(
             designer_unverifiable_reason = "missing base snapshot"
             scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
 
-    others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(client))
+    others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(transport))
     concurrent_block = ""
     if others:
         concurrent_block = (
@@ -1304,6 +1650,7 @@ def settle_ask(
     claims_path.unlink(missing_ok=True)
     out_path = state.read_out(name)
     if role in config.CODE_CLAIMS_ROLES and out_path and Path(out_path).is_file():
+        _report_phase(name, "claims", transport, deadline=deadline)
         claims = verify.run_claims(
             Path(out_path).read_text(encoding="utf-8", errors="replace"),
             cwd=cwd,
@@ -1319,6 +1666,17 @@ def settle_ask(
         _clear_red_artifacts(name)
     try:
         if role not in ("ui-critic", "designer"):
+            if (
+                (role or "worker") == "worker"
+                and state.read(name, "check-exit").strip() == "0"
+                and not state.exists(name, "concurrent")
+                and not state.red_skip(name)
+                and bool(changed)
+                and reply.reply_done(text)
+                and bool(_tests)
+                and bool(red_files)
+            ):
+                _report_phase(name, "red", transport, deadline=deadline)
             red_rc = verify.run_red(
                 red_check,
                 cwd=cwd,
@@ -1332,10 +1690,15 @@ def settle_ask(
                 done=reply.reply_done(text),
                 must_pass_green=custom_red,
                 env=check_env,
+                deadline=deadline,
                 out_path=directory / f"{name}.red-out",
                 exit_path=directory / f"{name}.red-exit",
             )
+    except TimeoutError:
+        _check_deadline(deadline)
+        raise
     except HdError as red_error:
+        _check_deadline(deadline)
         (directory / f"{name}.red-exit").unlink(missing_ok=True)
         red_block = f"--- red: error exit=1\nhd: {red_error}"
     if red_rc is not None:
@@ -1351,6 +1714,7 @@ def settle_ask(
                 f"{' '.join(_display_path(value) for value in red_files)}"
             )
 
+    _check_deadline(deadline)
     gate_end = int(time.time())
     state.write_gates_s(name, state.read_gates_s(name) + max(0, gate_end - gate_start))
 
@@ -1400,7 +1764,6 @@ def settle_ask(
     ):
         verify.raise_if_cancelled()
         rounds += 1
-        state.write_autofix(name, rounds)
         claim_reasons: list[str] = []
         if bad and claims_autofix:
             claim_reasons.append(f"{bad} not found")
@@ -1416,11 +1779,7 @@ def settle_ask(
         if red_fail:
             details["red"] = "red: tests pass without the implementation"
         existing_reasons = state.read_lines(name, "autofix-reasons")
-        state.write_lines(
-            name,
-            "autofix-reasons",
-            [*existing_reasons, *[key for key in details if key not in existing_reasons]],
-        )
+        new_reason_keys = [key for key in details if key not in existing_reasons]
         reason = "; ".join(details.values())
         message = _autofix_message(
             name,
@@ -1438,55 +1797,25 @@ def settle_ask(
             needs_decision_claims=needs_decision_claims,
         )
         output = f"--- autofix {rounds}/{AUTOFIX_LIMIT}: {reason}\n{message}"
-        state.remove(name, "reply-ts")
-        state.write_turn_start(name, int(time.time()))
-        code, dispatch_output = _dispatch_prompt(
-            name, message, timeout, "autofix", False, client=client, zcode=zcode
+        _report_phase(name, f"fix {rounds}/{AUTOFIX_LIMIT}", transport, deadline=deadline)
+        _check_deadline(deadline)
+        state.write_pending(
+            name,
+            "autofix",
+            message,
+            {
+                "rounds": rounds,
+                "reasons": new_reason_keys,
+                "output": output,
+                "old_turn_id": turn.turn_id,
+            },
         )
-        if kind == "zcode":
-            marker = zcode.exit_marker(name)
-            if marker and Path(marker).is_file():
-                return Settlement("\n".join([output, zcode.print_exit(name)]), True)
-            if dispatch_output == "timeout":
-                return Settlement(
-                    "\n".join(
-                        [
-                            output,
-                            still_working(
-                                name,
-                                "was sent an autofix round",
-                                client=client,
-                                zcode=zcode,
-                            ),
-                        ]
-                    ),
-                    False,
-                )
-            if code != 0:
-                sys.stdout.write(output + "\n")
-                sys.stdout.flush()
-                _dispatch_error(name, dispatch_output, code)
-        elif code != 0:
-            if "timeout" in dispatch_output:
-                return Settlement(
-                    "\n".join(
-                        [
-                            output,
-                            still_working(
-                                name,
-                                "was sent an autofix round",
-                                client=client,
-                                zcode=zcode,
-                            ),
-                        ]
-                    ),
-                    False,
-                )
-            sys.stdout.write(output + "\n")
-            sys.stdout.flush()
-            _dispatch_error(name, dispatch_output, code)
-        settled = settle_ask(name, timeout, client=client, zcode=zcode)
-        return Settlement("\n".join([output, settled.output]), settled.settled)
+        _check_deadline(deadline)
+        _ack_turn(name, turn, transport)
+        resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+        if resumed is not None:
+            return resumed
+        return Settlement(still_working(name, "has not finished", transport=transport), False)
 
     parts: list[str] = []
     if (
@@ -1523,7 +1852,8 @@ def settle_ask(
                 f"--- stop: {failed_streak} consecutive STATUS: failed;"
                 " switch method or escalate to owner instead of retrying this agent"
             )
-    result_text = inspect.print_result(name, client=client, zcode=zcode, show_unsettled=False)
+    state.write_reply_text(name, text)
+    result_text = inspect.print_result(name, transport=transport, show_unsettled=False)
     if critic_kind is not None:
         critic_block = ""
     parts.append(result_text)
@@ -1549,25 +1879,44 @@ def settle_ask(
     ):
         if block:
             parts.append(block)
+    _check_deadline(deadline)
     verify.raise_if_cancelled()
+    _check_deadline(deadline)
+    _ack_turn(name, turn, transport)
     journal.journal_ask(
         name,
         claims,
         run_dir=directory,
         run_root=environment.run_root(),
         reply=text,
-        ctx=_ctx(name, client, zcode),
+        ctx=_ctx(name, transport),
         now=datetime.fromtimestamp(gate_end).astimezone(),
         status_override=f"STATUS: {critic_kind}" if critic_kind is not None else None,
     )
+    if (
+        reply.reply_failed(result_text)
+        or critic_kind is not None
+        or check_fail
+        or outside_fail
+        or claims_fail
+        or red_fail
+        or designer_unverifiable_reason is not None
+    ):
+        final_outcome = "fail"
+    elif reply.reply_needs_decision(result_text):
+        final_outcome = "decide"
+    elif reply.reply_done(result_text):
+        final_outcome = "ok"
+    else:
+        final_outcome = "fail"
+    _report_outcome(name, final_outcome, transport, deadline=deadline)
     return Settlement("\n".join(parts), True)
 
 
 def _write_review_done(
     name: str,
     *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
+    transport: WorkerTransport,
 ) -> None:
     review_id = state.read_review_id(name)
     out_file = state.read_out(name)
@@ -1575,9 +1924,9 @@ def _write_review_done(
         return
     if Path(out_file).stat().st_size == 0:
         return
-    if not reply.reply_done(_reply_text(name, client, zcode)):
+    if not reply.reply_done(_reply_text(name, transport)):
         return
-    if _provider_error(name, client, zcode):
+    if _provider_error(name, transport):
         return
     gates.record_review_done(review_id, state.read_model(name), run_root=environment.run_root())
 
@@ -1586,23 +1935,28 @@ def finish(
     name: str,
     timeout: int,
     *,
-    client: HerdrClient,
-    zcode: ZCodeAdapter,
+    transport: WorkerTransport,
+    deadline: float | None = None,
+    turn: TurnResult | None = None,
     in_finish: bool = False,
 ) -> str:
     directory = environment.run_dir()
     verify.raise_if_cancelled()
+    effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     if in_finish:
-        return settle_ask(name, timeout, client=client, zcode=zcode).output
+        return settle_ask(
+            name, timeout, transport=transport, deadline=effective_deadline, turn=turn
+        ).output
     with settle_lock(directory, name):
         verify.raise_if_cancelled()
         if state.exists(name, "ask-end"):
-            return inspect.print_result(name, client=client, zcode=zcode)
-        result = settle_ask(name, timeout, client=client, zcode=zcode)
+            return inspect.print_result(name, transport=transport)
+        result = settle_ask(
+            name, timeout, transport=transport, deadline=effective_deadline, turn=turn
+        )
         verify.raise_if_cancelled()
         if not result.settled:
             return result.output
-        _write_review_done(name, client=client, zcode=zcode)
-        if _agent_status(name, client) != "blocked":
-            state.write_ask_end(name, int(time.time()))
+        _write_review_done(name, transport=transport)
+        state.write_ask_end(name, int(time.time()))
         return result.output

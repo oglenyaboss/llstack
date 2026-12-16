@@ -6,17 +6,20 @@ import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import hdlib.reply as reply
 import pytest
 from hdlib.errors import HdError
 
 SKILL = Path(__file__).resolve().parents[1]
-BANNER = "herdr-delegate: you are the lead; these agents are still running (name role status pane):"
+BANNER = (
+    "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):"
+)
 SHELLS = ("sh", "bash")
 SCRUBBED = (
+    "HC_TERMINAL_ID",
     "HERDR_ENV",
+    "HD_SESSION",
     "HERDR_PANE_ID",
     "HD_CONFIG",
     "HD_HARNESS",
@@ -69,31 +72,27 @@ def _copied_skill(tmp_path: Path) -> Path:
     return copy
 
 
-def _herdr_stub(directory: Path, shell_pid: int) -> Path:
-    bindir = directory / "bin"
-    bindir.mkdir(exist_ok=True)
-    script = bindir / "herdr"
-    script.write_text(
-        "#!/usr/bin/env sh\n"
-        'if [ "$1 $2" = "pane process-info" ]; then\n'
-        f'  printf \'%s\\n\' \'{{"result":{{"process_info":{{"shell_pid":{shell_pid}}}}}}}\'\n'
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return bindir
+COMPACT_TRIGGERS: tuple[dict[str, str], ...] = (
+    {"HERDR_ENV": "1"},
+    {"HC_TERMINAL_ID": "t2"},
+    {"HD_SESSION": "s1"},
+)
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-@pytest.mark.parametrize("herdr_env", [None, "0"])
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"HERDR_ENV": "0"},
+        {"HC_TERMINAL_ID": "", "HERDR_ENV": "", "HD_SESSION": ""},
+    ],
+)
 def test_compact_hook_is_silent_outside_herdr(
-    tmp_path: Path, shell: str, herdr_env: str | None
+    tmp_path: Path, shell: str, env: dict[str, str]
 ) -> None:
     marker = tmp_path / "called"
     root = _compact_tree(tmp_path, f"printf 'w1 worker idle p1\\n'\n: > '{marker}'\n")
-    env = {} if herdr_env is None else {"HERDR_ENV": herdr_env}
     result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env=env)
     assert result.returncode == 0
     assert result.stdout == ""
@@ -101,13 +100,16 @@ def test_compact_hook_is_silent_outside_herdr(
 
 
 @pytest.mark.parametrize("shell", SHELLS)
-def test_compact_hook_prints_roster_then_skill(tmp_path: Path, shell: str) -> None:
-    roster = "w1 worker idle p1 ctx= model=prov/m1"
+@pytest.mark.parametrize("trigger", COMPACT_TRIGGERS, ids=["herdr1", "herdr2", "explicit"])
+def test_compact_hook_prints_roster_then_skill(
+    tmp_path: Path, shell: str, trigger: dict[str, str]
+) -> None:
+    roster = "w1 worker idle ctx= model=prov/m1"
     root = _compact_tree(tmp_path, f"printf '%s\\n' '{roster}'\n")
     decoy = tmp_path / "decoy"
     decoy.mkdir()
     _write_script(decoy / "hd", "printf 'decoy\\n'\n")
-    env = {"HERDR_ENV": "1", "PATH": f"{decoy}:{os.environ['PATH']}"}
+    env = {**trigger, "PATH": f"{decoy}:{os.environ['PATH']}"}
     result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env=env)
     assert result.returncode == 0
     assert result.stderr == ""
@@ -117,39 +119,55 @@ def test_compact_hook_prints_roster_then_skill(tmp_path: Path, shell: str) -> No
 
 @pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("body", ["", "exit 1\n"])
-def test_compact_hook_is_silent_without_a_roster(tmp_path: Path, shell: str, body: str) -> None:
+@pytest.mark.parametrize("trigger", COMPACT_TRIGGERS, ids=["herdr1", "herdr2", "explicit"])
+def test_compact_hook_is_silent_without_a_roster(
+    tmp_path: Path, shell: str, body: str, trigger: dict[str, str]
+) -> None:
     root = _compact_tree(tmp_path, body)
-    result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env={"HERDR_ENV": "1"})
+    result = _run([shell, str(root / "on-compact.sh")], cwd=tmp_path, env=trigger)
     assert result.returncode == 0
     assert result.stdout == ""
     assert result.stderr == ""
 
 
-@pytest.mark.parametrize("name", ["hd", "zcode-hook", "zcode-launch"])
+@pytest.mark.parametrize("name", ["hd"])
 def test_entrypoints_are_executable_python_shims(name: str) -> None:
     path = SKILL / name
     assert path.read_text(encoding="utf-8").splitlines()[0] == "#!/usr/bin/env python3"
     assert os.access(path, os.X_OK)
 
 
-def test_hd_refuses_outside_herdr(tmp_path: Path) -> None:
-    result = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path)
-    assert result.returncode == 1
-    assert "not inside Herdr" in result.stderr
-    assert "Traceback" not in result.stderr
-
-
-def test_hd_refuses_a_foreign_pane(tmp_path: Path) -> None:
-    bindir = _herdr_stub(tmp_path, 1)
-    env = {
-        "HERDR_ENV": "1",
-        "HERDR_PANE_ID": "test:p0",
-        "PATH": f"{bindir}:{os.environ['PATH']}",
+def test_hd_refuses_without_a_session(tmp_path: Path) -> None:
+    merged = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HD_SESSION", "HC_TERMINAL_ID", "HERDR_PANE_ID", "HERDR_ENV")
     }
-    result = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path, env=env)
+    merged["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+    merged["HOME"] = str(tmp_path)
+    result = subprocess.run(
+        [str(SKILL / "hd"), "ls"], cwd=tmp_path, env=merged, capture_output=True, text=True
+    )
     assert result.returncode == 1
-    assert "not this process's pane" in result.stderr
+    assert "HD_SESSION=<id>" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_hd_session_origins_do_not_collide(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    base = {"XDG_CACHE_HOME": str(cache), "HOME": str(tmp_path)}
+    for label, extra, expected in (
+        ("s", {"HD_SESSION": "hc_t2"}, "s_hc_t2"),
+        ("hc", {"HC_TERMINAL_ID": "t2"}, "hc_t2"),
+        ("h1", {"HERDR_PANE_ID": "wD:p1"}, "h1_wD_p1"),
+    ):
+        result = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path, env={**base, **extra})
+        assert result.returncode == 0, (label, result.stderr)
+        assert (cache / "herdr-delegate" / "sessions" / expected).is_dir(), label
+    invalid = _run([str(SKILL / "hd"), "ls"], cwd=tmp_path, env={**base, "HD_SESSION": "a..b"})
+    assert invalid.returncode == 1
+    assert "invalid HD_SESSION" in invalid.stderr
+    assert not (cache / "herdr-delegate" / "sessions" / "s_a..b").exists()
 
 
 @pytest.mark.parametrize("mode", ["copy", "symlink"])
@@ -158,7 +176,7 @@ def test_a_copied_skill_uses_its_own_hdlib_and_roles(tmp_path: Path, mode: str) 
     sentinel = "local hdlib sentinel"
     env_source = copy / "hdlib" / "env.py"
     env_source.write_text(
-        env_source.read_text(encoding="utf-8").replace("not inside Herdr (HERDR_ENV!=1)", sentinel),
+        env_source.read_text(encoding="utf-8").replace("no hd session configured", sentinel),
         encoding="utf-8",
     )
     entry = copy
@@ -182,52 +200,16 @@ def test_a_copied_skill_uses_its_own_hdlib_and_roles(tmp_path: Path, mode: str) 
         ),
         encoding="utf-8",
     )
-    bindir = _herdr_stub(tmp_path, os.getpid())
     env = {
-        "HERDR_ENV": "1",
-        "HERDR_PANE_ID": "test:p0",
+        "HD_SESSION": "copied-test",
         "HD_CONFIG": str(config_path),
-        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "HOME": str(tmp_path),
     }
     spawn = _run([str(entry / "hd"), "spawn", "w1", "custom"], cwd=work, env=env)
     assert spawn.returncode == 1
     assert f"no role file: {copy / 'roles' / 'nosuchrole.md'}" in spawn.stderr
     assert "Traceback" not in spawn.stderr
-
-    launch = _run([str(entry / "zcode-launch")], cwd=work)
-    assert launch.returncode == 1
-    assert "zcode-launch: missing state directory" in launch.stderr
-    assert "Traceback" not in launch.stderr
-
-
-def test_zcode_hook_runs_from_a_copied_skill(tmp_path: Path) -> None:
-    copy = _copied_skill(tmp_path)
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    (state_dir / "context.md").write_text("PRIVATE CONTEXT\n", encoding="utf-8")
-    result = _run(
-        [str(copy / "zcode-hook"), str(state_dir)],
-        cwd=tmp_path,
-        input_text=json.dumps({"hookEventName": "SessionStart", "sessionId": "s1"}),
-    )
-    assert result.returncode == 0
-    payload: Any = json.loads(result.stdout)
-    assert "PRIVATE CONTEXT" in payload["hookSpecificOutput"]["additionalContext"]
-    assert "s1" in (state_dir / "events.jsonl").read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("name", "message"),
-    [
-        ("zcode-hook", "zcode-hook: invalid hook input"),
-        ("zcode-launch", "zcode-launch: missing state directory"),
-    ],
-)
-def test_zcode_entrypoints_return_failure_status(tmp_path: Path, name: str, message: str) -> None:
-    result = _run([str(SKILL / name)], cwd=tmp_path)
-    assert result.returncode == 1
-    assert message in result.stderr
-    assert "Traceback" not in result.stderr
 
 
 PI_MESSAGE = {
@@ -237,11 +219,6 @@ PI_MESSAGE = {
         "content": [{"type": "text", "text": "done"}],
         "stopReason": "stop",
     },
-}
-
-CODEX_MESSAGE = {
-    "type": "event_msg",
-    "payload": {"type": "task_complete", "last_agent_message": "done"},
 }
 
 
@@ -255,18 +232,13 @@ def test_reply_ignores_valid_non_object_session_entries() -> None:
         "true",
         "",
     ]
-    assert reply.reply_text(entries, "pi") == "done"
-    assert reply.provider_error(entries, "pi") == ""
-    codex = [json.dumps(CODEX_MESSAGE), "null", "[]", '"note"', "42", "true"]
-    assert reply.reply_text(codex, "codex") == "done"
-    assert reply.provider_error(codex, "codex") == ""
+    assert reply.reply_text(entries) == "done"
+    assert reply.provider_error(entries) == ""
 
 
 def test_reply_rejects_malformed_session_entries() -> None:
     for entries in (['{"broken"'], [json.dumps(PI_MESSAGE), "{broken"]):
         with pytest.raises(HdError, match="invalid session entry"):
-            reply.reply_text(entries, "pi")
+            reply.reply_text(entries)
         with pytest.raises(HdError, match="invalid session entry"):
-            reply.provider_error(entries, "pi")
-    with pytest.raises(HdError, match="invalid session entry"):
-        reply.reply_text(["not json"], "codex")
+            reply.provider_error(entries)

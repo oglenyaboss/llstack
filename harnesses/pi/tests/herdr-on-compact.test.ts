@@ -9,7 +9,7 @@ type Ctx = Record<string, unknown>;
 type Handler = (event: Event, ctx: Ctx) => unknown;
 
 const SKILL = "# Herdr delegate\nUse hd to brief workers.";
-const ROSTER = "w1 worker busy w1:p2";
+const ROSTER = "w1 worker working ctx=12k model=prov/m1";
 
 function createApi() {
 	const handlers = new Map<string, Handler[]>();
@@ -54,20 +54,61 @@ function readEntry(path: string) {
 	};
 }
 
+const SESSION_ENV_VARS = ["HC_TERMINAL_ID", "HERDR_ENV", "HD_SESSION"] as const;
+
+function scrubbedEnv(overrides?: Record<string, string | undefined>): Record<string, string | undefined> {
+	const env: Record<string, string | undefined> = {};
+	for (const name of SESSION_ENV_VARS) {
+		if (overrides && name in overrides) env[name] = overrides[name] ?? "";
+	}
+	return env;
+}
+
 function install(deps: Record<string, unknown>) {
 	const api = createApi();
+	const requested = deps.env as Record<string, string | undefined> | undefined;
+	const env = requested ? scrubbedEnv(requested) : { HERDR_ENV: "1" };
 	createHerdrOnCompactExtension({
-		env: { HERDR_ENV: "1" },
 		readSkill: () => SKILL,
+		getGitBranch: () => "",
 		...deps,
+		env,
 	})(api as never);
 	return api;
 }
 
 describe("herdr-on-compact", () => {
-	test("R1 HERDR_ENV off sends nothing even with a live roster", () => {
-		const api = install({ env: { HERDR_ENV: "" }, runHdLs: () => ROSTER });
+	test("R1 all three session env vars unset or empty sends nothing even with a live roster", () => {
+		for (const env of [{}, { HC_TERMINAL_ID: "", HERDR_ENV: "", HD_SESSION: "" }]) {
+			const api = install({ env, runHdLs: () => ROSTER });
+			api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")]));
+			expect(api.sent.length).toBe(0);
+		}
+	});
+
+	test("R1 HC_TERMINAL_ID with an active roster injects the roster and SKILL.md", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(1);
+		expect(api.sent[0]?.message).toEqual({
+			customType: "herdr-on-compact",
+			display: false,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`,
+		});
+	});
+
+	test("R1 HD_SESSION with idle-lead history and an empty roster injects SKILL.md", () => {
+		const api = install({ env: { HD_SESSION: "s1" }, runHdLs: () => "" });
 		api.emit("session_compact", {}, makeCtx([readEntry("/home/u/.agents/skills/herdr-delegate/SKILL.md")]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running).")).toBe(true);
+		expect(content.endsWith(SKILL)).toBe(true);
+	});
+
+	test("R1 HC_TERMINAL_ID with an empty roster and no lead history sends nothing", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => "" });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
 		expect(api.sent.length).toBe(0);
 	});
 
@@ -75,6 +116,15 @@ describe("herdr-on-compact", () => {
 		const api = install({ runHdLs: () => "" });
 		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
 		expect(api.sent.length).toBe(0);
+	});
+
+	test("R1 HC_TERMINAL_ID also activates the context handler", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER });
+		const ctx = makeCtx([{ id: "chc", type: "compaction", summary: "s", firstKeptEntryId: "m1" }]);
+		const messages = [{ role: "compactionSummary", summary: "s", timestamp: 1 }, { role: "user", content: "hi" }];
+		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
+		expect(String(patched.messages[1]?.content)).toContain(ROSTER);
 	});
 
 	test("R2 active roster injects roster header, hd ls output and SKILL.md", () => {
@@ -85,7 +135,7 @@ describe("herdr-on-compact", () => {
 		expect(api.sent[0]?.message).toEqual({
 			customType: "herdr-on-compact",
 			display: false,
-			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`,
 		});
 	});
 
@@ -95,6 +145,41 @@ describe("herdr-on-compact", () => {
 		expect(api.sent.length).toBe(1);
 		const content = api.sent[0]?.message.content as string;
 		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:\n\n")).toBe(true);
+		expect(content.endsWith(SKILL)).toBe(true);
+	});
+
+	test("R1 non-empty git branch is injected before the skill block", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER, getGitBranch: () => "feat/demo" });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).toContain("Branch: feat/demo");
+		expect(content.indexOf("Branch: feat/demo")).toBeLessThan(content.indexOf(`\n\n${SKILL}`));
+		expect(content).toBe(`herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\nBranch: feat/demo\n\n${SKILL}`);
+	});
+
+	test("R1 empty git branch preserves the legacy format without a Branch line", () => {
+		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER, getGitBranch: () => "" });
+		api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).not.toContain("Branch:");
+		expect(content).toBe(`herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`);
+	});
+
+	test("R1 throwing getGitBranch falls back to roster and skill without throwing", () => {
+		const api = install({
+			env: { HC_TERMINAL_ID: "t2" },
+			runHdLs: () => ROSTER,
+			getGitBranch: () => {
+				throw new Error("git failed");
+			},
+		});
+		expect(() => api.emit("session_compact", {}, makeCtx([readEntry("src/app.ts")]))).not.toThrow();
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).not.toContain("Branch:");
+		expect(content).toContain(ROSTER);
 		expect(content.endsWith(SKILL)).toBe(true);
 	});
 
@@ -121,7 +206,7 @@ describe("herdr-on-compact", () => {
 			type: "custom_message",
 			customType: "herdr-on-compact",
 			display: false,
-			content: `herdr-delegate: you are the lead; these agents are still running (name role status pane):\n${ROSTER}\n\n${SKILL}`,
+			content: `herdr-delegate: you are the lead; these agents are still running (name role status ctx model):\n${ROSTER}\n\n${SKILL}`,
 		});
 	});
 

@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
-from . import config, herdr, state
+from . import config, gitops, state
 from .errors import HdError
 from .locks import REVIEW_TIMEOUT_S, review_lock
 
 Alive = Callable[[str], bool]
+ReviewAlive = Callable[[Path, str], bool]
 TreeRoot = Callable[[Union[str, Path]], Path]
 
 
@@ -43,7 +44,7 @@ def check_tree_exclusivity(
     run_dir: str | Path,
     alive: Alive,
     cwd: str | Path | None = None,
-    tree_root: TreeRoot = herdr.tree_root,
+    tree_root: TreeRoot = gitops.tree_root,
     status: Callable[[str], str] | None = None,
 ) -> str | None:
     directory = Path(run_dir)
@@ -102,7 +103,7 @@ def run_concurrent(
     run_dir: str | Path,
     alive: Alive,
     cwd: str | Path | None = None,
-    tree_root: TreeRoot = herdr.tree_root,
+    tree_root: TreeRoot = gitops.tree_root,
 ) -> list[str]:
     directory = Path(run_dir)
     marker = directory / f"{name}.concurrent"
@@ -191,7 +192,7 @@ def check_review_gate(
     raw_model: str,
     *,
     run_root: str | Path,
-    alive: Alive,
+    alive: ReviewAlive,
 ) -> str | None:
     directory = Path(run_root)
     model = state.normalize_model(raw_model)
@@ -207,7 +208,6 @@ def check_review_gate(
         previous_name = _field(record, "name")
         if _read(previous_rd / f"{previous_name}.slot") == "skeptic":
             continue
-        previous_target = _field(record, "target")
         done_model = _done_model(directory, review_id)
         if done_model is not None:
             previous_model = done_model
@@ -216,7 +216,7 @@ def check_review_gate(
             active = (
                 active_id == review_id
                 and not (previous_rd / f"{previous_name}.ask-end").exists()
-                and alive(previous_target)
+                and alive(previous_rd, previous_name)
             )
             if not active:
                 continue
@@ -278,7 +278,7 @@ def record_review_ask(
             head=head,
             model=state.normalize_model(raw_model),
             name=name,
-            target=target if target is not None else state.agent_target(name),
+            target=target if target is not None else name,
         )
         with (directory / "reviews.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(record.as_line() + "\n")

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const CUSTOM_TYPE = "herdr-on-compact";
-const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status pane):";
+const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):";
 const IDLE_HEADER = "herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:";
 const SKILL_USER_BLOCK = /^<skill name="herdr-delegate"(?:\s|>)/;
 const SKILL_READ_PATH = /(?:^|[/\\])herdr-delegate[/\\]SKILL\.md$/;
@@ -17,6 +17,7 @@ export interface HerdrOnCompactDeps {
 	skillDir?: string | null;
 	runHdLs?: (skillDir: string) => string;
 	readSkill?: (skillDir: string) => string;
+	getGitBranch?: (cwd: string) => string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -405,6 +406,20 @@ function defaultRunHdLs(skillDir: string): string {
 	}
 }
 
+function defaultGetGitBranch(cwd: string): string {
+	try {
+		const output = execFileSync("git", ["branch", "--show-current"], {
+			cwd,
+			timeout: 1000,
+			stdio: ["ignore", "pipe", "ignore"],
+			encoding: "utf8",
+		});
+		return typeof output === "string" ? output.trim() : String(output ?? "").trim();
+	} catch {
+		return "";
+	}
+}
+
 function defaultReadSkill(skillDir: string): string {
 	try {
 		return readFileSync(join(skillDir, "SKILL.md"), "utf8");
@@ -463,6 +478,10 @@ function isHerdrContextMessage(value: unknown): boolean {
 	);
 }
 
+function isHerdrSession(env: Record<string, string | undefined>): boolean {
+	return Boolean(env.HC_TERMINAL_ID) || env.HERDR_ENV === "1" || Boolean(env.HD_SESSION);
+}
+
 export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 	return (pi: ExtensionAPI): void => {
 		const boundaryContent = new Map<string, string | null>();
@@ -471,14 +490,16 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 		const buildContent = (ctx: ExtensionContext): string | null => {
 			try {
 				const env = deps.env ?? process.env;
-				if (env.HERDR_ENV !== "1") return null;
+				if (!isHerdrSession(env)) return null;
 				const skillDir = deps.skillDir !== undefined ? deps.skillDir : findSkillDir();
 				if (!skillDir || skillDir.trim() === "") return null;
 				const roster = safely(() => (deps.runHdLs ?? defaultRunHdLs)(skillDir), "").trim();
 				if (!roster && !isLeadSession(getSessionEntries(ctx))) return null;
 				const skill = safely(() => (deps.readSkill ?? defaultReadSkill)(skillDir), "");
-				if (!skill.trim()) return roster ? `${ROSTER_HEADER}\n${roster}` : null;
-				return roster ? `${ROSTER_HEADER}\n${roster}\n\n${skill}` : `${IDLE_HEADER}\n\n${skill}`;
+				const branch = safely(() => (deps.getGitBranch ?? defaultGetGitBranch)(ctx.cwd ?? process.cwd()), "").trim();
+				const branchLine = branch ? `\nBranch: ${branch}` : "";
+				if (!skill.trim()) return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}` : null;
+				return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}\n\n${skill}` : `${IDLE_HEADER}${branchLine}\n\n${skill}`;
 			} catch {
 				return null;
 			}
@@ -521,7 +542,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 		pi.on("context", (event, ctx) => {
 			try {
 				const env = deps.env ?? process.env;
-				if (env.HERDR_ENV !== "1") return;
+				if (!isHerdrSession(env)) return;
 				const messages = Array.isArray(event.messages) ? event.messages : [];
 				let compIdx = -1;
 				for (let i = messages.length - 1; i >= 0; i--) {

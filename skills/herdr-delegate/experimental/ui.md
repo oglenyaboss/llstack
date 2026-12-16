@@ -12,11 +12,11 @@ When shared primitives do not exist yet (or for non-app artifacts such as emails
 
 ## Track 1 — uncertain IA: `designer` (proposal-only)
 
-For a new or redesigned screen where layout and interaction are not settled, spawn the experimental pi-only non-builtin `designer` slot (explicit strong `<model>`, `"fallback": []`; see [../SKILL.md](../SKILL.md#configuration)) in a dedicated non-primary git worktree (`hd wt create <name>` or `git worktree add <dir>`).
+For a new or redesigned screen where layout and interaction are not settled, spawn the experimental pi-only non-builtin `designer` slot (explicit strong `<model>`, `"fallback": []`; see [../SKILL.md](../SKILL.md#configuration)) in a dedicated non-primary git worktree (`hd wt create <name>` or `git worktree add <dir>`). Worktree exclusivity is enforced within the calling lead's session-scoped run directory.
+
+Before the first `designer` run on an unsettled screen, align a 5-line text IA outline with the owner (screen hierarchy, required entities/actions, and shared-layout invariants) and include it in the Design Brief so visual exploration stays within the agreed structure.
 
 Send a **Design Brief** containing:
-
-Worktree exclusivity is enforced within the calling lead pane's run directory.
 
 - the operator story and the primary decision the screen supports;
 - real, sanitized fixtures (representative records, longest names, empty/error states);
@@ -35,10 +35,8 @@ When layout and interaction are already settled, use a named strong `ui-worker` 
 
 ## `DESIGN.md` contract (Operate)
 
-Keep one concise brownfield `DESIGN.md` that points at the existing tokens and primitives instead of copying token values into tickets:
+Keep one concise brownfield `DESIGN.md` that points at the existing tokens and primitives instead of copying token values into tickets. `DESIGN.md` records whichever project-specific visual rules exist (tokens, typography/`tabular-nums`, density, primitive pointers, binding Do's/Don'ts) and leaves open visual choices to the designer's judgment:
 
-- **Surface ladder:** page / section / card hierarchy and what sits on each level.
-- **1 accent:** exactly one accent color, reserved for the primary action or signal; everything else neutral.
 - **Type scale + `tabular-nums`:** the type scale in use, with `tabular-nums` for every numeric column, count, price, and timestamp.
 - **Density:** the spacing/density scale and the target desktop viewport.
 - **Primitive inventory:** path:line pointers to the canonical primitives and tokens to reuse, never restated values.

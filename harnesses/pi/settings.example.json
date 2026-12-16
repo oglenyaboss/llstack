@@ -44,6 +44,9 @@
       },
       "openai-codex/gpt-6.1-terra": {
         "reserveTokens": 240000
+      },
+      "openai-codex/gpt-6.3-astra": {
+        "reserveTokens": 16384
       }
     }
   }

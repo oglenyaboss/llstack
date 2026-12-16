@@ -13,19 +13,6 @@ import pytest
 from conftest import HdEnv
 
 
-def test_fake_named_agent_tracks_closed_pane(hd_env: HdEnv) -> None:
-    started = hd_env.herdr("agent", "start", "worker", "--pane", "p42", "--kind", "pi")
-    assert started.returncode == 0, started.stderr
-    result = hd_env.herdr("agent", "get", "worker")
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["result"]["agent"]["pane_id"] == "p42"
-    closed = hd_env.herdr("pane", "close", "p42")
-    assert closed.returncode == 0, closed.stderr
-    result = hd_env.herdr("agent", "get", "worker")
-    assert result.returncode == 1
-    assert json.loads(result.stderr)["error"]["code"] == "agent_not_found"
-
-
 def test_create_default_worktree(hd_env: HdEnv) -> None:
     result = hd_env.hd("wt", "create", "feat-a")
     expected = hd_env.home / ".herdr" / "worktrees" / hd_env.repo.name / "feat-a"
@@ -45,10 +32,9 @@ def test_spawn_named_worktree_after_move(hd_env: HdEnv) -> None:
     spawned = hd_env.hd("spawn", "w1", "worker", "--wt", "feat-a")
     assert spawned.returncode == 0, spawned.output
     assert f"cwd={moved}" in spawned.output
-    call = hd_env.calls_matching("tab", "create")[-1]
-    values = [call[i + 1] for i, value in enumerate(call) if value == "--env"]
-    assert f"HD_WORKTREE_PATH={moved}" in values
-    assert "HD_WORKTREE_BRANCH=feat-a" in values
+    recorded = json.loads((hd_env.agent_dir("w1") / "env.json").read_text(encoding="utf-8"))
+    assert recorded["HD_WORKTREE_PATH"] == str(moved)
+    assert recorded["HD_WORKTREE_BRANCH"] == "feat-a"
     assert hd_env.hd("spawn", "w2", "worker", "--wt", "feat-a", "--cwd", "/tmp").returncode == 1
     assert hd_env.hd("spawn", "w3", "worker", "--wt", "missing").returncode == 1
     failed = hd_env.hd("wt", "create", "failed-wt")
@@ -75,15 +61,12 @@ def test_spawn_reused_previous_worktree_path(hd_env: HdEnv, mode: str) -> None:
     assert registry(hd_env, "feat-b")["slot"] == 2
     spawned = hd_env.hd("spawn", "w1", "worker", mode, "feat-b" if mode == "--wt" else str(old))
     assert spawned.returncode == 0, spawned.output
-    call = hd_env.calls_matching("tab", "create")[-1]
-    values = [call[i + 1] for i, value in enumerate(call) if value == "--env"]
-    assert set(values) >= {
-        f"HD_MAIN_ROOT={hd_env.repo.resolve()}",
-        f"HD_WORKTREE_PATH={old}",
-        "HD_WORKTREE_NAME=feat-b",
-        "HD_WORKTREE_BRANCH=feat-b",
-        "HD_WORKTREE_SLOT=2",
-    }
+    recorded = json.loads((hd_env.agent_dir("w1") / "env.json").read_text(encoding="utf-8"))
+    assert recorded["HD_MAIN_ROOT"] == str(hd_env.repo.resolve())
+    assert recorded["HD_WORKTREE_PATH"] == str(old)
+    assert recorded["HD_WORKTREE_NAME"] == "feat-b"
+    assert recorded["HD_WORKTREE_BRANCH"] == "feat-b"
+    assert recorded["HD_WORKTREE_SLOT"] == "2"
 
 
 def test_cwd_unmarked_current_path_refuses_spawn(hd_env: HdEnv) -> None:
@@ -353,10 +336,22 @@ def test_nested_repo_spawn_placement_blocks_remove(hd_env: HdEnv) -> None:
     root = Path(created.output.strip())
     assert hd_env.git("init", "nested", cwd=root).returncode == 0
     entered, gate = hd_env.root / "entered", hd_env.root / "gate"
-    hd_env.write_hook(
-        "on-tab-create", f'touch "{entered}"\nwhile [ ! -e "{gate}" ]; do sleep 0.02; done\n'
+    shim = hd_env.root / "pi-shim"
+    shim.mkdir()
+    fake_pi = Path(__file__).resolve().parent / "pyfake" / "pi"
+    (shim / "pi").write_text(
+        f'#!/bin/sh\ncase "$*" in *--list-models*) touch "{entered}"; '
+        f'while [ ! -e "{gate}" ]; do sleep 0.02; done;; esac\nexec "{fake_pi}" "$@"\n'
     )
-    process = hd_env.popen("spawn", "w1", "worker", "--cwd", str(root / "nested"))
+    (shim / "pi").chmod(0o755)
+    process = hd_env.popen(
+        "spawn",
+        "w1",
+        "worker",
+        "--cwd",
+        str(root / "nested"),
+        env={"PATH": str(shim) + os.pathsep + hd_env.env["PATH"]},
+    )
     try:
         wait_for_file(entered)
         refused = hd_env.hd("wt", "rm", "feat-a", "--force")
@@ -365,15 +360,12 @@ def test_nested_repo_spawn_placement_blocks_remove(hd_env: HdEnv) -> None:
         gate.touch()
     result = hd_env.collected(process)
     assert result.returncode == 0, result.output
-    call = hd_env.calls_matching("tab", "create")[-1]
-    values = [call[i + 1] for i, value in enumerate(call) if value == "--env"]
-    assert set(values) >= {
-        f"HD_MAIN_ROOT={hd_env.repo.resolve()}",
-        f"HD_WORKTREE_PATH={root}",
-        "HD_WORKTREE_NAME=feat-a",
-        "HD_WORKTREE_BRANCH=feat-a",
-        "HD_WORKTREE_SLOT=1",
-    }
+    recorded = json.loads((hd_env.agent_dir("w1") / "env.json").read_text(encoding="utf-8"))
+    assert recorded["HD_MAIN_ROOT"] == str(hd_env.repo.resolve())
+    assert recorded["HD_WORKTREE_PATH"] == str(root)
+    assert recorded["HD_WORKTREE_NAME"] == "feat-a"
+    assert recorded["HD_WORKTREE_BRANCH"] == "feat-a"
+    assert recorded["HD_WORKTREE_SLOT"] == "1"
 
 
 def test_named_nested_worktree_locks_outer(hd_env: HdEnv) -> None:
@@ -418,10 +410,22 @@ def test_spawn_placement_blocks_remove(hd_env: HdEnv) -> None:
     a = hd_env.hd("wt", "create", "feat-a")
     assert a.returncode == 0, a.output
     entered, gate = hd_env.root / "entered", hd_env.root / "gate"
-    hd_env.write_hook(
-        "on-tab-create", f'touch "{entered}"\nwhile [ ! -e "{gate}" ]; do sleep 0.02; done\n'
+    shim = hd_env.root / "pi-shim"
+    shim.mkdir()
+    fake_pi = Path(__file__).resolve().parent / "pyfake" / "pi"
+    (shim / "pi").write_text(
+        f'#!/bin/sh\ncase "$*" in *--list-models*) touch "{entered}"; '
+        f'while [ ! -e "{gate}" ]; do sleep 0.02; done;; esac\nexec "{fake_pi}" "$@"\n'
     )
-    process = hd_env.popen("spawn", "w1", "worker", "--cwd", a.output.strip())
+    (shim / "pi").chmod(0o755)
+    process = hd_env.popen(
+        "spawn",
+        "w1",
+        "worker",
+        "--cwd",
+        a.output.strip(),
+        env={"PATH": str(shim) + os.pathsep + hd_env.env["PATH"]},
+    )
     try:
         wait_for_file(entered)
         refused = hd_env.hd("wt", "rm", "feat-a", "--force")
@@ -445,16 +449,27 @@ def test_fallback_handoff_blocks_remove(hd_env: HdEnv) -> None:
     assert a.returncode == 0, a.output
     assert hd_env.hd("spawn", "w1", "worker", "--cwd", a.output.strip()).returncode == 0
     hd_env.hook(
-        "on-prompt",
-        "target, session, attempt = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+        "on-rpc-prompt",
+        ""
         "if attempt <= 2:\n    turn(session, 'partial', 'error', 'overloaded')\n"
         "else:\n    turn(session, 'STATUS: done')\n",
     )
     entered, gate = hd_env.root / "entered", hd_env.root / "gate"
-    hd_env.write_hook(
-        "on-pane-close", f'touch "{entered}"\nwhile [ ! -e "{gate}" ]; do sleep 0.02; done\n'
+    shim = hd_env.root / "pi-shim"
+    shim.mkdir()
+    fake_pi = Path(__file__).resolve().parent / "pyfake" / "pi"
+    counter = hd_env.root / "pi-calls.count"
+    (shim / "pi").write_text(
+        "#!/bin/sh\n"
+        f'case "$*" in *--list-models*) echo x >> "{counter}"; '
+        f'n=$(wc -l < "{counter}"); if [ "$n" -ge 1 ]; then touch "{entered}"; '
+        f'while [ ! -e "{gate}" ]; do sleep 0.02; done; fi;; esac\n'
+        f'exec "{fake_pi}" "$@"\n'
     )
-    process = hd_env.popen("ask", "w1", "Do the work.")
+    (shim / "pi").chmod(0o755)
+    process = hd_env.popen(
+        "ask", "w1", "Do the work.", env={"PATH": str(shim) + os.pathsep + hd_env.env["PATH"]}
+    )
     try:
         wait_for_file(entered)
         refused = hd_env.hd("wt", "rm", "feat-a", "--force")
@@ -476,26 +491,18 @@ def test_cross_lead_and_transport_failure(hd_env: HdEnv) -> None:
     assert listed.returncode == 0 and "w1" in listed.output
     refused = hd_env.hd("wt", "rm", "feat-a", "--force", env=lead_b)
     assert refused.returncode == 1 and "w1" in refused.output
-    other = {**lead_b, "HERDR_SESSION": "different"}
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force", env=other)
+    # Corrupt the holder socket path: probe can no longer verify the worker
+    # and reports "unknown", which must fail closed even under --force.
+    meta_path = hd_env.run_dir / "w1.meta.json"
+    original_meta = meta_path.read_bytes()
+    meta = json.loads(original_meta)
+    meta["sock_path"] = "/tmp/bogus-hd.sock"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    refused = hd_env.hd("wt", "rm", "feat-a", "--force", env=lead_b)
     assert refused.returncode == 1 and "unknown" in refused.output
-    shim = hd_env.root / "probe-bin"
-    shim.mkdir()
-    fake = Path(hd_env.env["PATH"].split(os.pathsep)[0]) / "herdr"
-    script = shim / "herdr"
-    script.write_text(
-        f'#!/bin/sh\nif [ "$1 $2" = "pane get" ]; then echo bad >&2; exit 1; fi\n'
-        f'exec "{fake}" "$@"\n'
-    )
-    script.chmod(0o755)
-    broken = {**lead_b, "PATH": str(shim) + os.pathsep + hd_env.env["PATH"]}
+    meta_path.write_bytes(original_meta)
     assert hd_env.hd("stop", "w1").returncode == 0
-    before = registry(hd_env, "feat-a")
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force", env=broken)
-    assert refused.returncode == 1 and "unknown" in refused.output
-    assert registry(hd_env, "feat-a") == before and path.is_dir()
-    result = hd_env.hd("wt", "rm", "feat-a", env=lead_b)
-    assert result.returncode == 0, result.output
+    assert hd_env.hd("wt", "rm", "feat-a").returncode == 0
 
 
 def test_branch_checked_out_elsewhere_and_switch(hd_env: HdEnv) -> None:
@@ -529,28 +536,40 @@ def test_cli_usage_and_collisions(hd_env: HdEnv) -> None:
     assert registry(hd_env, "feat-a") == before
 
 
-def test_failed_start_and_resume_keep_pane_visible(hd_env: HdEnv) -> None:
+def _fail_list_models_shim(hd_env: HdEnv) -> Path:
+    shim = hd_env.root / "fail-pi-bin"
+    shim.mkdir(exist_ok=True)
+    fake_pi = Path(__file__).resolve().parent / "pyfake" / "pi"
+    (shim / "pi").write_text(
+        f'#!/bin/sh\ncase "$*" in *--list-models*) exit 1;; esac\nexec "{fake_pi}" "$@"\n'
+    )
+    (shim / "pi").chmod(0o755)
+    return shim
+
+
+def test_failed_start_and_resume_keep_state(hd_env: HdEnv) -> None:
     a = hd_env.hd("wt", "create", "feat-a")
     assert a.returncode == 0, a.output
-    hd_env.write_hook("on-agent-start", "exit 1\n")
-    failed = hd_env.hd("spawn", "w1", "worker", "--cwd", a.output.strip())
+    shim = _fail_list_models_shim(hd_env)
+    failed = hd_env.hd(
+        "spawn",
+        "w1",
+        "worker",
+        "--cwd",
+        a.output.strip(),
+        env={"PATH": str(shim) + os.pathsep + hd_env.env["PATH"]},
+    )
     assert failed.returncode == 1
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force")
-    assert refused.returncode == 1 and "w1" in refused.output
-    pane = hd_env.run_entry("pane").read_text().strip()
-    assert hd_env.herdr("pane", "close", pane).returncode == 0
-    (hd_env.fake / "on-agent-start").unlink()
+    assert not hd_env.has_state("w1.role")
     assert hd_env.hd("spawn", "w1", "worker", "--cwd", a.output.strip()).returncode == 0
     assert hd_env.hd("stop", "w1").returncode == 0
     role = hd_env.run_entry("role").read_bytes()
     session = hd_env.run_entry("session").read_bytes()
-    hd_env.write_hook("on-agent-start", "exit 1\n")
-    resumed = hd_env.hd("resume", "w1")
+    resumed = hd_env.hd("resume", "w1", env={"PATH": str(shim) + os.pathsep + hd_env.env["PATH"]})
     assert resumed.returncode == 1
     assert hd_env.run_entry("role").read_bytes() == role
     assert hd_env.run_entry("session").read_bytes() == session
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force")
-    assert refused.returncode == 1 and "w1" in refused.output
+    assert hd_env.hd("wt", "rm", "feat-a").returncode == 0
 
 
 def test_replacement_same_path_is_not_adopted(hd_env: HdEnv) -> None:
@@ -599,17 +618,25 @@ def test_moved_agent_cwd_and_symlink_are_protected(hd_env: HdEnv) -> None:
     assert hd_env.hd("wt", "rm", "feat-a").returncode == 0
 
 
-def test_replacing_failed_start_keeps_original_pane_visible(hd_env: HdEnv) -> None:
+def test_replacing_failed_start_does_not_block_original_worktree(hd_env: HdEnv) -> None:
     a = hd_env.hd("wt", "create", "feat-a")
     b = hd_env.hd("wt", "create", "feat-b")
     assert a.returncode == b.returncode == 0
-    hd_env.write_hook("on-agent-start", "exit 1\n")
-    assert hd_env.hd("spawn", "w1", "worker", "--cwd", a.output.strip()).returncode == 1
-    (hd_env.fake / "on-agent-start").unlink()
+    shim = _fail_list_models_shim(hd_env)
+    failed = hd_env.hd(
+        "spawn",
+        "w1",
+        "worker",
+        "--cwd",
+        a.output.strip(),
+        env={"PATH": str(shim) + os.pathsep + hd_env.env["PATH"]},
+    )
+    assert failed.returncode == 1
     started = hd_env.hd("spawn", "w1", "worker", "--cwd", b.output.strip())
     assert started.returncode == 0, started.output
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force")
-    assert refused.returncode == 1 and "w1" in refused.output
+    assert hd_env.hd("stop", "w1").returncode == 0
+    assert hd_env.hd("wt", "rm", "feat-a").returncode == 0
+    assert hd_env.hd("wt", "rm", "feat-b").returncode == 0
 
 
 def test_failed_git_add_cleans_provisional_entry(hd_env: HdEnv) -> None:
@@ -621,21 +648,6 @@ def test_failed_git_add_cleans_provisional_entry(hd_env: HdEnv) -> None:
     created = hd_env.hd("wt", "create", "feat-b")
     assert created.returncode == 0, created.output
     assert registry(hd_env, "feat-b")["slot"] == 1
-
-
-def test_zcode_live_pane_blocks_removal(hd_env: HdEnv) -> None:
-    from test_e2e_zcode import zcode_setup
-
-    zcode_setup(hd_env)
-    a = hd_env.hd("wt", "create", "feat-a")
-    assert a.returncode == 0, a.output
-    spawned = hd_env.hd("spawn", "w1", "worker", "--cwd", a.output.strip())
-    assert spawned.returncode == 0, spawned.output
-    refused = hd_env.hd("wt", "rm", "feat-a", "--force")
-    assert refused.returncode == 1 and "w1" in refused.output
-    assert hd_env.hd("stop", "w1").returncode == 0
-    removed = hd_env.hd("wt", "rm", "feat-a")
-    assert removed.returncode == 0, removed.output
 
 
 def test_setup_hook_env_and_clean_stdout(hd_env: HdEnv) -> None:
@@ -956,3 +968,24 @@ def test_teardown_uses_current_branch(hd_env: HdEnv) -> None:
     result = hd_env.hd("wt", "rm", "feat-a")
     assert result.returncode == 0, result.output
     assert marker.read_text().strip() == "other"
+
+
+def test_wt_commands_reject_invalid_session_without_mutating(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a", env={"HD_SESSION": "a..b"})
+    assert created.returncode == 1
+    assert "invalid HD_SESSION" in created.output
+    assert not (hd_env.repo / ".git" / "hd-wt" / "feat-a.json").exists()
+    removed = hd_env.hd("wt", "rm", "feat-a", env={"HD_SESSION": "../bad"})
+    assert removed.returncode == 1
+    assert "invalid HD_SESSION" in removed.output
+
+
+def test_wt_commands_require_a_session_selector(hd_env: HdEnv) -> None:
+    env = {"HD_SESSION": None, "HC_TERMINAL_ID": None, "HERDR_PANE_ID": None}
+    created = hd_env.hd("wt", "create", "feat-a", env=env)
+    assert created.returncode == 1
+    assert "HD_SESSION=<id>" in created.output
+    assert not (hd_env.repo / ".git" / "hd-wt" / "feat-a.json").exists()
+    listed = hd_env.hd("wt", "ls", env=env)
+    assert listed.returncode == 1
+    assert "HD_SESSION=<id>" in listed.output

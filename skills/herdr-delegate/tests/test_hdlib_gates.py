@@ -156,7 +156,7 @@ def test_pi_jsonl_preserves_unicode_separator_before_and_after_mark(tmp_path: Pa
     assert reply.reply_text(reply.new_entries(session, reply.read_mark_file(mark))) == "Current"
 
 
-def test_reply_text_pi_and_codex(tmp_path: Path) -> None:
+def test_reply_text_pi(tmp_path: Path) -> None:
     pi = [
         json.dumps(
             {
@@ -187,25 +187,9 @@ def test_reply_text_pi_and_codex(tmp_path: Path) -> None:
         ),
     ]
     assert reply.reply_text(pi) == "line1\nline2"
-    codex = [
-        json.dumps(
-            {
-                "type": "event_msg",
-                "payload": {"type": "task_complete", "last_agent_message": "first"},
-            }
-        ),
-        json.dumps(
-            {
-                "type": "event_msg",
-                "payload": {"type": "task_complete", "last_agent_message": "second"},
-            }
-        ),
-    ]
-    assert reply.reply_text(codex, "codex") == "second"
-    assert reply.reply_text(pi, "zcode", zcode_reply_fn=lambda entries: f"{len(entries)}") == "3"
 
 
-def test_provider_error_pi_and_codex() -> None:
+def test_provider_error_pi() -> None:
     pi = [
         json.dumps(
             {
@@ -223,14 +207,7 @@ def test_provider_error_pi_and_codex() -> None:
         json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "error"}})
     ]
     assert reply.provider_error(without_message) == "unknown error"
-    assert reply.provider_error([pi[0]].copy(), "pi") == "boom"
-    codex = [
-        json.dumps({"type": "event_msg", "payload": {"type": "error", "message": "rate"}}),
-        json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}),
-    ]
-    assert reply.provider_error(codex, "codex") == ""
-    assert reply.provider_error(codex[:1], "codex") == "rate"
-    assert reply.provider_error([], "zcode", zcode_error_fn=lambda entries: "zboom") == "zboom"
+    assert reply.provider_error([pi[0]].copy()) == "boom"
 
 
 def test_provider_errors_collects_recoverable_errors_in_order() -> None:
@@ -251,18 +228,11 @@ def test_provider_errors_collects_recoverable_errors_in_order() -> None:
             },
         },
     ]
-    assert reply.provider_errors(pi, "pi") == ["overloaded"]
-    assert reply.provider_error(pi, "pi") == ""
+    assert reply.provider_errors(pi) == ["overloaded"]
+    assert reply.provider_error(pi) == ""
     without_message = [{"type": "message", "message": {"role": "assistant", "stopReason": "error"}}]
-    assert reply.provider_errors(without_message, "pi") == ["unknown error"]
-    codex = [
-        {"type": "event_msg", "payload": {"type": "error", "message": "rate limit"}},
-        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "ok"}},
-    ]
-    assert reply.provider_errors(codex, "codex") == ["rate limit"]
-    assert reply.provider_error(codex, "codex") == ""
-    assert reply.provider_errors([], "zcode", zcode_error_fn=lambda e: "zboom") == ["zboom"]
-    assert reply.provider_errors([], "zcode") == []
+    assert reply.provider_errors(without_message) == ["unknown error"]
+    assert reply.provider_errors([]) == []
 
 
 def test_sanitize_provider_error_redacts_credentials() -> None:
@@ -315,16 +285,6 @@ def test_reply_ts_reads_session_completion_timestamps() -> None:
         },
     ]
     assert reply.reply_ts(pi) == 106
-    codex = [
-        {
-            "type": "event_msg",
-            "timestamp": "2026-01-01T00:01:47Z",
-            "payload": {"type": "task_complete", "last_agent_message": "done"},
-        }
-    ]
-    assert reply.reply_ts(codex, "codex") == int(
-        datetime(2026, 1, 1, 0, 1, 47, tzinfo=timezone.utc).timestamp()
-    )
     numeric_ms = [
         {
             "type": "message",
@@ -1279,7 +1239,7 @@ def test_review_gate_atomic_publication_and_cross_run_dir_block(tmp_path: Path) 
         "a" * 40,
         "prov/m1",
         run_root=run_root,
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
     assert error == (
         "cannot ask reviewer rva: model prov/m1 already reviewed /repo at aaaaaaaa (by rva)"
@@ -1294,7 +1254,7 @@ def test_review_gate_rounds(tmp_path: Path) -> None:
     second.mkdir(parents=True)
     _record_review_ask(run_root, first, head="a" * 40, model="prov/m1")
     _record_review_ask(run_root, second, head="b" * 40, model="prov/m2")
-    alive = lambda target: True  # noqa: E731
+    alive = lambda _rd, _name: True  # noqa: E731
     error = gates.check_review_gate(
         "rva", "/repo", "main", "c" * 40, "prov/m3", run_root=run_root, alive=alive
     )
@@ -1320,7 +1280,7 @@ def test_review_gate_ignores_historical_skeptic_ledger_records(tmp_path: Path) -
             "a" * 40,
             "prov/m1",
             run_root=run_root,
-            alive=lambda target: True,
+            alive=lambda _rd, _name: True,
         )
         is None
     )
@@ -1340,7 +1300,7 @@ def test_review_gate_done_model_overrides_ledger(tmp_path: Path) -> None:
         "a" * 40,
         "prov/m2",
         run_root=run_root,
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
     assert blocked is not None and "model prov/m2 already reviewed" in blocked
     allowed = gates.check_review_gate(
@@ -1350,7 +1310,7 @@ def test_review_gate_done_model_overrides_ledger(tmp_path: Path) -> None:
         "a" * 40,
         "prov/m1",
         run_root=run_root,
-        alive=lambda target: True,
+        alive=lambda _rd, _name: True,
     )
     assert allowed is None
 
@@ -1368,7 +1328,7 @@ def test_review_gate_ignores_inactive_previous_ask(tmp_path: Path) -> None:
             "a" * 40,
             "prov/m1",
             run_root=run_root,
-            alive=lambda target: False,
+            alive=lambda _rd, _name: False,
         )
         is None
     )
@@ -1634,7 +1594,7 @@ def test_review_admission_gate_is_atomic_across_threads(tmp_path: Path) -> None:
             "a" * 40,
             "prov/m1",
             run_root=run_root,
-            alive=lambda target: True,
+            alive=lambda _rd, _name: True,
         )
 
     def attempt(run_dir: Path) -> None:
@@ -1757,3 +1717,86 @@ def test_run_check_restores_preexisting_signal_handlers(tmp_path: Path) -> None:
     finally:
         for signum, handler in saved.items():
             signal.signal(signum, handler)
+
+
+def test_review_gate_probes_previous_session_dir(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    session_a = run_root / "sessions" / "s_a"
+    session_b = run_root / "sessions" / "s_b"
+    session_a.mkdir(parents=True)
+    session_b.mkdir(parents=True)
+    _record_review_ask(run_root, session_a, name="x", head="a" * 40, model="prov/m1")
+
+    def alive_only_in_a(run_dir: Path, name: str) -> bool:
+        return run_dir == session_a and name == "x"
+
+    blocked = gates.check_review_gate(
+        "y",
+        "/repo",
+        "main",
+        "a" * 40,
+        "prov/m1",
+        run_root=run_root,
+        alive=alive_only_in_a,
+    )
+    assert blocked is not None and "already reviewed" in blocked
+
+    def alive_only_in_b_wrong_dir(run_dir: Path, name: str) -> bool:
+        return run_dir == session_b and name == "x"
+
+    allowed = gates.check_review_gate(
+        "y",
+        "/repo",
+        "main",
+        "a" * 40,
+        "prov/m1",
+        run_root=run_root,
+        alive=alive_only_in_b_wrong_dir,
+    )
+    assert allowed is None
+
+
+def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
+    repo, base, red = _red_fixture(tmp_path)
+    out_path = tmp_path / "state" / "w1.red-out"
+    exit_path = tmp_path / "state" / "w1.red-exit"
+    deadline = time.monotonic() + 0.22
+    started = time.monotonic()
+    rc = verify.run_red(
+        "sleep 0.15; true",
+        cwd=repo,
+        red=red,
+        base=base,
+        changed=["tests/check.sh", "src/impl.txt"],
+        check_exit=0,
+        done=True,
+        must_pass_green=True,
+        deadline=deadline,
+        out_path=out_path,
+        exit_path=exit_path,
+    )
+    elapsed = time.monotonic() - started
+    # Green (0.15s) + red killed at the shared deadline (~0.07s), not a
+    # second full 0.22s budget.
+    assert rc == 124
+    assert elapsed < 0.34
+    assert (repo / "src" / "impl.txt").read_text(encoding="utf-8") == "worker\n"
+    assert not red.exists()
+
+
+def test_run_red_expired_deadline_before_green(tmp_path: Path) -> None:
+    repo, base, red = _red_fixture(tmp_path)
+    with pytest.raises(TimeoutError):
+        verify.run_red(
+            "true",
+            cwd=repo,
+            red=red,
+            base=base,
+            changed=["tests/check.sh", "src/impl.txt"],
+            check_exit=0,
+            done=True,
+            must_pass_green=True,
+            deadline=time.monotonic() - 1,
+        )
+    assert not red.exists()
+    assert (repo / "src" / "impl.txt").read_text(encoding="utf-8") == "worker\n"
