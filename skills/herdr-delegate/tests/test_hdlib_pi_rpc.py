@@ -571,7 +571,10 @@ def test_rpc_sigkill_holder_during_stalled_startup_recovers(
 ) -> None:
     case = make_case(tmp_path, monkeypatch, "r2-stall-kill")
     transport = RpcTransport(startup_timeout_s=20.0, stop_timeout_s=0.5)
-    stalled_launch = make_launch(case, extra_env=(("FAKE_RPC_STALL_GET_STATE", "1"),))
+    stalled_launch = make_launch(
+        case,
+        extra_env=(("FAKE_RPC_STALL_GET_STATE", "1"), ("FAKE_RPC_IGNORE_EOF", "1")),
+    )
     outcome: dict[str, Any] = {}
 
     def spawn_in_thread() -> None:
