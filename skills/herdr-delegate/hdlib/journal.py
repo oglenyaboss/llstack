@@ -163,8 +163,8 @@ def journal_ask(
         "gate_end_ts": int(moment.timestamp()),
         "provider_errors": _error_lines(directory, name, "provider-errors"),
     }
-    if os.environ.get("HD_CONFIG"):
-        event["config"] = str(config.config_path())
+    if "HD_CONFIG" in os.environ:
+        event["config"] = os.fsencode(config.config_path()).decode("utf-8", "backslashreplace")
     _append(root / "journal.jsonl", event)
     return event
 

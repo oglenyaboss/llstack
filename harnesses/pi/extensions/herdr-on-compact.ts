@@ -451,19 +451,22 @@ function getSessionEntries(ctx: ExtensionContext): unknown[] {
 
 function compactionCount(entries: unknown[], eventEntry?: unknown): number {
 	const ids = new Set<string>();
+	const seen = new Set<unknown>();
 	let count = 0;
 	for (const raw of entries) {
 		const entry = asRecord(raw);
 		if (entry?.type !== "compaction") continue;
+		if (seen.has(raw)) continue;
+		const id = typeof entry.id === "string" && entry.id ? entry.id : null;
+		if (id && ids.has(id)) continue;
+		seen.add(raw);
+		if (id) ids.add(id);
 		count++;
-		if (typeof entry.id === "string" && entry.id) ids.add(entry.id);
 	}
 	const eventRecord = asRecord(eventEntry);
-	if (eventRecord) {
+	if (eventRecord && !seen.has(eventEntry)) {
 		const eventId = typeof eventRecord.id === "string" && eventRecord.id ? eventRecord.id : null;
-		if (!eventId || !ids.has(eventId)) {
-			if (!entries.includes(eventEntry)) count++;
-		}
+		if (!eventId || !ids.has(eventId)) count++;
 	}
 	return count;
 }
@@ -482,9 +485,9 @@ function latestCompaction(entries: unknown[]): Record<string, unknown> | null {
 }
 
 function compactionKey(entries: unknown[], eventEntryId?: unknown, summaryMessage?: Record<string, unknown>): string | null {
+	if (typeof eventEntryId === "string" && eventEntryId) return `entry:${eventEntryId}`;
 	const entry = latestCompaction(entries);
 	if (entry && typeof entry.id === "string" && entry.id) return `entry:${entry.id}`;
-	if (typeof eventEntryId === "string" && eventEntryId) return `entry:${eventEntryId}`;
 	if (summaryMessage && typeof summaryMessage.summary === "string") {
 		return `msg:${String(summaryMessage.timestamp ?? "")}:${summaryMessage.summary.slice(0, 128)}`;
 	}
@@ -621,7 +624,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 				const compaction = asRecord(entries[compIdx]);
 				const key = compactionKey(entries, compaction?.id, compaction ?? undefined);
 				const eventEntry = (event as { compactionEntry?: unknown }).compactionEntry ?? compaction ?? undefined;
-				const count = Math.max(1, compactionCount(entries, eventEntry));
+				const count = Math.max(1, compactionCount([...getSessionEntries(ctx), ...entries], eventEntry));
 				const content = contentFor(key, ctx, count, entries);
 				if (!content) return;
 				const next = [...entries];

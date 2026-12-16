@@ -193,14 +193,55 @@ def test_temp_config_warning_on_spawn_stderr(
     paths: Paths,
     fake_transport: FakeTransport,
     fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     line = spawn_pi(paths, fake_transport)
     assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
     captured = capsys.readouterr()
     assert f"warning: HD_CONFIG points to temporary path {paths.config}" in captured.err
     assert captured.out == ""
+
+
+def test_temp_config_runtime_error_does_not_abort_spawn(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+
+    def boom(path: Path, env: object = None) -> bool:
+        raise RuntimeError("symlink loop")
+
+    monkeypatch.setattr(hd_config, "is_temp_config_path", boom)
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
+
+
+def test_temp_config_broken_pipe_does_not_abort_spawn(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+
+    class BrokenStderr:
+        def write(self, text: str) -> int:
+            raise BrokenPipeError("closed")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("closed")
+
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
 
 
 def test_temp_config_no_warning_when_hd_config_unset(

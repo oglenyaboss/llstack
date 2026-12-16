@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import hdlib.brief as brief
+import hdlib.config as hd_config
 import hdlib.env as hd_env
 import hdlib.gates as gates
 import hdlib.journal as journal
@@ -1477,6 +1478,36 @@ def test_journal_ask_temp_config_includes_config_when_hd_config_set(
     assert event["config"] == str(cfg)
     line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert line["config"] == str(cfg)
+
+
+def test_journal_ask_surrogate_hd_config_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = os.fsdecode(b"/tmp/bad\xffcfg.json")
+    monkeypatch.setenv("HD_CONFIG", bad)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert "config" in event
+    expected = os.fsencode(bad).decode("utf-8", "backslashreplace")
+    assert event["config"] == expected
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line["config"] == expected
+
+
+def test_journal_ask_empty_hd_config_includes_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_CONFIG", "")
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert event["config"] == str(hd_config.config_path())
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line["config"] == event["config"]
+    monkeypatch.delenv("HD_CONFIG")
+    unset_event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert "config" not in unset_event
 
 
 def test_journal_ask_omits_config_when_hd_config_unset(

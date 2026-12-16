@@ -411,9 +411,12 @@ def cmd_spawn(
         worktree=worktree,
     )
     if os.environ.get("HD_CONFIG"):
-        path = config.config_path()
-        if config.is_temp_config_path(path):
-            print(f"warning: HD_CONFIG points to temporary path {path}", file=sys.stderr)
+        try:
+            path = config.config_path()
+            if config.is_temp_config_path(path):
+                print(f"warning: HD_CONFIG points to temporary path {path}", file=sys.stderr)
+        except (OSError, RuntimeError):
+            pass
     return output
 
 

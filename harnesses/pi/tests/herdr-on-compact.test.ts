@@ -212,6 +212,26 @@ describe("herdr-on-compact", () => {
 		expect(content).toContain("Session health: compaction #5");
 	});
 
+	test("F1 turn_end counts saved branch compactions plus draft compaction to #4", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const saved = Array.from({ length: 3 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
+		const draft = { id: "c4", type: "compaction", summary: "s", firstKeptEntryId: "m1" };
+		const result = api.emit("turn_end", { outcome: "completed", entries: [draft] }, makeCtx(saved)) as { entries: Record<string, unknown>[] };
+		expect(result.entries.length).toBe(2);
+		expect(String(result.entries[1]?.content)).toContain("Session health: compaction #4");
+	});
+
+	test("F3 session_compact pending c4 while branch ends at c3 sends second message with #4", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const branch = Array.from({ length: 3 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
+		const ctx = makeCtx(branch);
+		api.emit("session_compact", { compactionEntry: branch[2] }, ctx);
+		expect(api.sent.length).toBe(1);
+		api.emit("session_compact", { compactionEntry: { id: "c4", type: "compaction", summary: "s", firstKeptEntryId: "m1" } }, ctx);
+		expect(api.sent.length).toBe(2);
+		expect(String(api.sent[1]?.message.content)).toContain("Session health: compaction #4");
+	});
+
 	test("R3 turn_end counts compactions from event entries", () => {
 		const api = install({ runHdLs: () => ROSTER });
 		const entries = Array.from({ length: 4 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
