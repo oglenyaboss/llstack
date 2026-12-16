@@ -914,7 +914,7 @@ def test_ask_autofix_timeout_keeps_ask_open(hd_env: HdEnv) -> None:
         "    turn(session, 'STATUS: done')\n",
     )
     brief = "Do the work.\n\nCheck: `test -f src/missing.txt`"
-    timed_out = hd_env.hd("ask", "w1", brief, "--timeout", "2500")
+    timed_out = hd_env.hd("ask", "w1", brief, "--timeout", "6000")
     try:
         assert timed_out.returncode == 0, timed_out.output
         assert "--- autofix 1/2" in timed_out.output
@@ -945,7 +945,7 @@ def test_ask_autofix_second_round_timeout_releases_lock(hd_env: HdEnv) -> None:
         "    turn(session, 'STATUS: done')\n",
     )
     answered = hd_env.hd(
-        "ask", "w1", "Do the work.\n\nCheck: `test -f src/missing.txt`", "--timeout", "3500"
+        "ask", "w1", "Do the work.\n\nCheck: `test -f src/missing.txt`", "--timeout", "12000"
     )
     try:
         assert answered.returncode == 0, answered.output

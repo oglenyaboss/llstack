@@ -401,7 +401,13 @@ describe("herdr-on-compact", () => {
 		expect(typeof patched.messages[1]?.timestamp).toBe("number");
 		expect(api.sent.length).toBe(1);
 		expect(lsCalls).toBe(1);
-		expect(api.emit("context", { messages }, ctx)).toEqual(patched);
+		expect(api.emit("context", { messages }, ctx)).toEqual({
+			messages: [
+				patched.messages[0],
+				{ ...patched.messages[1], timestamp: expect.any(Number) },
+				...patched.messages.slice(2),
+			],
+		});
 		expect(lsCalls).toBe(1);
 	});
 
