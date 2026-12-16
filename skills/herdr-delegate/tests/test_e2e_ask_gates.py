@@ -908,25 +908,28 @@ def test_ask_autofix_timeout_keeps_ask_open(hd_env: HdEnv) -> None:
         "    if attempt == 1:\n"
         "        turn(session, 'did it\\nSTATUS: done')\n"
         "    else:\n"
-        "        time.sleep(2)\n"
+        "        hold_until_release()\n"
         "        turn(session, 'STATUS: done')\n"
         "else:\n"
         "    turn(session, 'STATUS: done')\n",
     )
     brief = "Do the work.\n\nCheck: `test -f src/missing.txt`"
-    timed_out = hd_env.hd("ask", "w1", brief, "--timeout", "500")
-    assert timed_out.returncode == 0, timed_out.output
-    assert "--- autofix 1/2" in timed_out.output
-    assert "STATUS: still_working" in timed_out.output
-    assert "w1 was sent an autofix round" in timed_out.output
-    assert hd_env.prompt_calls() == 2
-    assert state(hd_env, "w1.ask-start").exists()
-    no_state(hd_env, "w1.ask-end")
+    timed_out = hd_env.hd("ask", "w1", brief, "--timeout", "2500")
+    try:
+        assert timed_out.returncode == 0, timed_out.output
+        assert "--- autofix 1/2" in timed_out.output
+        assert "STATUS: still_working" in timed_out.output
+        assert "w1 was sent an autofix round" in timed_out.output
+        assert hd_env.prompt_calls() == 2
+        assert state(hd_env, "w1.ask-start").exists()
+        no_state(hd_env, "w1.ask-end")
 
-    blocked = hd_env.hd("ask", "w2", "Do it.")
-    assert blocked.returncode == 1
-    assert "active ask in" in blocked.output
-    assert hd_env.prompt_calls() == 2
+        blocked = hd_env.hd("ask", "w2", "Do it.")
+        assert blocked.returncode == 1
+        assert "active ask in" in blocked.output
+        assert hd_env.prompt_calls() == 2
+    finally:
+        release(hd_env, "w1")
 
 
 def test_ask_autofix_second_round_timeout_releases_lock(hd_env: HdEnv) -> None:
@@ -938,17 +941,20 @@ def test_ask_autofix_second_round_timeout_releases_lock(hd_env: HdEnv) -> None:
         "if attempt in (1, 2):\n"
         "    turn(session, 'still broken\\nSTATUS: done')\n"
         "else:\n"
-        "    time.sleep(2)\n"
+        "    hold_until_release()\n"
         "    turn(session, 'STATUS: done')\n",
     )
     answered = hd_env.hd(
-        "ask", "w1", "Do the work.\n\nCheck: `test -f src/missing.txt`", "--timeout", "500"
+        "ask", "w1", "Do the work.\n\nCheck: `test -f src/missing.txt`", "--timeout", "3500"
     )
-    assert answered.returncode == 0, answered.output
-    assert "--- autofix 2/2" in answered.output
-    assert "STATUS: still_working" in answered.output
-    assert "unbound variable" not in answered.output
-    no_state(hd_env, "w1.settle.lock")
+    try:
+        assert answered.returncode == 0, answered.output
+        assert "--- autofix 2/2" in answered.output
+        assert "STATUS: still_working" in answered.output
+        assert "unbound variable" not in answered.output
+        no_state(hd_env, "w1.settle.lock")
+    finally:
+        release(hd_env, "w1")
 
 
 def test_ask_second_ask_same_worker_refused(hd_env: HdEnv) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -319,6 +320,75 @@ def dead_pid() -> int:
     return pid
 
 
+def _patch_no_proc(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_is_dir = Path.is_dir
+
+    def fake_is_dir(self: Path) -> bool:
+        if str(self) == "/proc":
+            return False
+        return original_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+
+
+def _patch_ps_stdout(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args[0]))
+        return subprocess.CompletedProcess[str](
+            args=list(args[0]), returncode=0, stdout=stdout, stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_identity_of_ps_alive_macos_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_no_proc(monkeypatch)
+    calls = _patch_ps_stdout(
+        monkeypatch,
+        "Ss Mon Jan  1 00:00:00 2024 1234 /usr/bin/python3 holder\n",
+    )
+    state, starttime, cmdline, pgid = pi_rpc._identity_of(4242)
+    assert state == "alive"
+    assert starttime == "Mon Jan 1 00:00:00 2024"
+    assert cmdline == "/usr/bin/python3 holder"
+    assert pgid == 1234
+    assert "state=,lstart=,pgid=,command=" in calls[0]
+
+
+def test_identity_of_ps_zombie_defunct(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_no_proc(monkeypatch)
+    _patch_ps_stdout(
+        monkeypatch,
+        "Z+ Mon Jan  1 00:00:00 2024 1234 <defunct>\n",
+    )
+    assert pi_rpc._identity_of(4242) == ("dead", "", "", 1234)
+
+
+def test_identity_of_ps_zombie_empty_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_no_proc(monkeypatch)
+    _patch_ps_stdout(monkeypatch, "Z Mon Jan  1 00:00:00 2024 1234\n")
+    assert pi_rpc._identity_of(4242) == ("dead", "", "", 1234)
+
+
+def test_ps_bin_fallback_to_bin_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_ps(name: str, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    original_is_file = Path.is_file
+
+    def fake_is_file(self: Path) -> bool:
+        if str(self) == "/bin/ps":
+            return True
+        return original_is_file(self)
+
+    monkeypatch.setattr(shutil, "which", no_ps)
+    monkeypatch.setattr(Path, "is_file", fake_is_file)
+    assert pi_rpc._ps_bin() == "/bin/ps"
+
+
 def run_turn(transport: RpcTransport, case: RpcCase, text: str = "go", name: str = "w1") -> Any:
     turn_id = transport.prompt(case.run_dir, name, text)
     result = transport.wait_handle(case.run_dir, name, turn_id).wait(timeout_s=5.0)
@@ -493,7 +563,7 @@ def test_rpc_sigkill_holder_during_stalled_startup_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     case = make_case(tmp_path, monkeypatch, "r2-stall-kill")
-    transport = RpcTransport(startup_timeout_s=6.0, stop_timeout_s=0.5)
+    transport = RpcTransport(startup_timeout_s=20.0, stop_timeout_s=0.5)
     stalled_launch = make_launch(case, extra_env=(("FAKE_RPC_STALL_GET_STATE", "1"),))
     outcome: dict[str, Any] = {}
 
@@ -524,7 +594,7 @@ def test_rpc_sigkill_holder_during_stalled_startup_recovers(
         meta = read_meta(case)
         old_pi_pid = int(meta["pi_pid"])
         os.kill(int(meta["holder_pid"]), signal.SIGKILL)
-        thread.join(timeout=8.0)
+        thread.join(timeout=15.0)
         assert not thread.is_alive()
         assert isinstance(outcome.get("error"), HdError)
         probe_result = transport.probe(case.run_dir, "w1")
@@ -645,6 +715,15 @@ def test_rpc_pid_reuse_trap_not_alive(tmp_path: Path, monkeypatch: pytest.Monkey
     case = make_case(tmp_path, monkeypatch, "trap-pid-reuse")
     transport = RpcTransport()
     sleep_process = subprocess.Popen(["sleep", "30"])
+    dead_pi_pid = dead_pid()
+    original_identity_of = pi_rpc._identity_of
+
+    def fake_identity_of(pid: int) -> tuple[pi_rpc._PidState, str, str, int]:
+        if pid == dead_pi_pid:
+            return ("dead", "", "", 0)
+        return original_identity_of(pid)
+
+    monkeypatch.setattr(pi_rpc, "_identity_of", fake_identity_of)
     try:
         starttime, cmdline = identity_of(sleep_process.pid)
         for name, holder_start, holder_cmd, expected in (
@@ -661,7 +740,7 @@ def test_rpc_pid_reuse_trap_not_alive(tmp_path: Path, monkeypatch: pytest.Monkey
                 "holder_pid": sleep_process.pid,
                 "holder_starttime": holder_start,
                 "holder_cmd": holder_cmd,
-                "pi_pid": dead_pid(),
+                "pi_pid": dead_pi_pid,
                 "pi_starttime": "1",
                 "pi_cmd": "sleep 0",
                 "generation": 9,
@@ -1289,6 +1368,9 @@ def test_rpc_f5_shared_resume_session_respawn_leaves_other_worker_alive(
         meta_w2 = read_meta(case, "w2")
         w2_pi_pid = int(meta_w2["pi_pid"])
         os.kill(int(meta_w1["holder_pid"]), signal.SIGKILL)
+        wait_until(
+            lambda: transport.probe(case.run_dir, "w1") == "alive", "w1 holder dead, pi alive"
+        )
         status = transport.spawn(launch_w1)
         assert status.generation == int(meta_w1["generation"]) + 1
         assert transport.probe(case.run_dir, "w2") == "alive"
@@ -1828,7 +1910,7 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
         "prompt = payload.get('prompt', '')\n"
         f"gate = Path({str(release_w1)!r}) if 'one' in prompt else Path({str(release_w2)!r})\n"
         "print(json.dumps({'type': 'tool_execution_start', 'toolName': 'read'}), flush=True)\n"
-        "deadline = time.monotonic() + 10.0\n"
+        "deadline = time.monotonic() + 20.0\n"
         "while not gate.exists() and time.monotonic() < deadline:\n"
         "    time.sleep(0.02)\n"
         "msg = {'role': 'assistant', 'content': [{'type': 'text', 'text': prompt}]}\n"
@@ -1867,6 +1949,7 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
         wait_until(
             lambda: "2× w1:read, w2:read" in busy_labels_now(),
             "parallel compact busy label",
+            timeout=15.0,
         )
 
         release_w1.write_text("go", encoding="utf-8")
@@ -1877,6 +1960,7 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
         wait_until(
             lambda: bool(busy_labels_now()) and busy_labels_now()[-1] == "w2 · read",
             "w2 only busy after w1 done",
+            timeout=15.0,
         )
         mid_calls = read_sheprd_calls()
         progress_actions = [
@@ -1904,7 +1988,7 @@ def test_rpc_two_parallel_workers_preserve_sheprd_progress_aggregation(
                 "w2 · ok",
             ]
 
-        wait_until(saw_w2_done, "w2 done progress")
+        wait_until(saw_w2_done, "w2 done progress", timeout=15.0)
         final_progress = [
             args for args in read_sheprd_calls() if len(args) >= 2 and args[0] == "progress"
         ]

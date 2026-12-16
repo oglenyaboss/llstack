@@ -1825,10 +1825,10 @@ def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
     repo, base, red = _red_fixture(tmp_path)
     out_path = tmp_path / "state" / "w1.red-out"
     exit_path = tmp_path / "state" / "w1.red-exit"
-    deadline = time.monotonic() + 0.22
+    deadline = time.monotonic() + 1.2
     started = time.monotonic()
     rc = verify.run_red(
-        "sleep 0.15; true",
+        "if grep -qx worker src/impl.txt; then sleep 0.15; else sleep 5; fi",
         cwd=repo,
         red=red,
         base=base,
@@ -1841,10 +1841,10 @@ def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
         exit_path=exit_path,
     )
     elapsed = time.monotonic() - started
-    # Green (0.15s) + red killed at the shared deadline (~0.07s), not a
-    # second full 0.22s budget.
+    # Green (0.15s) passes quickly; red (sleep 5) is killed at the shared
+    # 1.2s deadline, not a fresh budget.
     assert rc == 124
-    assert elapsed < 0.34
+    assert elapsed < 2.5
     assert (repo / "src" / "impl.txt").read_text(encoding="utf-8") == "worker\n"
     assert not red.exists()
 

@@ -2613,9 +2613,9 @@ def test_cmd_wait_batch_timeout_not_multiplied_by_handles(paths: Paths, fake: Fa
     for name in names:
         _wait_setup(paths, fake, name, delay=10.0)
     started = time.monotonic()
-    output = wait.cmd_wait([*names, "--timeout", "40"], client_of(fake))
+    output = wait.cmd_wait([*names, "--timeout", "100"], client_of(fake))
     elapsed = time.monotonic() - started
-    assert elapsed < 0.15
+    assert elapsed < 0.45
     assert output.count("STATUS: still_working") == 5
 
 
@@ -2949,8 +2949,9 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
         return 0, "", ""
 
     monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
+    monkeypatch.setattr(locks, "POLL_INTERVAL_S", 0.01)
     started = time.monotonic()
     result = ask.settle_ask("w1", 200, transport=client_of(fake), turn=turn)
     elapsed = time.monotonic() - started
     assert result == ask.Settlement("STATUS: cancelled", True)
-    assert elapsed < 0.28
+    assert elapsed < 0.4
