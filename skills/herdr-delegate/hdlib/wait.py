@@ -20,6 +20,7 @@ from .ask import (
     still_working,
 )
 from .errors import HdError
+from .locks import settle_lock
 from .transport import TurnResult, WaitHandle, WorkerTransport
 
 SIGNAL_CODES: dict[int, int] = {
@@ -99,10 +100,15 @@ def _synthetic_turn(name: str, transport: WorkerTransport) -> TurnResult:
 
 
 def _dispatch_pending(name: str, transport: WorkerTransport, deadline: float) -> bool:
-    try:
-        return dispatch_pending_prompt(name, transport=transport, deadline=deadline)
-    except _DeadlineExceeded:
+    if state.exists(name, "ask-end") or time.monotonic() >= deadline:
         return False
+    with settle_lock(environment.run_dir(), name):
+        if state.exists(name, "ask-end") or time.monotonic() >= deadline:
+            return False
+        try:
+            return dispatch_pending_prompt(name, transport=transport, deadline=deadline)
+        except _DeadlineExceeded:
+            return False
 
 
 def _legacy_synthetic(name: str, transport: WorkerTransport, run_dir: Path) -> bool:

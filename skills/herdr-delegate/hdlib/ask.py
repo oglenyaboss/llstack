@@ -270,12 +270,15 @@ def _wait_turn(name: str, deadline: float, transport: WorkerTransport) -> TurnRe
             handle.cancel()
 
 
-def _prompt_turn(name: str, message: str, transport: WorkerTransport) -> int:
+def _prompt_turn(
+    name: str, message: str, transport: WorkerTransport, *, close_on_error: bool = True
+) -> int:
     state.write_turn_start(name, int(time.time()))
     try:
         turn_id = transport.prompt(environment.run_dir(), name, message)
     except HdError as error:
-        state.close_ask(name)
+        if close_on_error:
+            state.close_ask(name)
         raise HdError(str(error)) from None
     state.write_turn_id(name, turn_id)
     return turn_id
@@ -378,7 +381,6 @@ def dispatch_pending_prompt(
             "autofix-reasons",
             [*existing_reasons, *[key for key in new_reasons if key not in existing_reasons]],
         )
-        state.remove(name, "reply-ts")
     prefix = ""
     if kind == "fallback":
         prefix = str(data.get("line") or "")
@@ -389,11 +391,46 @@ def dispatch_pending_prompt(
     if kind == "fallback":
         _report_phase(name, "fallback", transport, deadline=deadline)
     try:
-        _prompt_turn(name, str(pending["message"]), transport)
+        _prompt_turn(name, str(pending["message"]), transport, close_on_error=False)
     except HdError:
         state.clear_pending(name)
         state.remove(name, "pending-prefix")
+        if state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+            now = int(time.time())
+            reply_ts = state.read_reply_ts(name)
+            if reply_ts is None:
+                state.write_reply_ts(name, now)
+                turn_start = state.read_turn_start(name)
+                start_ts = turn_start if turn_start is not None else state.read_submit_ts(name)
+                if start_ts is not None:
+                    state.write_model_s(name, state.read_model_s(name) + max(0, now - start_ts))
+                elif not state.exists(name, "model-s"):
+                    state.write_model_s(name, 0)
+            elif not state.exists(name, "model-s"):
+                turn_start = state.read_turn_start(name)
+                start_ts = turn_start if turn_start is not None else state.read_submit_ts(name)
+                if start_ts is not None:
+                    state.write_model_s(name, max(0, reply_ts - start_ts))
+                else:
+                    state.write_model_s(name, 0)
+            status_override = (
+                "STATUS: worker_exited"
+                if transport.probe(environment.run_dir(), name) == "dead"
+                else "STATUS: failed"
+            )
+            journal.journal_ask(
+                name,
+                None,
+                run_dir=environment.run_dir(),
+                run_root=environment.run_root(),
+                reply="",
+                ctx="",
+                status_override=status_override,
+            )
+        state.close_ask(name)
         raise
+    if kind == "autofix":
+        state.remove(name, "reply-ts")
     state.clear_pending(name)
     return True
 

@@ -595,6 +595,200 @@ def test_stop_respects_settle_lock(
     assert asks[0]["status"] == "STATUS: done"
 
 
+def test_stop_during_failing_check_journals_worker_exited_once(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_base("w1", gitops.snapshot_tree(str(paths.repo)))
+    state.write_scope("w1", ["tracked.txt"])
+    state.write_head("w1", git(paths.repo, "rev-parse", "HEAD"))
+    state.write_check("w1", "exit 1")
+    turn = TurnResult(
+        turn_id=1,
+        generation=1,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=None,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original = verify.run_check
+
+    def paused_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        entered.set()
+        release.wait(timeout=10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", paused_check)
+    finish_errors: list[BaseException] = []
+    stop_errors: list[BaseException] = []
+
+    def run_finish() -> None:
+        try:
+            ask.finish("w1", 600000, transport=client_of(fake), turn=turn)
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            finish_errors.append(error)
+
+    def run_stop() -> None:
+        try:
+            spawn.cmd_stop("w1", transport=client_of(fake))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            stop_errors.append(error)
+
+    finish_thread = threading.Thread(target=run_finish)
+    finish_thread.start()
+    assert entered.wait(10)
+    stop_thread = threading.Thread(target=run_stop)
+    stop_thread.start()
+    stop_deadline = time.monotonic() + 10
+    while "w1" not in fake.stops and time.monotonic() < stop_deadline:
+        time.sleep(0.05)
+    assert "w1" in fake.stops
+    release.set()
+    finish_thread.join(timeout=10)
+    stop_thread.join(timeout=10)
+    assert not finish_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert len(finish_errors) == 1
+    assert isinstance(finish_errors[0], HdError)
+    assert stop_errors == []
+    assert state.exists("w1", "ask-end")
+    asks = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: worker_exited"
+    assert isinstance(asks[0]["model_s"], int) and asks[0]["model_s"] >= 0
+    assert isinstance(asks[0]["reply_ts"], int)
+
+
+def test_dispatch_pending_prompt_journals_on_error_on_dead_worker(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 10
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_reply_ts("w1", submitted + 5)
+    state.write_model_s("w1", 5)
+    state.write_turn_id("w1", 1)
+    pending_data: dict[str, Any] = {
+        "rounds": 1,
+        "reasons": ["check"],
+        "output": "--- autofix 1/2: check",
+        "old_turn_id": 1,
+    }
+    state.write_pending("w1", "autofix", "fix it", pending_data)
+    fake.set_probe("w1", "dead")
+    with pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w1", transport=client_of(fake), deadline=time.monotonic() + 5)
+    assert state.read_pending("w1") is None
+    assert not state.exists("w1", "pending-prefix")
+    assert state.exists("w1", "ask-end")
+    asks = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks) == 1
+    assert asks[0]["status"] == "STATUS: worker_exited"
+    assert asks[0]["reply_ts"] == submitted + 5
+    assert asks[0]["model_s"] == 5
+    state.write_pending("w1", "autofix", "fix it", pending_data)
+    with pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w1", transport=client_of(fake), deadline=time.monotonic() + 5)
+    assert state.read_pending("w1") is None
+    asks_after = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w1"
+    ]
+    assert len(asks_after) == 1
+    setup_agent(paths, fake, "w2")
+    state.write_ask_start("w2", submitted)
+    state.write_submit_ts("w2", submitted)
+    state.write_pending("w2", "autofix", "fix it", {"rounds": 1, "reasons": ["check"]})
+    fake.set_probe("w2", "dead")
+    with pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w2", transport=client_of(fake), deadline=time.monotonic() + 5)
+    assert state.exists("w2", "ask-end")
+    asks_w2 = [
+        event
+        for event in journal_events(paths)
+        if event.get("event") == "ask" and event.get("name") == "w2"
+    ]
+    assert len(asks_w2) == 1
+    assert asks_w2[0]["status"] == "STATUS: worker_exited"
+    assert isinstance(asks_w2[0]["reply_ts"], int)
+    assert isinstance(asks_w2[0]["model_s"], int) and asks_w2[0]["model_s"] >= 0
+
+
+def test_wait_dispatch_pending_respects_settle_lock(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake, "w1")
+    submitted = int(time.time()) - 5
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_pending("w1", "autofix", "fix it", {"rounds": 1, "reasons": ["check"]})
+    entered = threading.Event()
+    release = threading.Event()
+    holder_errors: list[BaseException] = []
+    results: list[bool] = []
+    dispatch_errors: list[BaseException] = []
+
+    def hold_and_close() -> None:
+        try:
+            with locks.settle_lock(paths.run_dir, "w1"):
+                entered.set()
+                release.wait(timeout=10)
+                state.close_ask("w1")
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            holder_errors.append(error)
+
+    def run_dispatch() -> None:
+        try:
+            results.append(wait._dispatch_pending("w1", client_of(fake), time.monotonic() + 30))
+        except BaseException as error:  # noqa: BLE001 - surfaced below
+            dispatch_errors.append(error)
+
+    holder_thread = threading.Thread(target=hold_and_close)
+    holder_thread.start()
+    assert entered.wait(10)
+    dispatch_thread = threading.Thread(target=run_dispatch)
+    dispatch_thread.start()
+    time.sleep(0.3)
+    assert dispatch_thread.is_alive()
+    assert results == []
+    release.set()
+    holder_thread.join(timeout=10)
+    dispatch_thread.join(timeout=10)
+    assert not holder_thread.is_alive()
+    assert not dispatch_thread.is_alive()
+    assert holder_errors == []
+    assert dispatch_errors == []
+    assert results == [False]
+    assert fake.prompts == []
+    assert state.exists("w1", "ask-end")
+    assert state.read_pending("w1") is not None
+    target = paths.run_root / "journal.jsonl"
+    asks: list[dict[str, Any]] = (
+        [event for event in journal_events(paths) if event.get("event") == "ask"]
+        if target.exists()
+        else []
+    )
+    assert asks == []
+
+
 def test_followup_stop_clears_stale_gate_artifacts(paths: Paths, fake: FakeHerdr) -> None:
     setup_agent(paths, fake, "w1")
     state.touch_brief_validated("w1")
