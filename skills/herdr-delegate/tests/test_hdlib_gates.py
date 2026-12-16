@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import hdlib.brief as brief
 import hdlib.config as hd_config
@@ -463,7 +464,7 @@ def test_brief_rejects_stub_checks() -> None:
 
 def test_run_check_timeout_kills_grandchild(tmp_path: Path) -> None:
     marker = tmp_path / "marker.txt"
-    command = f"( sleep 0.5; printf x > {shlex.quote(str(marker))} ) & sleep 10"
+    command = f"( sleep 0.5 && printf x > {shlex.quote(str(marker))} ) & sleep 10"
     started = time.monotonic()
     rc, _ = verify.run_check(command, cwd=tmp_path, timeout_s=0.2)
     assert rc == 124
@@ -546,7 +547,7 @@ def test_run_red_timeout_kills_grandchild_and_restores(tmp_path: Path) -> None:
     new.write_text("#!/bin/sh\n", encoding="utf-8")
     new.chmod(0o755)
     marker = tmp_path / "marker.txt"
-    command = f"( sleep 0.5; printf x > {shlex.quote(str(marker))} ) & sleep 10"
+    command = f"( sleep 0.5 && printf x > {shlex.quote(str(marker))} ) & sleep 10"
     red = tmp_path / "state" / "w1.red"
     red.parent.mkdir()
     rc = verify.run_red(
@@ -1733,7 +1734,7 @@ def test_run_check_sigterm_kills_process_group_and_records_124(tmp_path: Path) -
     environment["PYTHONPATH"] = f"{skill_dir}{os.pathsep}{existing}" if existing else str(skill_dir)
     command = (
         "echo $$ > child.pid; "
-        "( sleep 3; printf x > marker.txt ) & "
+        "( sleep 3 && printf x > marker.txt ) & "
         "echo $! > grandchild.pid; "
         "echo ready > ready.txt; "
         "sleep 60"
@@ -1821,14 +1822,33 @@ def test_review_gate_probes_previous_session_dir(tmp_path: Path) -> None:
     assert allowed is None
 
 
-def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
+def test_run_red_deadline_spans_green_and_red_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[tuple[float, float]] = []
+    original_run_check = verify.run_check
+
+    def run_check_spy(
+        check: str,
+        *,
+        cwd: str | Path,
+        timeout_s: float,
+        **kwargs: Any,
+    ) -> tuple[int, str]:
+        spy_started = time.monotonic()
+        try:
+            return original_run_check(check, cwd=cwd, timeout_s=timeout_s, **kwargs)
+        finally:
+            recorded.append((timeout_s, time.monotonic() - spy_started))
+
+    monkeypatch.setattr(verify, "run_check", run_check_spy)
     repo, base, red = _red_fixture(tmp_path)
     out_path = tmp_path / "state" / "w1.red-out"
     exit_path = tmp_path / "state" / "w1.red-exit"
-    deadline = time.monotonic() + 0.22
+    deadline = time.monotonic() + 1.2
     started = time.monotonic()
     rc = verify.run_red(
-        "sleep 0.15; true",
+        "if grep -qx worker src/impl.txt; then sleep 0.15; else sleep 5; fi",
         cwd=repo,
         red=red,
         base=base,
@@ -1841,10 +1861,13 @@ def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
         exit_path=exit_path,
     )
     elapsed = time.monotonic() - started
-    # Green (0.15s) + red killed at the shared deadline (~0.07s), not a
-    # second full 0.22s budget.
+    # Green (0.15s) passes quickly; red (sleep 5) is killed at the shared
+    # 1.2s deadline, not a fresh budget.
     assert rc == 124
-    assert elapsed < 0.34
+    assert elapsed < 2.5
+    assert len(recorded) == 2
+    assert recorded[1][0] < recorded[0][0]
+    assert recorded[1][0] <= recorded[0][0] - recorded[0][1] + 0.05
     assert (repo / "src" / "impl.txt").read_text(encoding="utf-8") == "worker\n"
     assert not red.exists()
 

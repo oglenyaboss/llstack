@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 import signal
 import socket
 import stat
@@ -64,6 +65,10 @@ _LOCAL_HOLDERS_LOCK = threading.Lock()
 
 class _CorruptMeta(Exception):
     pass
+
+
+def _ps_bin() -> str:
+    return shutil.which("ps") or ("/bin/ps" if Path("/bin/ps").is_file() else "ps")
 
 
 def _getuid() -> int:
@@ -625,25 +630,34 @@ def _identity_of(pid: int) -> tuple[_PidState, str, str, int]:
         return ("alive", starttime, cmdline, pgid)
     try:
         completed = subprocess.run(
-            ["ps", "-o", "lstart=,pgid=,command=", "-p", str(pid)],
+            [_ps_bin(), "-o", "state=,lstart=,pgid=,command=", "-p", str(pid)],
             capture_output=True,
             text=True,
             timeout=2,
+            env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return ("unknown", "", "", 0)
     if completed.returncode != 0 or not completed.stdout.strip():
         return ("dead", "", "", 0)
     line = completed.stdout.strip()
-    parts = line.split(None, 6)
-    if len(parts) < 7:
+    parts = line.split(None, 7)
+    if parts and (parts[0][:1] in ("Z", "X", "x") or "Z" in parts[0]):
+        pgid = 0
+        if len(parts) >= 7:
+            try:
+                pgid = int(parts[6])
+            except ValueError:
+                pgid = 0
+        return ("dead", "", "", pgid)
+    if len(parts) < 8:
         return ("unknown", "", "", 0)
-    starttime = " ".join(parts[:5])
+    starttime = " ".join(parts[1:6])
     try:
-        pgid = int(parts[5])
+        pgid = int(parts[6])
     except ValueError:
         pgid = 0
-    return ("alive", starttime, parts[6], pgid)
+    return ("alive", starttime, parts[7], pgid)
 
 
 def _verified_identity(pid: int) -> tuple[_PidState, str, str, int]:
@@ -775,7 +789,7 @@ def _ancestor_pids() -> set[int]:
         else:
             try:
                 completed = subprocess.run(
-                    ["ps", "-o", "ppid=", "-p", str(pid)],
+                    [_ps_bin(), "-o", "ppid=", "-p", str(pid)],
                     capture_output=True,
                     text=True,
                     timeout=2,
@@ -828,7 +842,7 @@ def _process_group_pids(pgid: int) -> list[int] | None:
         return sorted(found)
     try:
         completed = subprocess.run(
-            ["ps", "-axo", "pid=,pgid=,state="], capture_output=True, text=True, timeout=3
+            [_ps_bin(), "-axo", "pid=,pgid=,state="], capture_output=True, text=True, timeout=3
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2700,6 +2714,8 @@ class _Holder:
             cmd_id = f"cmd-{self._cmd_seq}"
             self._current_prompt_cmd_id = cmd_id
             self._pending[cmd_id] = "prompt"
+            snapshot = self._status_snapshot()
+            seq = self._next_sink_seq_locked()
         try:
             self._send_pi({"type": "prompt", "id": cmd_id, "message": text})
         except (OSError, HdError) as error:
@@ -2724,14 +2740,7 @@ class _Holder:
             self._meta["dispatched_turn_id"] = turn_id
             self._meta["dispatched_request_id"] = request_id
             self._write_meta_locked()
-        snapshot: WorkerStatus | None = None
-        seq: int | None = None
-        with self._cond:
-            if self._current_turn_id == turn_id:
-                snapshot = self._status_snapshot()
-                seq = self._next_sink_seq_locked()
-        if snapshot is not None:
-            self._schedule_sink_refresh(snapshot, seq=seq)
+        self._schedule_sink_refresh(snapshot, seq=seq)
         return {"ok": True, "turn_id": turn_id}
 
     def _op_wait(self, turn_id: int, timeout_s: float) -> dict[str, Any]:

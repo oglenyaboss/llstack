@@ -317,6 +317,7 @@ def test_resolve_prioritizes_hc_terminal_id(fake_sheprd: FakeSheprd) -> None:
         "XDG_RUNTIME_DIR",
         "TMPDIR",
         "LC_CTYPE",
+        "__CF_USER_TEXT_ENCODING",
         "HC_TERMINAL_ID",
     }
 
@@ -627,6 +628,7 @@ def test_refresh_uses_captured_selector_not_os_environ(
         "XDG_RUNTIME_DIR",
         "TMPDIR",
         "LC_CTYPE",
+        "__CF_USER_TEXT_ENCODING",
         "HC_TERMINAL_ID",
     }
 

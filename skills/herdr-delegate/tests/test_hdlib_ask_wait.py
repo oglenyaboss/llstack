@@ -2609,14 +2609,14 @@ def test_settle_deadline_during_check_does_not_ack_or_autofix(
 
 
 def test_cmd_wait_batch_timeout_not_multiplied_by_handles(paths: Paths, fake: FakeHerdr) -> None:
-    names = [f"s{index}" for index in range(5)]
+    names = [f"s{index}" for index in range(12)]
     for name in names:
         _wait_setup(paths, fake, name, delay=10.0)
     started = time.monotonic()
-    output = wait.cmd_wait([*names, "--timeout", "40"], client_of(fake))
+    output = wait.cmd_wait([*names, "--timeout", "100"], client_of(fake))
     elapsed = time.monotonic() - started
-    assert elapsed < 0.15
-    assert output.count("STATUS: still_working") == 5
+    assert elapsed < 0.45
+    assert output.count("STATUS: still_working") == 12
 
 
 def test_cmd_wait_any_initially_settled_wins_immediately(paths: Paths, fake: FakeHerdr) -> None:
@@ -2906,15 +2906,20 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
         paths.run_root, "HERDR_WORKSPACE_ID", "w1", "sheprd:Local:llstack"
     )
     original_locked = locks._locked
+    lock_timeouts: list[float] = []
 
     @contextmanager
     def contend(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        if "timeout_s" in kwargs:
+            lock_timeouts.append(float(kwargs["timeout_s"]))
+        elif len(args) > 1:
+            lock_timeouts.append(float(args[1]))
         ready = threading.Event()
 
         def hold() -> None:
             with original_locked(lock_path, "progress lock busy", 5.0):
                 ready.set()
-                time.sleep(0.052)
+                time.sleep(0.06)
 
         holder = threading.Thread(target=hold, daemon=True)
         holder.start()
@@ -2949,8 +2954,12 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
         return 0, "", ""
 
     monkeypatch.setattr(progress_module, "_run_sheprd", slow_run)
+    monkeypatch.setattr(locks, "POLL_INTERVAL_S", 0.01)
     started = time.monotonic()
-    result = ask.settle_ask("w1", 200, transport=client_of(fake), turn=turn)
+    result = ask.settle_ask("w1", 800, transport=client_of(fake), turn=turn)
     elapsed = time.monotonic() - started
     assert result == ask.Settlement("STATUS: cancelled", True)
-    assert elapsed < 0.28
+    assert elapsed < 1.5
+    assert len(lock_timeouts) >= 2
+    assert all(t <= 0.8 for t in lock_timeouts)
+    assert lock_timeouts[-1] < lock_timeouts[0] - 0.05
