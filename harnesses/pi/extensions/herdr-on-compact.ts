@@ -449,6 +449,33 @@ function getSessionEntries(ctx: ExtensionContext): unknown[] {
 	}
 }
 
+function compactionCount(entries: unknown[], eventEntry?: unknown): number {
+	const ids = new Set<string>();
+	const seen = new Set<unknown>();
+	let count = 0;
+	for (const raw of entries) {
+		const entry = asRecord(raw);
+		if (entry?.type !== "compaction") continue;
+		if (seen.has(raw)) continue;
+		const id = typeof entry.id === "string" && entry.id ? entry.id : null;
+		if (id && ids.has(id)) continue;
+		seen.add(raw);
+		if (id) ids.add(id);
+		count++;
+	}
+	const eventRecord = asRecord(eventEntry);
+	if (eventRecord && !seen.has(eventEntry)) {
+		const eventId = typeof eventRecord.id === "string" && eventRecord.id ? eventRecord.id : null;
+		if (!eventId || !ids.has(eventId)) count++;
+	}
+	return count;
+}
+
+function sessionHealthLine(count: number): string {
+	if (count < 4) return "";
+	return `\nSession health: compaction #${count} — finish the current PR/task cleanly, then suggest starting a fresh lead session for the next phase or batch.`;
+}
+
 function latestCompaction(entries: unknown[]): Record<string, unknown> | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = asRecord(entries[i]);
@@ -458,11 +485,14 @@ function latestCompaction(entries: unknown[]): Record<string, unknown> | null {
 }
 
 function compactionKey(entries: unknown[], eventEntryId?: unknown, summaryMessage?: Record<string, unknown>): string | null {
+	if (typeof eventEntryId === "string" && eventEntryId) return `entry:${eventEntryId}`;
 	const entry = latestCompaction(entries);
 	if (entry && typeof entry.id === "string" && entry.id) return `entry:${entry.id}`;
-	if (typeof eventEntryId === "string" && eventEntryId) return `entry:${eventEntryId}`;
 	if (summaryMessage && typeof summaryMessage.summary === "string") {
-		return `msg:${String(summaryMessage.timestamp ?? "")}:${summaryMessage.summary.slice(0, 128)}`;
+		const checkpointId = asRecord(summaryMessage.details)?.checkpointId;
+		if (typeof checkpointId === "string" && checkpointId) return `cp:${checkpointId}`;
+		const firstKept = typeof summaryMessage.firstKeptEntryId === "string" ? summaryMessage.firstKeptEntryId : "";
+		return `msg:${String(summaryMessage.timestamp ?? "")}:${firstKept}:${summaryMessage.summary.slice(0, 128)}`;
 	}
 	return null;
 }
@@ -487,28 +517,29 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 		const boundaryContent = new Map<string, string | null>();
 		const persistedKeys = new Set<string>();
 
-		const buildContent = (ctx: ExtensionContext): string | null => {
+		const buildContent = (ctx: ExtensionContext, count = 0, entries?: unknown[]): string | null => {
 			try {
 				const env = deps.env ?? process.env;
 				if (!isHerdrSession(env)) return null;
 				const skillDir = deps.skillDir !== undefined ? deps.skillDir : findSkillDir();
 				if (!skillDir || skillDir.trim() === "") return null;
 				const roster = safely(() => (deps.runHdLs ?? defaultRunHdLs)(skillDir), "").trim();
-				if (!roster && !isLeadSession(getSessionEntries(ctx))) return null;
+				if (!roster && !isLeadSession(getSessionEntries(ctx)) && !(entries && isLeadSession(entries))) return null;
 				const skill = safely(() => (deps.readSkill ?? defaultReadSkill)(skillDir), "");
 				const branch = safely(() => (deps.getGitBranch ?? defaultGetGitBranch)(ctx.cwd ?? process.cwd()), "").trim();
 				const branchLine = branch ? `\nBranch: ${branch}` : "";
-				if (!skill.trim()) return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}` : null;
-				return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}\n\n${skill}` : `${IDLE_HEADER}${branchLine}\n\n${skill}`;
+				const healthLine = sessionHealthLine(count);
+				if (!skill.trim()) return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}${healthLine}` : null;
+				return roster ? `${ROSTER_HEADER}\n${roster}${branchLine}${healthLine}\n\n${skill}` : `${IDLE_HEADER}${branchLine}${healthLine}\n\n${skill}`;
 			} catch {
 				return null;
 			}
 		};
 
-		const contentFor = (key: string | null, ctx: ExtensionContext): string | null => {
-			if (!key) return buildContent(ctx);
+		const contentFor = (key: string | null, ctx: ExtensionContext, count = 0, entries?: unknown[]): string | null => {
+			if (!key) return buildContent(ctx, count, entries);
 			if (boundaryContent.has(key)) return boundaryContent.get(key) ?? null;
-			const content = buildContent(ctx);
+			const content = buildContent(ctx, count, entries);
 			boundaryContent.set(key, content);
 			return content;
 		};
@@ -530,9 +561,12 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 
 		pi.on("session_compact", (event, ctx) => {
 			try {
-				const eventEntryId = (event as { compactionEntry?: { id?: unknown } }).compactionEntry?.id;
-				const key = compactionKey(getSessionEntries(ctx), eventEntryId);
-				const content = contentFor(key, ctx);
+				const eventEntry = (event as { compactionEntry?: unknown }).compactionEntry;
+				const eventEntryId = asRecord(eventEntry)?.id;
+				const entries = getSessionEntries(ctx);
+				const key = compactionKey(entries, eventEntryId);
+				const count = Math.max(1, compactionCount(entries, eventEntry));
+				const content = contentFor(key, ctx, count, entries);
 				if (content) persistOnce(key, content);
 			} catch {
 				return;
@@ -554,9 +588,12 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 				if (compIdx < 0) return;
 				if (messages.slice(compIdx + 1).some(isHerdrContextMessage)) return;
 				const summary = asRecord(messages[compIdx]);
-				const eventEntryId = (event as { compactionEntry?: { id?: unknown } }).compactionEntry?.id;
-				const key = compactionKey(getSessionEntries(ctx), eventEntryId, summary ?? undefined);
-				const content = contentFor(key, ctx);
+				const eventEntry = (event as { compactionEntry?: unknown }).compactionEntry;
+				const eventEntryId = asRecord(eventEntry)?.id;
+				const entries = getSessionEntries(ctx);
+				const key = compactionKey(entries, eventEntryId, summary ?? undefined);
+				const count = Math.max(1, compactionCount(entries, eventEntry));
+				const content = contentFor(key, ctx, count, entries);
 				if (!content) return;
 				persistOnce(key, content);
 				const next = [...messages];
@@ -589,7 +626,9 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 				if (entries.slice(compIdx + 1).some(isHerdrContextMessage)) return;
 				const compaction = asRecord(entries[compIdx]);
 				const key = compactionKey(entries, compaction?.id, compaction ?? undefined);
-				const content = contentFor(key, ctx);
+				const eventEntry = (event as { compactionEntry?: unknown }).compactionEntry ?? compaction ?? undefined;
+				const count = Math.max(1, compactionCount([...getSessionEntries(ctx), ...entries], eventEntry));
+				const content = contentFor(key, ctx, count, entries);
 				if (!content) return;
 				const next = [...entries];
 				next.splice(compIdx + 1, 0, {

@@ -976,7 +976,8 @@ def test_cmd_ask_logs_a_rejected_worker_brief(paths: Paths, fake: FakeHerdr) -> 
     assert event["role"] == "worker"
     assert event["project"] == str(paths.repo)
     assert "missing section(s) on their own line:" in event["reasons"][0]
-    assert all(reason != "Fix the brief per skills/brief/SKILL.md." for reason in event["reasons"])
+    assert all(reason != briefs.FIX_BRIEF_HINT for reason in event["reasons"])
+    assert all(reason != "Fix the brief per the brief skill." for reason in event["reasons"])
     assert all(reason == reason.strip() and reason for reason in event["reasons"])
 
 

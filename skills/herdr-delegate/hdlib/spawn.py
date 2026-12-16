@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -32,6 +33,22 @@ def fallback_text(fallback: Sequence[config.FallbackEntry]) -> str:
         for entry in fallback
     ]
     return json.dumps(payload, separators=(",", ":"))
+
+
+def _warn_stderr(message: str) -> None:
+    try:
+        fd: int | None = sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.write(fd, f"{message}\n".encode("utf-8", "replace"))
+        return
+    try:
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 
 def _pi_session_cwd(session: str) -> str | None:
@@ -409,6 +426,13 @@ def cmd_spawn(
         _admitted=_admitted,
         worktree=worktree,
     )
+    if os.environ.get("HD_CONFIG"):
+        try:
+            path = config.config_path()
+            if config.is_temp_config_path(path):
+                _warn_stderr(f"warning: HD_CONFIG points to temporary path {path}")
+        except (OSError, RuntimeError):
+            pass
     return output
 
 

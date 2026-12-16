@@ -12,6 +12,7 @@ from typing import Any
 
 import hdlib.ask as ask
 import hdlib.cli as cli
+import hdlib.config as hd_config
 import hdlib.env as hd_env
 import hdlib.gitops as gitops
 import hdlib.inspect as inspect
@@ -178,6 +179,148 @@ def write_reply(session: Path, text: str, tokens: int = 5000) -> None:
         },
     }
     session.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+
+def test_temp_config_path_detects_tmp_and_tmpdir() -> None:
+    assert hd_config.is_temp_config_path(Path("/tmp/example/config.json"))
+    assert hd_config.is_temp_config_path(
+        Path("/custom-tmp/config.json"), env={"TMPDIR": "/custom-tmp"}
+    )
+    assert not hd_config.is_temp_config_path(Path("/home/example/.config/hd/config.json"), env={})
+
+
+def test_temp_config_warning_on_spawn_stderr(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
+    captured = capsys.readouterr()
+    assert f"warning: HD_CONFIG points to temporary path {paths.config}" in captured.err
+    assert captured.out == ""
+
+
+def test_temp_config_runtime_error_does_not_abort_spawn(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+
+    def boom(path: Path, env: object = None) -> bool:
+        raise RuntimeError("symlink loop")
+
+    monkeypatch.setattr(hd_config, "is_temp_config_path", boom)
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
+
+
+def test_temp_config_broken_pipe_does_not_abort_spawn(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+
+    class BrokenStderr:
+        def write(self, text: str) -> int:
+            raise BrokenPipeError("closed")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("closed")
+
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
+
+
+def test_temp_config_closed_pipe_stderr_exits_zero_not_120(
+    paths: Paths, fake_pi: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    paths.session_dir.mkdir(parents=True, exist_ok=True)
+    tests_dir = Path(__file__).resolve().parent
+    skill_dir = tests_dir.parent
+    code = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        f"sys.path.insert(0, {str(tests_dir)!r})\n"
+        f"sys.path.insert(0, {str(skill_dir)!r})\n"
+        "from conftest import FakeTransport\n"
+        "import hdlib.cli as cli\n"
+        f"transport = FakeTransport(Path({str(paths.session_dir)!r}))\n"
+        "cli.main(['spawn', 'w1', 'worker'], transport=transport)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(skill_dir), str(tests_dir), env.get("PYTHONPATH", "")) if part
+    )
+    read_fd, write_fd = os.pipe()
+    completed: subprocess.CompletedProcess[str] | None = None
+    try:
+        os.close(read_fd)
+        read_fd = -1
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(paths.repo),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        if read_fd >= 0:
+            os.close(read_fd)
+        os.close(write_fd)
+    assert completed is not None
+    assert completed.returncode == 0
+    assert completed.stdout.startswith("spawned w1")
+
+
+def test_temp_config_no_warning_when_hd_config_unset(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    default_config = Path(os.environ["XDG_CONFIG_HOME"]) / "hd" / "config.json"
+    default_config.parent.mkdir(parents=True, exist_ok=True)
+    default_config.write_text(
+        json.dumps({"default": {"harness": "pi", "model": "prov/m1"}}), encoding="utf-8"
+    )
+    monkeypatch.delenv("HD_CONFIG")
+    line = spawn_pi(paths, fake_transport)
+    assert line.startswith("spawned w1")
+    captured = capsys.readouterr()
+    assert "temporary path" not in captured.err
+
+
+def test_temp_config_no_warning_for_non_temp_path(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    monkeypatch.setattr(hd_config, "is_temp_config_path", lambda path, env=None: False)
+    line = spawn_pi(paths, fake_transport)
+    assert line.startswith("spawned w1")
+    captured = capsys.readouterr()
+    assert "temporary path" not in captured.err
 
 
 def test_cmd_spawn_pi_records_state_and_starts_agent(

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import hdlib.brief as brief
+import hdlib.config as hd_config
 import hdlib.env as hd_env
 import hdlib.gates as gates
 import hdlib.journal as journal
@@ -339,7 +340,8 @@ def test_brief_validate_worker_acceptance_and_check() -> None:
     message = str(raised.value)
     assert "Traps" in message
     assert "Check must run a real verification command (rejected stub: true)" in message
-    assert "Fix the brief per skills/brief/SKILL.md." in message
+    assert "Fix the brief per the brief skill." in message
+    assert "skills/brief/SKILL.md" not in message
     with pytest.raises(HdError, match="Check command cannot be empty"):
         brief.validate_worker_brief(VALID_BRIEF, "")
 
@@ -1453,6 +1455,69 @@ def test_journal_ask_scout_claims_and_red_exit(tmp_path: Path) -> None:
     assert event["models"] == ["prov/m0", "prov/m1"]
     assert event["fallback_errors"] == ["boom", "bang"]
     assert event["role"] == "scout"
+
+
+def test_invalid_brief_hint_uses_brief_skill_wording() -> None:
+    missing = VALID_BRIEF.replace("Traps:\n- none — fixture\n", "")
+    with pytest.raises(HdError) as raised:
+        brief.validate_worker_brief(missing, brief.extract_check(VALID_BRIEF))
+    message = str(raised.value)
+    assert brief.FIX_BRIEF_HINT == "Fix the brief per the brief skill."
+    assert "Fix the brief per the brief skill." in message
+    assert "skills/brief/SKILL.md" not in message
+
+
+def test_journal_ask_temp_config_includes_config_when_hd_config_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "cfg.json"
+    monkeypatch.setenv("HD_CONFIG", str(cfg))
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert event["config"] == str(cfg)
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line["config"] == str(cfg)
+
+
+def test_journal_ask_surrogate_hd_config_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = os.fsdecode(b"/tmp/bad\xffcfg.json")
+    monkeypatch.setenv("HD_CONFIG", bad)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert "config" in event
+    expected = os.fsencode(bad).decode("utf-8", "backslashreplace")
+    assert event["config"] == expected
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line["config"] == expected
+
+
+def test_journal_ask_empty_hd_config_includes_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HD_CONFIG", "")
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert event["config"] == str(hd_config.config_path())
+    line = json.loads((run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert line["config"] == event["config"]
+    monkeypatch.delenv("HD_CONFIG")
+    unset_event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert "config" not in unset_event
+
+
+def test_journal_ask_omits_config_when_hd_config_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HD_CONFIG", raising=False)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert "config" not in event
 
 
 def test_journal_note_appends_note_event(tmp_path: Path) -> None:

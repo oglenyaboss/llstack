@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import gitops
+from . import config, gitops
 from .verify import Claims
 
 INTEGER = re.compile(r"-?[0-9]+")
@@ -162,6 +163,8 @@ def journal_ask(
         "gate_end_ts": int(moment.timestamp()),
         "provider_errors": _error_lines(directory, name, "provider-errors"),
     }
+    if "HD_CONFIG" in os.environ:
+        event["config"] = os.fsencode(config.config_path()).decode("utf-8", "backslashreplace")
     _append(root / "journal.jsonl", event)
     return event
 
