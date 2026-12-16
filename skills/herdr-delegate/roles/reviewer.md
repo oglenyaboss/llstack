@@ -30,7 +30,7 @@ For every changed export, enum value, and string key (event, route, query/cache 
 ## Evidence
 
 Each finding carries:
-- its location and the offending line, on one line: `path:line` — `offending line`, the path relative to your cwd and the quote copied verbatim from that line with no backticks, backslash escapes, or `...` elisions (when a line contains backticks, quote a clean contiguous substring beside them). hd checks each quote against the file and sends mismatches back to you.
+- its location and the offending line, on one line: `path:line` — `offending line`, the path relative to your cwd and the quote copied verbatim from that line with no backticks, backslash escapes, or `...` elisions inside the quote (when a line contains backticks, quote a clean contiguous substring beside them). Example — bad: `ask.py:35` — `DEFAULT_TIMEOUT` (shorthand path and summarized name); good: `skills/herdr-delegate/hdlib/ask.py:35` — `DEFAULT_TIMEOUT_MS = 540000`. `hd` checks the quote against the file within three lines of the cited line (`±3`, whitespace ignored) and sends mismatches back to you.
 - a failure scenario: the input or state, and the wrong result it produces. When the scenario is cheap to run (a pure function, a test, a short script), run it and quote the output.
 - `Confidence: high` or `Confidence: medium`. A defect you rate below medium stays out of the report.
 

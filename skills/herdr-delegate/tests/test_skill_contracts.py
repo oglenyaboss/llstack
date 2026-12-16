@@ -186,8 +186,8 @@ def test_advisor_documented_in_skill_and_root_docs() -> None:
             assert "advisor" in path.read_text(encoding="utf-8"), f"{path}: missing advisor"
 
 
-def test_experimental_ui_docs_contract() -> None:
-    doc = (SKILL / "experimental" / "ui.md").read_text(encoding="utf-8")
+def test_ui_docs_contract() -> None:
+    doc = (SKILL / "references" / "ui.md").read_text(encoding="utf-8")
     for fragment in (
         "proposal-only",
         "non-primary",
@@ -199,11 +199,16 @@ def test_experimental_ui_docs_contract() -> None:
         "missing named selectors",
         "exit 2",
         "omitted unnamed elements",
+        "IA stop-gate",
+        "rough IA skeleton",
+        "../experimental/style-diff.mjs",
     ):
-        assert fragment in doc, f"experimental/ui.md: missing {fragment}"
+        assert fragment in doc, f"references/ui.md: missing {fragment}"
+    assert "Off by default" not in doc, "references/ui.md: still marked off by default"
     assert "does not detect missing elements" not in doc, (
-        "experimental/ui.md: stale style-diff.mjs limit wording"
+        "references/ui.md: stale style-diff.mjs limit wording"
     )
+    assert not (SKILL / "experimental" / "ui.md").exists(), "experimental/ui.md should be moved"
 
 
 def test_designer_and_ui_critic_documented_in_skill_and_root_docs() -> None:

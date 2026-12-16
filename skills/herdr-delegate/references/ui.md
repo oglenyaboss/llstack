@@ -1,6 +1,6 @@
-# UI prototyping and verification (experimental reference)
+# UI prototyping and verification
 
-Experimental add-on to `herdr-delegate`. Off by default: it does not change the Loop, and it never weakens a review gate. This is the Operate 2026 playbook for brownfield B2B/SaaS screens inside an existing app shell. `hd` below is the delegate driver.
+`herdr-delegate` UI playbook. It does not change the Loop, and it never weakens a review gate. This is the Operate 2026 playbook for brownfield B2B/SaaS screens inside an existing app shell. `hd` below is the delegate driver.
 
 Prefer prototyping the **shipping `View`**, not a second copy of it. Render the same `View` in two hosts:
 
@@ -12,9 +12,9 @@ When shared primitives do not exist yet (or for non-app artifacts such as emails
 
 ## Track 1 — uncertain IA: `designer` (proposal-only)
 
-For a new or redesigned screen where layout and interaction are not settled, spawn the experimental pi-only non-builtin `designer` slot (explicit strong `<model>`, `"fallback": []`; see [../SKILL.md](../SKILL.md#configuration)) in a dedicated non-primary git worktree (`hd wt create <name>` or `git worktree add <dir>`). Worktree exclusivity is enforced within the calling lead's session-scoped run directory.
+For a new or redesigned screen where layout and interaction are not settled, spawn the pi-only non-builtin `designer` slot (explicit strong `<model>`, `"fallback": []`; see [../SKILL.md](../SKILL.md#configuration)) in a dedicated non-primary git worktree (`hd wt create <name>`; manual `git worktree add` only as a one-line fallback). Worktree exclusivity is enforced within the calling lead's session-scoped run directory.
 
-Before the first `designer` run on an unsettled screen, align a 5-line text IA outline with the owner (screen hierarchy, required entities/actions, and shared-layout invariants) and include it in the Design Brief so visual exploration stays within the agreed structure.
+**IA stop-gate (2 steps).** Step 1: the `designer` renders a rough IA skeleton only — hierarchy, tabs, and main transitions, with no a11y, scroll, or full-field polish — until the owner approves the structure. Step 2: only after the owner approves the structure does the `designer` detail the approved structure. If the structure is rejected twice, stop and align with the owner on structure before iterating further; do not keep detailing a rejected skeleton.
 
 Send a **Design Brief** containing:
 
@@ -51,12 +51,12 @@ Keep the existing checks around that loop:
 - **Anti-drift lint:** enforce semantic tokens (no raw colors or ungoverned control radii) on the actual authored style surfaces — including component stylesheets, not just templates — in the project's `Check` / CI. Source lint catches raw literals, not wrong token choices or missing layout properties such as padding; runtime/sidekick checks must cover rendered invariants.
 - **Runtime acceptance:** assert observable rendered behavior and applicable edge states in `Acceptance` (e.g., narrow viewport + longest supported name with no horizontal scroll, rendered input inset/padding, keyboard focus visibility, failed load + retry action).
 - **Before showing the user:** the sidekick verifies the integrated screen on the stand across applicable desktop and mobile viewports with 3 to 5 representative records (including longest names, empty/error states, and rare states) and reports concrete observations or logs, not "looks good."
-- **Optional `style-diff.mjs`:** `node style-diff.mjs <spec.json>` (loads Playwright from the project's `node_modules`; run bare for spec format) remains available when comparing two distinct visual references (e.g., an external HTML sketch vs. implementation), not as a `View`-to-itself check. It reports missing named selectors with exit 2, but compares first-match computed styles of named selectors only and cannot detect omitted unnamed elements.
+- **Optional `style-diff.mjs`:** `node ../experimental/style-diff.mjs <spec.json>` (loads Playwright from the project's `node_modules`; run bare for spec format) remains available when comparing two distinct visual references (e.g., an external HTML sketch vs. implementation), not as a `View`-to-itself check. It reports missing named selectors with exit 2, but compares first-match computed styles of named selectors only and cannot detect omitted unnamed elements.
 - **TUI:** launch the renderer with fixture state; acceptance is `keys → expected tmux capture-pane -p output`. Before showing the user, the sidekick drives every key path (switching, input, paste, exit, mouse) in tmux on real data and lists what breaks. PNG frames only for colors.
 
 ## Optional `ui-critic`
 
-Off by default, on-demand like `skeptic`: run `ui-critic` only on owner request or after two rejected compositions on the same screen. It is an experimental pi-only read-only non-builtin slot (explicit strong `<model>`, no fallback chain; see [../roles/ui-critic.md](../roles/ui-critic.md)):
+On-demand like `skeptic`: run `ui-critic` only on owner request or after two rejected compositions on the same screen. It is a pi-only read-only non-builtin slot (explicit strong `<model>`, no fallback chain; see [../roles/ui-critic.md](../roles/ui-critic.md)):
 
 - the brief forbids `Check:`, `Scope:`, and `Red:` — evidence paths are inputs to inspect, never an editable Scope;
 - no code `claims` check, no autofix, and no PR review credit;
@@ -66,4 +66,4 @@ It reports only concrete task failures, one per finding — `Task attempted → 
 
 ## Status
 
-Experimental. Evolving from the standalone-HTML + `style-diff.mjs` workflow (used on two projects, where `style-diff.mjs` ran rarely) toward the proposal-only `designer` track above plus project CSS lint and sidekick rendered checks. Keep what reduces defects found after "done"; drop what does not. `style-diff.mjs` needs Node and Playwright installed in the project, so it does not run in the offline test suite.
+Evolving from the standalone-HTML + `style-diff.mjs` workflow (used on two projects, where `style-diff.mjs` ran rarely) toward the proposal-only `designer` track above plus project CSS lint and sidekick rendered checks. Keep what reduces defects found after "done"; drop what does not. `style-diff.mjs` needs Node and Playwright installed in the project, so it does not run in the offline test suite.

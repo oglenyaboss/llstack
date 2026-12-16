@@ -25,7 +25,7 @@ So every step in llstack treats the output of the step before it as a claim and 
 | "This set of issues can run in parallel" | The epic gets a dependency graph with waves; siblings in a wave share no files, as do disjoint slices of one issue |
 | "Done" | `hd` runs the Check, reverts the implementation to prove the tests fail without it, and flags files outside Scope |
 | "Safe to merge" | A script maps the diff onto a risk table; the tier sets reviewers, evidence and owner sign-off |
-| "Shipped" | Only the owner's acceptance closes an issue. Merged and deployed are separate, earlier events |
+| "Shipped" | A merged PR closes its issues; deployed and owner-accepted are separate, later events |
 
 And when something still slips through, the question is which step should have caught it.
 
@@ -95,7 +95,7 @@ Wave 0 (serial): shared contract, schema, hotspots + live-surface pre-flight
 Wave 0 lands the shared types and touchy files first and runs the live-surface pre-flight proving the capability acceptance needs, so the leaves build on a fixed contract. Leaves in one wave never share a file in Scope, and each runs in its own `hd` worktree. One last issue owns the seams and tests them end to end, and the terminal `Acceptance / Holdout` child after the seam owner verifies the assembled build once on the live surface. When requested, the skeptic checks the graph too: overlapping Scope, a missing live-surface pre-flight, a missing seam owner or terminal `Acceptance / Holdout` child, drift between the diagram and `blocked_by`.
 
 > [!NOTE]
-> Parallel waves are the default for disjoint ready issues or disjoint non-trivial slices of one issue with a fixed contract and non-overlapping Scope. Tightly coupled modules and `xs` edits stay in one worker.
+> Parallelism is the default with no fixed cap: every disjoint ready issue and every disjoint non-trivial slice of one issue with a fixed contract and non-overlapping Scope runs at once via `hd wt` + direct `hd wait --any`. Serialize only by explicit exception — overlapping Scope or a shared hotspot, `blocked_by`, an `xs` edit, a tightly coupled module, or an explicit owner request — and even then pipeline `scout`/brief prep for the next task alongside review/gates of the current PR.
 
 ## Run: "done" is a claim
 
@@ -132,7 +132,7 @@ medium: skills/herdr-delegate/tests/test_hdlib_gates.py
 | Review | none | one reviewer | one strong reviewer |
 | Evidence in the PR | none | test output or a screenshot | test output, a screenshot and a rollback |
 | e2e before merge | none | none | the affected specs |
-| The owner | nothing, the lead merges | autonomous in `execution-loop` / pre-approved runs, else "ok" on evidence | autonomous after strong review, stand acceptance before deploy |
+| The owner | nothing — the lead merges, issues close on merge | autonomous after review, else "ok" on evidence | autonomous after strong review, stand acceptance before deploy |
 
 Merging into a branch that auto-deploys to live production requires explicit owner confirmation on the exact commit for every tier; see [review-policy.md](skills/pr-risk/references/review-policy.md). The tier can go up, never down. The risk table itself is High, so a change to it cannot lower its own tier. Reviewers get a budgeted review pack instead of the whole repo.
 
@@ -141,11 +141,11 @@ Merging into a branch that auto-deploys to live production requires explicit own
 | Event | Proves |
 |---|---|
 | Worker done | The code was written and the Check passed |
-| PR merged | The gate for its tier passed |
+| PR merged | The gate for its tier passed; its issues close |
 | Deployed | The artifact runs somewhere |
 | Owner accepted | The behavior is right where the owner uses it |
 
-Only the last one closes an issue. Anything redone after merge gets a `rework` label and one question: which layer should have caught it? Capture, readiness, the run, review, or a decision nobody wrote down. A finding caught twice becomes a check.
+A merged PR closes its issues; owner acceptance is a later, separate event. Anything redone after merge gets a `rework` label and one question: which layer should have caught it? Capture, readiness, the run, review, or a decision nobody wrote down. A finding caught twice becomes a check.
 
 ## What's inside
 
@@ -174,8 +174,8 @@ Experimental pieces live under `experimental/` folders while I test them in dail
 | scout | A read-only agent that maps code and returns `path:line` facts. |
 | skeptic | A fresh strong-model agent that tries to disprove a spec before it is ready. |
 | advisor | An experimental read-only agent that compares options at an unresolved fork before the spec or brief is written. |
-| designer | An experimental pi-only agent that proposes a UI screen in an isolated worktree for owner review; its diff is never merged directly. |
-| ui-critic | An experimental pi-only read-only agent that attempts UI tasks on the rendered screen and reports only concrete task failures; never approval or review credit. |
+| designer | A pi-only agent that proposes a UI screen in an isolated worktree for owner review; its diff is never merged directly. |
+| ui-critic | A pi-only read-only agent that attempts UI tasks on the rendered screen and reports only concrete task failures; never approval or review credit. |
 | sidekick | A long-lived agent that runs tests, builds and stands, and reports a few numbers and a log path. |
 | brief | The task text: requirements, Scope, traps, acceptance cases and a Check command. |
 | Scope | The files a brief allows the executor to change. |
@@ -207,7 +207,7 @@ just check
 
 `just check` runs Python formatting, lint, strict type checking and tests, plus the Pi extension tests with Bun. Run `just pi-test` for Pi alone. CI runs Python 3.9 and 3.13 on Linux and macOS, and Bun on Linux.
 
-`hd` uses only the Python standard library at runtime. Its tests use a fake `herdr` in `skills/herdr-delegate/tests/pyfake/` and need no Herdr, model or network.
+`hd` uses only the Python standard library at runtime. Its tests use fake `pi` and `sheprd` shims in `skills/herdr-delegate/tests/pyfake/` and need no Herdr, model or network.
 
 ## Credits
 

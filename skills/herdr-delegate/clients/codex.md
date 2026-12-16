@@ -24,7 +24,7 @@ while (result.session_id !== undefined) {
 text({exit_code: result.exit_code, output});
 ```
 
-For independent asks, run this launch-and-wait function for each command inside one cell with `Promise.allSettled`, then inspect every result. When doing independent work first, retain the launched processes' `session_id` values and use the same in-cell wait loop once ready to wait.
+For independent asks, parallelism is the default with no fixed cap: submit each brief synchronously with `hd ask <name> @brief.md --no-wait --timeout 540000` (so brief/gate rejections surface immediately), then wait on the group in one foreground `functions.exec` cell with `hd wait --any <name1> <name2> ... --timeout 540000` and act as soon as the first agent finishes, using the same in-cell wait loop. Never wrap `hd ask` or `hd wait` in `codemode` or `Promise.allSettled`: always use the direct foreground `hd wait --any` recipe, so no sandbox or cell deadline can kill the shell mid-wait. When doing independent work first, retain the launched processes' `session_id` values and use the same in-cell wait loop once ready to wait.
 
 Respect higher-priority session requirements for progress updates or maximum blocking waits: shorten the outer yield only when those require returning control. Such sessions cannot promise zero intermediate model calls.
 

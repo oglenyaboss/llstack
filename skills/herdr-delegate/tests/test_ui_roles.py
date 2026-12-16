@@ -784,9 +784,10 @@ def test_ui_docs_contracts() -> None:
     for kind in ("designer_worktree", "designer_brief", "ui_critic_brief"):
         assert kind in skill, f"SKILL.md: missing rejected kind {kind}"
     assert "The only worker executor is `pi`" in skill
-    assert "the experimental UI roles are pi-only" in skill
+    assert "`designer` and `ui-critic` are pi-only" in skill
+    assert "the experimental UI roles" not in skill
     assert "executors/zcode.md" not in skill
-    ui = (SKILL / "experimental" / "ui.md").read_text(encoding="utf-8")
+    ui = (SKILL / "references" / "ui.md").read_text(encoding="utf-8")
     assert "within the calling lead's session-scoped run directory" in ui
     assert "calling lead pane's run directory" not in ui
 

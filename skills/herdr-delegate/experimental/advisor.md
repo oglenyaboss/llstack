@@ -34,7 +34,7 @@ Launch from your client's shell tool; the brief template is [advisor-brief.md](a
 
 ```
 hd spawn adv advisor
-hd ask adv @advisor-brief.md --timeout 600000
+hd ask adv @advisor-brief.md --timeout 540000
 hd ask adv "The owner picked B; does that change the tradeoff?"  # live follow-up on the same session
 
 hd stop adv                   # only when you need to resume later
