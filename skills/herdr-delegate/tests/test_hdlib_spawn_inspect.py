@@ -244,6 +244,51 @@ def test_temp_config_broken_pipe_does_not_abort_spawn(
     assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
 
 
+def test_temp_config_closed_pipe_stderr_exits_zero_not_120(
+    paths: Paths, fake_pi: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(paths.tmp))
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    paths.session_dir.mkdir(parents=True, exist_ok=True)
+    tests_dir = Path(__file__).resolve().parent
+    skill_dir = tests_dir.parent
+    code = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        f"sys.path.insert(0, {str(tests_dir)!r})\n"
+        f"sys.path.insert(0, {str(skill_dir)!r})\n"
+        "from conftest import FakeTransport\n"
+        "import hdlib.cli as cli\n"
+        f"transport = FakeTransport(Path({str(paths.session_dir)!r}))\n"
+        "cli.main(['spawn', 'w1', 'worker'], transport=transport)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(skill_dir), str(tests_dir), env.get("PYTHONPATH", "")) if part
+    )
+    read_fd, write_fd = os.pipe()
+    completed: subprocess.CompletedProcess[str] | None = None
+    try:
+        os.close(read_fd)
+        read_fd = -1
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(paths.repo),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        if read_fd >= 0:
+            os.close(read_fd)
+        os.close(write_fd)
+    assert completed is not None
+    assert completed.returncode == 0
+    assert completed.stdout.startswith("spawned w1")
+
+
 def test_temp_config_no_warning_when_hd_config_unset(
     paths: Paths,
     fake_transport: FakeTransport,

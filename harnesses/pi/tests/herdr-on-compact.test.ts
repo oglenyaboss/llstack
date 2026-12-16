@@ -221,6 +221,33 @@ describe("herdr-on-compact", () => {
 		expect(String(result.entries[1]?.content)).toContain("Session health: compaction #4");
 	});
 
+	test("R1 five sequential context-prune drafts with a shared summary prefix keep distinct health lines", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const branch: Record<string, unknown>[] = [];
+		const ctx = makeCtx(branch);
+		const summary = "x".repeat(150);
+		const contents: string[] = [];
+		for (let i = 1; i <= 5; i++) {
+			const draft = {
+				type: "compaction",
+				summary,
+				firstKeptEntryId: `m${i}`,
+				details: { source: "context-prune", checkpointId: `cp${i}` },
+			};
+			const result = api.emit("turn_end", { outcome: "completed", entries: [draft] }, ctx) as {
+				entries: Record<string, unknown>[];
+			};
+			expect(result.entries.length).toBe(2);
+			expect(result.entries[0]?.type).toBe("compaction");
+			expect(result.entries[1]?.type).toBe("custom_message");
+			contents.push(String(result.entries[1]?.content));
+			branch.push(...result.entries);
+		}
+		for (const content of contents.slice(0, 3)) expect(content).not.toContain("Session health:");
+		expect(contents[3]).toContain("Session health: compaction #4");
+		expect(contents[4]).toContain("Session health: compaction #5");
+	});
+
 	test("F3 session_compact pending c4 while branch ends at c3 sends second message with #4", () => {
 		const api = install({ runHdLs: () => ROSTER });
 		const branch = Array.from({ length: 3 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));

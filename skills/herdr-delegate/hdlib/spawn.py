@@ -35,6 +35,22 @@ def fallback_text(fallback: Sequence[config.FallbackEntry]) -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
+def _warn_stderr(message: str) -> None:
+    try:
+        fd: int | None = sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.write(fd, f"{message}\n".encode("utf-8", "replace"))
+        return
+    try:
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
 def _pi_session_cwd(session: str) -> str | None:
     try:
         with Path(session).open(encoding="utf-8", errors="replace") as handle:
@@ -414,7 +430,7 @@ def cmd_spawn(
         try:
             path = config.config_path()
             if config.is_temp_config_path(path):
-                print(f"warning: HD_CONFIG points to temporary path {path}", file=sys.stderr)
+                _warn_stderr(f"warning: HD_CONFIG points to temporary path {path}")
         except (OSError, RuntimeError):
             pass
     return output

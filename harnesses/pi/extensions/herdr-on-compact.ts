@@ -489,7 +489,10 @@ function compactionKey(entries: unknown[], eventEntryId?: unknown, summaryMessag
 	const entry = latestCompaction(entries);
 	if (entry && typeof entry.id === "string" && entry.id) return `entry:${entry.id}`;
 	if (summaryMessage && typeof summaryMessage.summary === "string") {
-		return `msg:${String(summaryMessage.timestamp ?? "")}:${summaryMessage.summary.slice(0, 128)}`;
+		const checkpointId = asRecord(summaryMessage.details)?.checkpointId;
+		if (typeof checkpointId === "string" && checkpointId) return `cp:${checkpointId}`;
+		const firstKept = typeof summaryMessage.firstKeptEntryId === "string" ? summaryMessage.firstKeptEntryId : "";
+		return `msg:${String(summaryMessage.timestamp ?? "")}:${firstKept}:${summaryMessage.summary.slice(0, 128)}`;
 	}
 	return null;
 }
