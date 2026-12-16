@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -409,6 +410,10 @@ def cmd_spawn(
         _admitted=_admitted,
         worktree=worktree,
     )
+    if os.environ.get("HD_CONFIG"):
+        path = config.config_path()
+        if config.is_temp_config_path(path):
+            print(f"warning: HD_CONFIG points to temporary path {path}", file=sys.stderr)
     return output
 
 

@@ -40,6 +40,7 @@ RED_GREEN = (
 )
 STUB_CHECKS = ("true", ":", "git diff --check")
 STUB_PART = "--listTests"
+FIX_BRIEF_HINT = "Fix the brief per the brief skill."
 
 
 def is_red_skip(value: str) -> bool:
@@ -335,4 +336,4 @@ def validate_worker_brief(brief: str, check: str) -> None:
     if check_report:
         report = f"{report}\n{check_report}" if report else check_report
     if report:
-        raise HdError(f"{report}\nFix the brief per skills/brief/SKILL.md.")
+        raise HdError(f"{report}\n{FIX_BRIEF_HINT}")

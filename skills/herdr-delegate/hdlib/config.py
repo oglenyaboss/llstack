@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +61,16 @@ def config_path(env: Mapping[str, str] | None = None) -> Path:
     cache = source.get("XDG_CONFIG_HOME")
     base = Path(cache) if cache else environment.home(source) / ".config"
     return base / "hd" / "config.json"
+
+
+def is_temp_config_path(path: Path, env: Mapping[str, str] | None = None) -> bool:
+    source = environment.environment(env)
+    resolved = path.resolve()
+    candidates = {Path("/tmp").resolve(), Path(tempfile.gettempdir()).resolve()}
+    tmpdir = source.get("TMPDIR")
+    if tmpdir:
+        candidates.add(Path(tmpdir).resolve())
+    return any(resolved == base or base in resolved.parents for base in candidates)
 
 
 def reject_legacy_env(path: str | Path, env: Mapping[str, str] | None = None) -> None:

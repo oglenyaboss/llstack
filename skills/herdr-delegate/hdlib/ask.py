@@ -687,7 +687,7 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
             reasons = [
                 line.strip()
                 for line in str(error).splitlines()
-                if line.strip() and line.strip() != "Fix the brief per skills/brief/SKILL.md."
+                if line.strip() and line.strip() != briefs.FIX_BRIEF_HINT
             ]
             _log_rejected(
                 name,
@@ -706,7 +706,7 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
             reasons = [
                 line.strip()
                 for line in str(error).splitlines()
-                if line.strip() and line.strip() != "Fix the brief per skills/brief/SKILL.md."
+                if line.strip() and line.strip() != briefs.FIX_BRIEF_HINT
             ]
             _log_rejected(
                 name,

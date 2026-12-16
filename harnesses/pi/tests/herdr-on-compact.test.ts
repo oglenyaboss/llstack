@@ -183,6 +183,43 @@ describe("herdr-on-compact", () => {
 		expect(content.endsWith(SKILL)).toBe(true);
 	});
 
+	test("R3 no session health warning for compactions 1-3", () => {
+		for (const n of [1, 2, 3]) {
+			const api = install({ runHdLs: () => ROSTER });
+			const entries = Array.from({ length: n }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
+			api.emit("session_compact", {}, makeCtx(entries));
+			expect(api.sent.length).toBe(1);
+			const content = api.sent[0]?.message.content as string;
+			expect(content).not.toContain("Session health:");
+		}
+	});
+
+	test("R3 session health warning starts at compaction #4", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const entries = Array.from({ length: 4 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
+		api.emit("session_compact", {}, makeCtx(entries));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).toContain("Session health: compaction #4 — finish the current PR/task cleanly, then suggest starting a fresh lead session for the next phase or batch.");
+	});
+
+	test("R3 session health warning counts compaction #5 and above", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const entries = Array.from({ length: 5 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
+		api.emit("session_compact", { compactionEntry: entries[4] }, makeCtx(entries));
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content as string;
+		expect(content).toContain("Session health: compaction #5");
+	});
+
+	test("R3 turn_end counts compactions from event entries", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const entries = Array.from({ length: 4 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
+		const result = api.emit("turn_end", { outcome: "completed", entries }, makeCtx([])) as { entries: Record<string, unknown>[] };
+		expect(result.entries.length).toBe(5);
+		expect(String(result.entries[4]?.content)).toContain("Session health: compaction #4");
+	});
+
 	test("R2 an existing herdr-on-compact entry marks the session as a lead session", () => {
 		expect(isLeadSession([{ type: "custom_message", customType: "herdr-on-compact", content: SKILL }])).toBe(true);
 		const api = install({ runHdLs: () => "" });

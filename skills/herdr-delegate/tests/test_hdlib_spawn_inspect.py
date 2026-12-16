@@ -12,6 +12,7 @@ from typing import Any
 
 import hdlib.ask as ask
 import hdlib.cli as cli
+import hdlib.config as hd_config
 import hdlib.env as hd_env
 import hdlib.gitops as gitops
 import hdlib.inspect as inspect
@@ -178,6 +179,62 @@ def write_reply(session: Path, text: str, tokens: int = 5000) -> None:
         },
     }
     session.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+
+def test_temp_config_path_detects_tmp_and_tmpdir() -> None:
+    assert hd_config.is_temp_config_path(Path("/tmp/example/config.json"))
+    assert hd_config.is_temp_config_path(
+        Path("/custom-tmp/config.json"), env={"TMPDIR": "/custom-tmp"}
+    )
+    assert not hd_config.is_temp_config_path(Path("/home/example/.config/hd/config.json"), env={})
+
+
+def test_temp_config_warning_on_spawn_stderr(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    line = spawn_pi(paths, fake_transport)
+    assert line == f"spawned w1 role=worker model=prov/m1 cwd={paths.repo}"
+    captured = capsys.readouterr()
+    assert f"warning: HD_CONFIG points to temporary path {paths.config}" in captured.err
+    assert captured.out == ""
+
+
+def test_temp_config_no_warning_when_hd_config_unset(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    default_config = Path(os.environ["XDG_CONFIG_HOME"]) / "hd" / "config.json"
+    default_config.parent.mkdir(parents=True, exist_ok=True)
+    default_config.write_text(
+        json.dumps({"default": {"harness": "pi", "model": "prov/m1"}}), encoding="utf-8"
+    )
+    monkeypatch.delenv("HD_CONFIG")
+    line = spawn_pi(paths, fake_transport)
+    assert line.startswith("spawned w1")
+    captured = capsys.readouterr()
+    assert "temporary path" not in captured.err
+
+
+def test_temp_config_no_warning_for_non_temp_path(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    monkeypatch.setattr(hd_config, "is_temp_config_path", lambda path, env=None: False)
+    line = spawn_pi(paths, fake_transport)
+    assert line.startswith("spawned w1")
+    captured = capsys.readouterr()
+    assert "temporary path" not in captured.err
 
 
 def test_cmd_spawn_pi_records_state_and_starts_agent(
