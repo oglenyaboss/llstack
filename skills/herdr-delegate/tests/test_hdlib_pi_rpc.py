@@ -14,13 +14,19 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from hdlib import pi_rpc
 from hdlib.errors import HdError
 from hdlib.pi_rpc import RpcTransport
-from hdlib.transport import ProgressSinkSpec, ProgressTarget, TurnResult, WorkerLaunch
+from hdlib.transport import (
+    ProgressSinkSpec,
+    ProgressTarget,
+    TurnResult,
+    WorkerLaunch,
+    WorkerStatus,
+)
 
 SKILL = Path(__file__).resolve().parents[1]
 PYFAKE = Path(__file__).resolve().parent / "pyfake"
@@ -2111,3 +2117,140 @@ def test_rpc_peek_reads_only_log_tail_for_large_logs(
     peeked_huge = transport.peek(case.run_dir, "w1", 2)
     assert peeked_huge.endswith("END-MARKER")
     assert len(peeked_huge.encode("utf-8")) <= pi_rpc.PEEK_LOG_TAIL_BYTES
+
+
+class _OpPromptFakeStdin:
+    def write(self, data: bytes) -> int:
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+class _OpPromptFakePi:
+    def __init__(self) -> None:
+        self.stdin = _OpPromptFakeStdin()
+        self.pid = 424242
+
+    def poll(self) -> int | None:
+        return None
+
+
+class _OpPromptBlockingSink:
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.calls: list[str] = []
+
+    def _wait(self, label: str) -> None:
+        self.started.set()
+        self.release.wait(timeout=10.0)
+        self.calls.append(label)
+
+    def refresh(
+        self,
+        target: ProgressTarget | None,
+        run_dir: Path,
+        name: str,
+        status: WorkerStatus | None,
+    ) -> None:
+        self._wait("refresh")
+
+    def clear_worker(self, target: ProgressTarget | None, run_dir: Path, name: str) -> None:
+        self._wait("clear")
+
+    def finish_worker(
+        self, target: ProgressTarget | None, run_dir: Path, name: str, outcome: str
+    ) -> None:
+        self._wait(f"finish:{outcome}")
+
+
+def _make_op_prompt_holder(run_dir: Path) -> tuple[pi_rpc._Holder, _OpPromptBlockingSink]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sink = _OpPromptBlockingSink()
+    holder = pi_rpc._Holder(run_dir, "w1", 1, run_dir / "launch.json")
+    holder._meta = {"generation": 1, "next_turn_id": 1, "state": "idle"}
+    holder._ready = True
+    holder._pi = cast(Any, _OpPromptFakePi())
+    holder._sink = cast(Any, sink)
+    holder._schedule_sink_refresh(holder._status_snapshot(state="starting"))
+    assert sink.started.wait(timeout=2.0)
+    return holder, sink
+
+
+def test_holder_op_prompt_returns_before_blocked_settle_persist_releases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder, sink = _make_op_prompt_holder(tmp_path / "run")
+    release_persist = threading.Event()
+    persist_started = threading.Event()
+    settle_ref: dict[str, threading.Thread] = {}
+    original_persist = pi_rpc._persist_turn_result
+
+    def blocking_persist(
+        persist_run_dir: Path, name: str, result: TurnResult, request_id: str | None = None
+    ) -> None:
+        persist_started.set()
+        release_persist.wait(timeout=10.0)
+        original_persist(persist_run_dir, name, result, request_id)
+
+    monkeypatch.setattr(pi_rpc, "_persist_turn_result", blocking_persist)
+
+    def fake_send(payload: Mapping[str, Any]) -> None:
+        settle_thread = threading.Thread(
+            target=lambda: holder._on_pi_event({"type": "agent_settled"}), daemon=True
+        )
+        settle_ref["thread"] = settle_thread
+        settle_thread.start()
+        persist_started.wait(timeout=5.0)
+
+    monkeypatch.setattr(holder, "_send_pi", fake_send)
+    responses: list[dict[str, Any]] = []
+    prompt_thread = threading.Thread(
+        target=lambda: responses.append(holder._op_prompt("go")), daemon=True
+    )
+    prompt_finished_before_release = False
+    prompt_elapsed = 0.0
+    sink_pending_after_settle: tuple[str, Any] | None = None
+    try:
+        started = time.monotonic()
+        prompt_thread.start()
+        prompt_thread.join(timeout=1.5)
+        prompt_elapsed = time.monotonic() - started
+        prompt_finished_before_release = not prompt_thread.is_alive()
+    finally:
+        release_persist.set()
+        prompt_thread.join(timeout=5.0)
+        settle_thread = settle_ref.get("thread")
+        if settle_thread is not None:
+            settle_thread.join(timeout=5.0)
+        sink_pending_after_settle = holder._sink_pending
+        sink.release.set()
+        holder._stop_sink_thread()
+    assert prompt_finished_before_release
+    assert prompt_elapsed < 1.5
+    assert responses == [{"ok": True, "turn_id": 1}]
+    settle_thread = settle_ref.get("thread")
+    assert settle_thread is not None
+    assert not settle_thread.is_alive()
+    assert holder._current_turn_id is None
+    assert sink_pending_after_settle == ("finish", ("done", 1))
+
+
+def test_holder_op_prompt_stale_refresh_does_not_overwrite_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder, sink = _make_op_prompt_holder(tmp_path / "run")
+
+    def fake_send(payload: Mapping[str, Any]) -> None:
+        holder._on_pi_event({"type": "agent_settled"})
+
+    monkeypatch.setattr(holder, "_send_pi", fake_send)
+    try:
+        response = holder._op_prompt("go")
+        assert response == {"ok": True, "turn_id": 1}
+        assert holder._sink_pending == ("finish", ("done", 1))
+        assert holder._current_turn_id is None
+    finally:
+        sink.release.set()
+        holder._stop_sink_thread()

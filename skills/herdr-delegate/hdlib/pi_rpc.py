@@ -2714,6 +2714,8 @@ class _Holder:
             cmd_id = f"cmd-{self._cmd_seq}"
             self._current_prompt_cmd_id = cmd_id
             self._pending[cmd_id] = "prompt"
+            snapshot = self._status_snapshot()
+            seq = self._next_sink_seq_locked()
         try:
             self._send_pi({"type": "prompt", "id": cmd_id, "message": text})
         except (OSError, HdError) as error:
@@ -2738,14 +2740,7 @@ class _Holder:
             self._meta["dispatched_turn_id"] = turn_id
             self._meta["dispatched_request_id"] = request_id
             self._write_meta_locked()
-        snapshot: WorkerStatus | None = None
-        seq: int | None = None
-        with self._cond:
-            if self._current_turn_id == turn_id:
-                snapshot = self._status_snapshot()
-                seq = self._next_sink_seq_locked()
-        if snapshot is not None:
-            self._schedule_sink_refresh(snapshot, seq=seq)
+        self._schedule_sink_refresh(snapshot, seq=seq)
         return {"ok": True, "turn_id": turn_id}
 
     def _op_wait(self, turn_id: int, timeout_s: float) -> dict[str, Any]:
