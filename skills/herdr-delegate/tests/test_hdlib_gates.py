@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import hdlib.brief as brief
 import hdlib.config as hd_config
@@ -1821,7 +1822,26 @@ def test_review_gate_probes_previous_session_dir(tmp_path: Path) -> None:
     assert allowed is None
 
 
-def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
+def test_run_red_deadline_spans_green_and_red_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[tuple[float, float]] = []
+    original_run_check = verify.run_check
+
+    def run_check_spy(
+        check: str,
+        *,
+        cwd: str | Path,
+        timeout_s: float,
+        **kwargs: Any,
+    ) -> tuple[int, str]:
+        spy_started = time.monotonic()
+        try:
+            return original_run_check(check, cwd=cwd, timeout_s=timeout_s, **kwargs)
+        finally:
+            recorded.append((timeout_s, time.monotonic() - spy_started))
+
+    monkeypatch.setattr(verify, "run_check", run_check_spy)
     repo, base, red = _red_fixture(tmp_path)
     out_path = tmp_path / "state" / "w1.red-out"
     exit_path = tmp_path / "state" / "w1.red-exit"
@@ -1845,6 +1865,9 @@ def test_run_red_deadline_spans_green_and_red_phases(tmp_path: Path) -> None:
     # 1.2s deadline, not a fresh budget.
     assert rc == 124
     assert elapsed < 2.5
+    assert len(recorded) == 2
+    assert recorded[1][0] < recorded[0][0]
+    assert recorded[1][0] <= recorded[0][0] - recorded[0][1] + 0.05
     assert (repo / "src" / "impl.txt").read_text(encoding="utf-8") == "worker\n"
     assert not red.exists()
 

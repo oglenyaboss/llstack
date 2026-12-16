@@ -634,6 +634,7 @@ def _identity_of(pid: int) -> tuple[_PidState, str, str, int]:
             capture_output=True,
             text=True,
             timeout=2,
+            env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return ("unknown", "", "", 0)

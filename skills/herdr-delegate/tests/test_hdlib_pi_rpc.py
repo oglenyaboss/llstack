@@ -331,22 +331,26 @@ def _patch_no_proc(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "is_dir", fake_is_dir)
 
 
-def _patch_ps_stdout(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
+def _patch_ps_stdout(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> tuple[list[list[str]], list[Any]]:
     calls: list[list[str]] = []
+    envs: list[Any] = []
 
     def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(args[0]))
+        envs.append(kwargs.get("env"))
         return subprocess.CompletedProcess[str](
             args=list(args[0]), returncode=0, stdout=stdout, stderr=""
         )
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    return calls
+    return calls, envs
 
 
 def test_identity_of_ps_alive_macos_row(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_no_proc(monkeypatch)
-    calls = _patch_ps_stdout(
+    calls, envs = _patch_ps_stdout(
         monkeypatch,
         "Ss Mon Jan  1 00:00:00 2024 1234 /usr/bin/python3 holder\n",
     )
@@ -356,21 +360,24 @@ def test_identity_of_ps_alive_macos_row(monkeypatch: pytest.MonkeyPatch) -> None
     assert cmdline == "/usr/bin/python3 holder"
     assert pgid == 1234
     assert "state=,lstart=,pgid=,command=" in calls[0]
+    assert envs[0]["LC_ALL"] == "C"
 
 
 def test_identity_of_ps_zombie_defunct(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_no_proc(monkeypatch)
-    _patch_ps_stdout(
+    _, envs = _patch_ps_stdout(
         monkeypatch,
         "Z+ Mon Jan  1 00:00:00 2024 1234 <defunct>\n",
     )
     assert pi_rpc._identity_of(4242) == ("dead", "", "", 1234)
+    assert envs[0]["LC_ALL"] == "C"
 
 
 def test_identity_of_ps_zombie_empty_command(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_no_proc(monkeypatch)
-    _patch_ps_stdout(monkeypatch, "Z Mon Jan  1 00:00:00 2024 1234\n")
+    _, envs = _patch_ps_stdout(monkeypatch, "Z Mon Jan  1 00:00:00 2024 1234\n")
     assert pi_rpc._identity_of(4242) == ("dead", "", "", 1234)
+    assert envs[0]["LC_ALL"] == "C"
 
 
 def test_ps_bin_fallback_to_bin_ps(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -715,16 +722,16 @@ def test_rpc_pid_reuse_trap_not_alive(tmp_path: Path, monkeypatch: pytest.Monkey
     case = make_case(tmp_path, monkeypatch, "trap-pid-reuse")
     transport = RpcTransport()
     sleep_process = subprocess.Popen(["sleep", "30"])
-    dead_pi_pid = dead_pid()
-    original_identity_of = pi_rpc._identity_of
-
-    def fake_identity_of(pid: int) -> tuple[pi_rpc._PidState, str, str, int]:
-        if pid == dead_pi_pid:
-            return ("dead", "", "", 0)
-        return original_identity_of(pid)
-
-    monkeypatch.setattr(pi_rpc, "_identity_of", fake_identity_of)
     try:
+        dead_pi_pid = dead_pid()
+        original_identity_of = pi_rpc._identity_of
+
+        def fake_identity_of(pid: int) -> tuple[pi_rpc._PidState, str, str, int]:
+            if pid == dead_pi_pid:
+                return ("dead", "", "", 0)
+            return original_identity_of(pid)
+
+        monkeypatch.setattr(pi_rpc, "_identity_of", fake_identity_of)
         starttime, cmdline = identity_of(sleep_process.pid)
         for name, holder_start, holder_cmd, expected in (
             ("w1", "999999999", cmdline, "dead"),
@@ -1369,7 +1376,8 @@ def test_rpc_f5_shared_resume_session_respawn_leaves_other_worker_alive(
         w2_pi_pid = int(meta_w2["pi_pid"])
         os.kill(int(meta_w1["holder_pid"]), signal.SIGKILL)
         wait_until(
-            lambda: transport.probe(case.run_dir, "w1") == "alive", "w1 holder dead, pi alive"
+            lambda: pi_rpc._pid_states_from_meta(meta_w1) == ("dead", "alive"),
+            "w1 holder dead, pi alive",
         )
         status = transport.spawn(launch_w1)
         assert status.generation == int(meta_w1["generation"]) + 1

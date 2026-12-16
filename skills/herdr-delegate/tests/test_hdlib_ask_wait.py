@@ -2609,14 +2609,14 @@ def test_settle_deadline_during_check_does_not_ack_or_autofix(
 
 
 def test_cmd_wait_batch_timeout_not_multiplied_by_handles(paths: Paths, fake: FakeHerdr) -> None:
-    names = [f"s{index}" for index in range(5)]
+    names = [f"s{index}" for index in range(12)]
     for name in names:
         _wait_setup(paths, fake, name, delay=10.0)
     started = time.monotonic()
     output = wait.cmd_wait([*names, "--timeout", "100"], client_of(fake))
     elapsed = time.monotonic() - started
     assert elapsed < 0.45
-    assert output.count("STATUS: still_working") == 5
+    assert output.count("STATUS: still_working") == 12
 
 
 def test_cmd_wait_any_initially_settled_wins_immediately(paths: Paths, fake: FakeHerdr) -> None:
@@ -2906,9 +2906,14 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
         paths.run_root, "HERDR_WORKSPACE_ID", "w1", "sheprd:Local:llstack"
     )
     original_locked = locks._locked
+    lock_timeouts: list[float] = []
 
     @contextmanager
     def contend(lock_path: Path, *args: Any, **kwargs: Any) -> Iterator[Path]:
+        if "timeout_s" in kwargs:
+            lock_timeouts.append(float(kwargs["timeout_s"]))
+        elif len(args) > 1:
+            lock_timeouts.append(float(args[1]))
         ready = threading.Event()
 
         def hold() -> None:
@@ -2955,3 +2960,6 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
     elapsed = time.monotonic() - started
     assert result == ask.Settlement("STATUS: cancelled", True)
     assert elapsed < 0.4
+    assert len(lock_timeouts) >= 2
+    assert all(t <= 0.2 for t in lock_timeouts)
+    assert lock_timeouts[-1] < lock_timeouts[0] - 0.05
