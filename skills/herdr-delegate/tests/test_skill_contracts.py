@@ -201,7 +201,9 @@ def test_ui_docs_contract() -> None:
         "omitted unnamed elements",
         "IA stop-gate",
         "rough IA skeleton",
-        "../experimental/style-diff.mjs",
+        "owner approves the structure",
+        "rejected twice",
+        "<herdr-delegate skill dir>/experimental/style-diff.mjs",
     ):
         assert fragment in doc, f"references/ui.md: missing {fragment}"
     assert "Off by default" not in doc, "references/ui.md: still marked off by default"

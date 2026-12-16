@@ -46,7 +46,7 @@ The pack bundles six fixed sections from the committed `<base>...HEAD` snapshot 
 - You may raise the tier, never lower it. Policy changes require explicit approval based on recorded rework evidence, not an exception for an inconvenient PR.
 - A tier above the issue's expected risk stops work before review. Tell the owner; the change may have left its scope.
 - Follow the policy's gate table and rules for review rounds, evidence, PR separation, hotfixes, release PRs, findings, and merge approval — including its handling of `E2E for High changes` and `First hour after a High deploy` when either is `not set up`. Those rules live only in [references/review-policy.md](references/review-policy.md); this file does not restate them.
-- On merge, regular issues and epic sub-issues close by default (`Closes #N`, or an immediate post-merge close comment stating what landed and what verified it); the parent epic stays open until waves and final acceptance complete. Details: the merge-closing rule in [references/review-policy.md](references/review-policy.md).
+- On merge, regular issues and epic sub-issues close by default: `Closes #N` auto-closes only when the PR targets the repository's default branch, while PRs targeting any non-default branch (including `epic/<name>`) must close each landed issue manually immediately after merge with a comment stating what landed and what verified it; the parent epic stays open until waves and final acceptance complete. Details: the merge-closing rule in [references/review-policy.md](references/review-policy.md).
 - Store recurring findings in the project's `docs/agents/recurring-findings.md`. Review briefs point at that file when it exists.
 
 ## Adopt it in a project

@@ -10,7 +10,7 @@ List what is ready and unblocked, with no open blocker and no assignee. Query in
 
 Order by the repo's priority labels, then by age. Do not start with whatever is loudest in a chat.
 
-Claim each picked issue with an assignee (`--add-assignee @me`) before any other work on it. The claim is the gate into step 2: immediately after claiming, re-check the recorded `BASE_SHA` and facts before spawning a worker or writing code. If the re-check breaks the promise or work stops, release the claim (`--remove-assignee @me`) or move the issue to `needs-info` as step 2 directs.
+Claim each picked issue with an assignee (`--add-assignee @me`) before any other work on it. The claim is the gate into step 2: immediately after claiming, re-check the recorded `BASE_SHA` and facts before spawning a worker or writing code. If the re-check breaks the promise or work stops, release the claim (`--remove-assignee @me`) and, if step 2 directs, move the issue to `needs-info`.
 
 ### 2. Re-check the facts — Repair the representation, preserve the promise
 
@@ -21,7 +21,7 @@ For a `ready-for-agent` issue, verify that it carries a recorded, resolvable `BA
 - `BASE_SHA` is missing or unresolvable (or the diff command fails): do not treat empty output as untouched; re-check the issue's facts against the current base commit (read directly for 1–2 files, or run a `Depth: quick` scout).
   - All facts still hold: record the new SHA checked, then carry the brief sections into the worker brief (adjusting `Context`, `Scope`, or `Check` only if base moved or the issue splits into sequential briefs).
   - A representation fact fails and the promise is unchanged: repair the technical representation freely — rewrite the affected `Context`/`Scope`/`Check` or choose an equivalent approach — and record `old → new` in a comment, then continue. Tactical drift is the Lead's to judge: there is no rigid file-count cap. Hold the promise intact: keep every check at full strength, keep live surfaces live (synthetic mocks stay out), and keep `Locked decisions`, non-goals, methodology, and live `Acceptance` as written.
-  - Reality breaks the promise, or the fix needs an unrecorded owner choice: comment with the question, set `needs-info`, next issue.
+  - Reality breaks the promise, or the fix needs an unrecorded owner choice: comment with the question, release the claim (`--remove-assignee @me`), set `needs-info`, next issue.
 
 The boundary is the promise, not the wording: change the representation freely, bring promise breaks to the owner.
 
@@ -33,7 +33,7 @@ A batch is every ready issue outside an epic, carried by one PR.
 - One PR per batch, one commit per issue. The commit message names the issue number.
 - No size limit. The owner trims the batch when its hot spots will not fit one reading.
 - The batch's risk tier is the highest tier among its issues. The gate for that tier runs once, for the whole batch.
-- Independent epic subtasks land as their own compact PRs — into the default branch when safe, or into `epic/<name>` when the feature ships together — each passing the gate for its tier under the [`pr-risk` review policy](../../pr-risk/references/review-policy.md). After a subtask PR merges (into the default branch or into `epic/<name>`), its sub-issue closes by default (`Closes #N`, or a post-merge close comment stating what landed and what verified it) so dependent intra-epic subtasks unblock in the frontier; the parent epic stays open for final integration and owner acceptance (a post-merge defect reopens the sub-issue or files a `rework` follow-up).
+- Independent epic subtasks land as their own compact PRs — into the default branch when safe, or into `epic/<name>` when the feature ships together — each passing the gate for its tier under the [`pr-risk` review policy](../../pr-risk/references/review-policy.md). After a subtask PR merges, its sub-issue closes by default — `Closes #N` auto-closes only when the PR targets the repository's default branch, while PRs targeting any non-default branch (including `epic/<name>`) must close each landed issue manually immediately after merge with a comment stating what landed and what verified it — so dependent intra-epic subtasks unblock in the frontier; the parent epic stays open for final integration and owner acceptance (a post-merge defect reopens the sub-issue or files a `rework` follow-up).
 - Use a single assembled epic branch only for small, indivisible epics (roughly up to 3–5K LOC total): all child commits onto `epic/<name>` → the gate for the assembled diff's tier per [`pr-risk`](../../pr-risk/references/review-policy.md) (review rounds, High PR separation, and re-review counts are owned there, not restated here) → merge into a known non-auto-deploying target, or explicit owner confirmation on the exact commit when the target auto-deploys to live production → stand verification and owner acceptance before deploy.
 - A cohesive High feature or small epic is not split into serial High PRs merely for tier reasons; PR separation follows the [`pr-risk` review policy](../../pr-risk/references/review-policy.md).
 - On a small assembled epic branch, the worker's `Check` plus the lead's diff review accepts each intermediate subtask; heavy e2e for an epic runs once on the final integration PR, not per subtask.
@@ -53,7 +53,7 @@ A UI screenshot is evidence for a UI change. Before showing a UI change to the o
 
 - Title names the outcome, not the file.
 - Body carries: what changed, the risk tier and the paths that set it, the evidence the policy asks for, the issues it touches, and a rollback line for high risk.
-- Close on merge is the default for regular issues and epic sub-issues: link them with `Closes #N`. Use `Refs #N` without closing only for the parent epic, which stays open until all waves and final acceptance complete. When a PR cannot carry `Closes #N` (for example a subtask PR into `epic/<name>` assembled later), close the sub-issue immediately after its PR merges with a short comment stating what landed and what verified it.
+- Close on merge is the default for regular issues and epic sub-issues: `Closes #N` auto-closes only when the PR targets the repository's default branch. Use `Refs #N` without closing only for the parent epic, which stays open until all waves and final acceptance complete. PRs targeting any non-default branch (including `epic/<name>`) must close each landed issue manually immediately after merge with a comment stating what landed and what verified it.
 - Reviewer counts, review rounds, and re-review limits follow the [`pr-risk` review policy](../../pr-risk/references/review-policy.md); they are not restated here. When an explicit owner commit approval is required (live auto-deploy target or owner-gated merge), the policy's one-commit rule applies.
 
 ### 6. Pass the gate and verify the stand
