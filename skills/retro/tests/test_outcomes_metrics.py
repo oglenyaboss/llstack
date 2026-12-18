@@ -1493,3 +1493,208 @@ def test_rf13_build_packet_binary_search(monkeypatch: pytest.MonkeyPatch) -> Non
         assert len(calls) < 50
     finally:
         store.close()
+
+
+def test_r2_disjoint_export_allowlists_and_failed_refresh(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    cfg_dict = _cfg_dict(tmp_path, "remote", "h")
+    db_path = tmp_path / "remote.db"
+    cfg_dict["db_path"] = str(db_path)
+    cfg_dict["include_repos"] = ["repo"]
+    cfg_path = tmp_path / "remote.json"
+    cfg_path.write_text(json.dumps(cfg_dict), encoding="utf-8")
+    _write_jsonl(
+        tmp_path / "remote" / "hd-cache" / "journal.jsonl",
+        [_journal_ask("first", "2026-12-12T10:00:00+05:00", "w1", "e1", 0.1, repo)],
+    )
+    store = RetroStore(db_path)
+    try:
+        store.upsert_hd_events(
+            [_ask("old-secret", "2026-12-12T09:00:00+05:00", repo_key="org/secret", host="h")]
+        )
+    finally:
+        store.close()
+
+    normal = _run_collect(
+        "export",
+        "--config",
+        str(cfg_path),
+        "--since",
+        "2026-12-11T00:00:00Z",
+    )
+    assert normal.returncode == 0, normal.stderr
+    normal_records = [json.loads(line) for line in normal.stdout.splitlines() if line.strip()]
+    assert [
+        r.get("event_id") for r in normal_records[:-1] if r.get("record_type") == "hd_events"
+    ] == ["first"]
+
+    disjoint = _run_collect(
+        "export",
+        "--config",
+        str(cfg_path),
+        "--since",
+        "2026-12-11T00:00:00Z",
+        "--include-repo",
+        "org/secret",
+    )
+    assert disjoint.returncode == 0, disjoint.stderr
+    disjoint_records = [json.loads(line) for line in disjoint.stdout.splitlines() if line.strip()]
+    assert len(disjoint_records) == 1
+    assert disjoint_records[0]["record_type"] == "bundle_end"
+    assert disjoint_records[0]["record_count"] == 0
+
+    store = RetroStore(db_path)
+    try:
+        store.conn.execute(
+            "CREATE TRIGGER fail_hd_insert BEFORE INSERT ON hd_events "
+            "BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        )
+        store.conn.commit()
+    finally:
+        store.close()
+    _write_jsonl(
+        tmp_path / "remote" / "hd-cache" / "journal.jsonl",
+        [
+            _journal_ask("first", "2026-12-12T10:00:00+05:00", "w1", "e1", 0.1, repo),
+            _journal_ask("second", "2026-12-12T11:00:00+05:00", "w2", "e2", 0.1, repo),
+        ],
+    )
+    failed = _run_collect(
+        "export",
+        "--config",
+        str(cfg_path),
+        "--since",
+        "2026-12-11T00:00:00Z",
+    )
+    assert failed.returncode != 0
+    assert "bundle_end" not in failed.stdout
+
+
+def test_r2_checkout_relative_slug_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_repo_checkouts([{"repo_key": "org/repo", "repo_path": str(repo)}])
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 1,
+                    "title": "PR",
+                    "state": "merged",
+                    "merged_at": "2026-12-12T12:00:00+05:00",
+                    "closed_at": "2026-12-12T12:00:00+05:00",
+                }
+            ]
+        )
+        store.upsert_hd_events(
+            [
+                _ask(
+                    "unrelated",
+                    "2026-12-12T10:00:00+05:00",
+                    repo_key="org/unrelated",
+                    final_outcome="ok",
+                    raw={"repo_root": "org/unrelated"},
+                )
+            ]
+        )
+        store.upsert_lead_sessions(
+            [
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "not-a-lead-here",
+                    "role": "lead",
+                    "repo_key": "org/unrelated",
+                    "cwd": "org/unrelated",
+                    "started_at": "2026-12-12T09:00:00+05:00",
+                    "ended_at": "2026-12-12T10:00:00+05:00",
+                }
+            ]
+        )
+        monkeypatch.chdir(repo)
+        report = metrics.compute_report(store, SINCE, UNTIL)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL)
+        task = packet["tasks"][0]
+        assert task["hd_event_ids"] == ["unknown"]
+        assert task["lead_session_ids"] == ["unknown"]
+    finally:
+        store.close()
+
+
+def test_r2_packet_preserves_stale_hosts_and_models_under_16k() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.record_source(
+            "remote-off",
+            "remote_ssh",
+            "offline",
+            last_synced_at="2026-12-01T00:00:00Z",
+            error="ssh down",
+        )
+        store.upsert_usage_entries(
+            [_usage("s1", "e1", "2026-12-12T10:00:00+05:00", model="m1", cost=1.0)]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, compare_prev=True)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=16384)
+        assert len(packet["report"]["stale_hosts"]) == 1
+        assert "m1" in packet["report"]["leads"]["by_model"]
+    finally:
+        store.close()
+
+
+def test_r2_usage_fallback_scoped_by_host() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_hd_events(
+            [
+                _ask(
+                    "a-h1",
+                    "2026-12-12T10:00:00+05:00",
+                    host="h1",
+                    ask_id="A",
+                    final_outcome="ok",
+                    raw={"attempts": [{"session_id": "s1"}]},
+                ),
+                _ask(
+                    "a-h2",
+                    "2026-12-12T10:00:00+05:00",
+                    host="h2",
+                    ask_id="A",
+                    final_outcome="ok",
+                    raw={"attempts": [{"session_id": "s2"}]},
+                ),
+            ]
+        )
+        store.upsert_usage_entries(
+            [
+                _usage(
+                    "s1",
+                    "e1",
+                    "2026-12-12T10:00:00+05:00",
+                    host="h1",
+                    source="hd_pi_session",
+                    role="hd_worker",
+                    cost=0.1,
+                    ask_id="",
+                ),
+                _usage(
+                    "s2",
+                    "e2",
+                    "2026-12-12T10:00:00+05:00",
+                    host="h2",
+                    source="hd_journal",
+                    role="hd_worker",
+                    cost=0.1,
+                    ask_id="A",
+                ),
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL)
+        assert report["hd_workers"]["unpriced_or_missing_usage_asks"] == 0
+        assert report["hd_workers"]["price_coverage_pct"] == pytest.approx(100.0)
+    finally:
+        store.close()

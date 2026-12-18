@@ -6,7 +6,7 @@ import math
 import os
 import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -1157,7 +1157,6 @@ def _compute_window(
         gates_block[gate_name] = _timing_stats(gate_values[gate_name])
 
     worker_usage_by_host_ask: set[tuple[str, str]] = set()
-    worker_usage_ask_ids: set[str] = set()
     worker_usage_by_host_session_empty_ask: set[tuple[str, str]] = set()
     for entry in usages:
         if _session_role(entry, by_key, by_id) != "hd_worker":
@@ -1167,7 +1166,6 @@ def _compute_window(
         session_value = str(entry.get("session_id") or "").strip()
         if ask_id_value:
             worker_usage_by_host_ask.add((entry_host, ask_id_value))
-            worker_usage_ask_ids.add(ask_id_value)
         elif session_value:
             worker_usage_by_host_session_empty_ask.add((entry_host, session_value))
 
@@ -1178,7 +1176,7 @@ def _compute_window(
         ask_host = str(row.get("host") or "")
         ask_ids, session_ids, _linkage = _ask_linkage(row, raw)
         matched = any((ask_host, ask_id) in worker_usage_by_host_ask for ask_id in ask_ids)
-        if not matched and not (ask_ids & worker_usage_ask_ids):
+        if not matched:
             matched = any(
                 (ask_host, session_id) in worker_usage_by_host_session_empty_ask
                 for session_id in session_ids
@@ -1708,19 +1706,39 @@ def _checkout_maps(
     return by_path, paths
 
 
-def _resolve_checkout_key(value: Any, by_path: dict[str, str], paths: list[str]) -> str:
-    candidate = _fs_realpath(value)
-    if not candidate:
+def _resolve_checkout_key(
+    value: Any,
+    by_path: dict[str, str],
+    paths: list[str],
+    cache: dict[str, str] | None = None,
+) -> str:
+    text = str(value or "").strip()
+    if not text:
         return ""
-    if candidate in by_path:
-        return by_path[candidate]
-    main_path = _worktree_main_path(candidate)
-    if main_path and main_path in by_path:
-        return by_path[main_path]
-    for checkout_path in paths:
-        if candidate == checkout_path or candidate.startswith(checkout_path + os.sep):
-            return by_path[checkout_path]
-    return ""
+    if cache is not None and text in cache:
+        return cache[text]
+    expanded = os.path.expanduser(text)
+    if not os.path.isabs(expanded):
+        if cache is not None:
+            cache[text] = ""
+        return ""
+    candidate = _fs_realpath(expanded)
+    result = ""
+    if candidate:
+        if candidate in by_path:
+            result = by_path[candidate]
+        else:
+            main_path = _worktree_main_path(candidate)
+            if main_path and main_path in by_path:
+                result = by_path[main_path]
+            else:
+                for checkout_path in paths:
+                    if candidate == checkout_path or candidate.startswith(checkout_path + os.sep):
+                        result = by_path[checkout_path]
+                        break
+    if cache is not None:
+        cache[text] = result
+    return result
 
 
 def _build_tasks(
@@ -1755,32 +1773,53 @@ def _build_tasks(
         )
     ]
     checkout_by_path, checkout_paths = _checkout_maps(tables)
+    checkout_cache: dict[str, str] = {}
+
+    asks_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in asks:
+        row_repo = schema.normalize_repo_key(str(row.get("repo_key") or "")) or str(
+            row.get("repo_key") or ""
+        )
+        row_raw = _raw_of(row)
+        resolved = ""
+        for path_candidate in (
+            row.get("repo_root"),
+            row_raw.get("repo_root"),
+            row_raw.get("project"),
+            row_raw.get("cwd"),
+        ):
+            if isinstance(path_candidate, str) and path_candidate.strip():
+                resolved = _resolve_checkout_key(
+                    path_candidate, checkout_by_path, checkout_paths, checkout_cache
+                )
+                if resolved:
+                    break
+        keys = {k for k in (row_repo, resolved) if k}
+        for key in keys:
+            asks_by_repo[key].append(row)
+
+    leads_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in lead_sessions:
+        if str(row.get("role") or "").strip() != "lead":
+            continue
+        row_repo = schema.normalize_repo_key(str(row.get("repo_key") or "")) or str(
+            row.get("repo_key") or ""
+        )
+        resolved = ""
+        for path_candidate in (row.get("cwd"), row.get("project")):
+            if isinstance(path_candidate, str) and path_candidate.strip():
+                resolved = _resolve_checkout_key(
+                    path_candidate, checkout_by_path, checkout_paths, checkout_cache
+                )
+                if resolved:
+                    break
+        keys = {k for k in (row_repo, resolved) if k}
+        for key in keys:
+            leads_by_repo[key].append(row)
 
     def linked_for(repo_key: str, head_ref: str = "") -> tuple[list[str], list[str], int]:
         normalized = schema.normalize_repo_key(repo_key) or repo_key
-        matched_rows: list[dict[str, Any]] = []
-        for row in asks:
-            row_repo = schema.normalize_repo_key(str(row.get("repo_key") or "")) or str(
-                row.get("repo_key") or ""
-            )
-            if normalized and row_repo == normalized:
-                matched_rows.append(row)
-                continue
-            row_raw = _raw_of(row)
-            resolved = ""
-            for candidate in (
-                row.get("repo_root"),
-                row_raw.get("repo_root"),
-                row_raw.get("project"),
-                row_raw.get("cwd"),
-                row.get("repo_key"),
-            ):
-                if isinstance(candidate, str) and candidate.strip():
-                    resolved = _resolve_checkout_key(candidate, checkout_by_path, checkout_paths)
-                    if resolved:
-                        break
-            if normalized and resolved == normalized:
-                matched_rows.append(row)
+        matched_rows = list(asks_by_repo.get(normalized, [])) if normalized else list(asks)
         if head_ref:
             branch_rows = [row for row in matched_rows if str(row.get("branch") or "") == head_ref]
             if branch_rows:
@@ -1797,23 +1836,8 @@ def _build_tasks(
             if lead_session and lead_session not in lead_ids and len(lead_ids) < 20:
                 lead_ids.append(lead_session)
         if not lead_ids:
-            for row in lead_sessions:
-                if str(row.get("role") or "").strip() != "lead":
-                    continue
-                row_repo = schema.normalize_repo_key(str(row.get("repo_key") or "")) or str(
-                    row.get("repo_key") or ""
-                )
-                if normalized and row_repo != normalized:
-                    resolved = ""
-                    for candidate in (row.get("cwd"), row.get("project"), row.get("repo_key")):
-                        if isinstance(candidate, str) and candidate.strip():
-                            resolved = _resolve_checkout_key(
-                                candidate, checkout_by_path, checkout_paths
-                            )
-                            if resolved:
-                                break
-                    if resolved != normalized:
-                        continue
+            candidate_leads = leads_by_repo.get(normalized, []) if normalized else lead_sessions
+            for row in candidate_leads:
                 session_id = str(row.get("session_id") or "")
                 if session_id and session_id not in lead_ids and len(lead_ids) < 20:
                     lead_ids.append(session_id)
@@ -1997,46 +2021,9 @@ def _dedupe_packet_report(report_copy: Any) -> None:
         comparison.pop("prev_report", None)
         comparison.pop("prev_retro_applied", None)
         comparison.pop("retired_applied", None)
+    report_copy.pop("prev_report", None)
     report_copy.pop("prior_retro_applied", None)
     report_copy.pop("prev_retro_applied", None)
-
-
-def _strip_optional_detail(block: Any) -> None:
-    if not isinstance(block, dict):
-        return
-    block["sources"] = []
-    block["stale_hosts"] = []
-    gates = block.get("gates")
-    if isinstance(gates, dict):
-        gates["by_role"] = {}
-        gates["by_model"] = {}
-    human = block.get("human_attention")
-    if isinstance(human, dict):
-        human["autonomy_by_host"] = {}
-        human["autonomy_by_harness"] = {}
-        human["lead_sessions_by_host"] = {}
-        human["lead_sessions_by_harness"] = {}
-        human["human_turns_by_host"] = {}
-        human["human_turns_by_harness"] = {}
-    economics = block.get("economics")
-    if isinstance(economics, dict):
-        for bucket in economics.values():
-            if isinstance(bucket, dict):
-                for key in ("by_host", "by_harness", "by_model"):
-                    if key in bucket:
-                        bucket[key] = {}
-    for top_key in ("leads", "hd_workers"):
-        bucket = block.get(top_key)
-        if isinstance(bucket, dict):
-            for key in ("by_host", "by_harness", "by_model"):
-                if key in bucket:
-                    bucket[key] = {}
-    comparison = block.get("comparison")
-    if isinstance(comparison, dict):
-        comparison.pop("prev_report", None)
-    prev_report = block.get("prev_report")
-    if isinstance(prev_report, dict):
-        _strip_optional_detail(prev_report)
 
 
 def build_packet(
@@ -2287,13 +2274,10 @@ def build_packet(
                     break
             if not dropped:
                 break
-        if _over_budget():
-            _strip_optional_detail(report_copy)
-            _sync_truncated()
-        if _over_budget() and _compact_packet_size(packet) > max_bytes:
+        if _compact_packet_size(packet) > max_bytes:
             raise ValueError(
-                f"packet size {_packet_size(packet)} exceeds max_bytes={max_bytes} "
-                "after truncating variable lists and stripping optional detail"
+                f"packet size {_compact_packet_size(packet)} exceeds max_bytes={max_bytes} "
+                "after truncating variable lists"
             )
     _sync_truncated()
     return packet

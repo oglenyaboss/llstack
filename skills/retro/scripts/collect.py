@@ -13,7 +13,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from retrolib import git_gh, metrics, sync  # noqa: E402
+from retrolib import git_gh, metrics, schema, sync  # noqa: E402
 from retrolib.store import RetroStore, format_ts, parse_ts  # noqa: E402
 
 
@@ -304,12 +304,19 @@ def _cmd_export(args: argparse.Namespace) -> int:
     caller_exclude = _str_list(getattr(args, "exclude_repo", None))
     exporter_include = _str_list(cfg.get("include_repos"))
     exporter_exclude = _str_list(cfg.get("exclude_repos"))
+    exporter_include_norm = {schema.normalize_repo_key(repo) or repo for repo in exporter_include}
+    caller_include_norm = {schema.normalize_repo_key(repo) or repo for repo in caller_include}
     if exporter_include and caller_include:
-        merged_include = [repo for repo in exporter_include if repo in caller_include]
+        merged_include = [
+            repo
+            for repo in exporter_include
+            if (schema.normalize_repo_key(repo) or repo) in caller_include_norm
+        ]
     elif caller_include:
         merged_include = list(caller_include)
     else:
         merged_include = list(exporter_include)
+    disjoint_include = bool(exporter_include_norm and caller_include_norm and not merged_include)
     merged_exclude = list(exporter_exclude)
     for repo in caller_exclude:
         if repo not in merged_exclude:
@@ -319,8 +326,26 @@ def _cmd_export(args: argparse.Namespace) -> int:
     export_cfg["exclude_repos"] = merged_exclude
     store = RetroStore(cfg.get("db_path"))
     try:
-        with contextlib.suppress(Exception):
+        try:
             sync.sync_local(store, cfg, since_dt, lookback_since=lookback_dt)
+        except Exception as error:  # noqa: BLE001 - fail export rather than serve stale cache
+            print(f"error: local sync failed before export: {error}", file=sys.stderr)
+            return 1
+        if disjoint_include:
+            effective_host = host or str(cfg.get("host") or "") or "local"
+            trailer: dict[str, Any] = {
+                "record_type": "bundle_end",
+                "host": effective_host,
+                "record_count": 0,
+            }
+            redacted = schema.redact_obj(trailer)
+            if isinstance(redacted, dict):
+                trailer = {str(k): v for k, v in redacted.items()}
+            sys.stdout.write(
+                json.dumps(trailer, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                + "\n"
+            )
+            return 0
         sync.export_bundle(
             store,
             export_cfg,
