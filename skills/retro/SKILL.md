@@ -6,11 +6,18 @@ disable-model-invocation: true
 
 The user has asked for a **retrospective**. You are diagnosing friction in coding sessions and suggesting minimal, durable improvements to the project, workflow, or agent harness.
 
-## Steps
+## Modes
+
+- **Targeted / single-session mode** (default): one session, or one named problem. Follow the steps below.
+- **Systemic / periodic mode**: `/retro --week`, or `/retro --since <window>` for another window. Follow [references/systemic-retro.md](references/systemic-retro.md) instead of the steps below: it collects telemetry across repos over the window with `scripts/collect.py`, reconstructs findings from a redacted evidence packet, and writes a weekly report. Make no repo, skill, or rule edits before explicit owner approval.
+
+The retro log lives at `${XDG_DATA_HOME:-$HOME/.local/share}/llstack/retro-log.jsonl`. When that path differs from the legacy `~/.local/share/llstack/retro-log.jsonl`, read the legacy file too and treat both as history; append only to the current path.
+
+## Steps (targeted / single-session mode)
 
 1. Read the `writing-for-agents` skill for the writing style guide.
 
-2. Check prior retro history in `~/.local/share/llstack/retro-log.jsonl` (if the file exists) for entries matching the target repo and `llstack`:
+2. Check prior retro history in `${XDG_DATA_HOME:-$HOME/.local/share}/llstack/retro-log.jsonl` (and the legacy `~/.local/share/llstack/retro-log.jsonl` when it is a different file) for entries matching the target repo and `llstack`:
    - Skip sessions already recorded in `sessions` unless the user asks to revisit them.
    - Check whether past `applied` items held in the new session or regressed.
    - Respect past `rejected` items and their `reason` rather than re-proposing them unless new evidence changes the call.
@@ -33,7 +40,7 @@ The user has asked for a **retrospective**. You are diagnosing friction in codin
 
    Present proposals ordered by severity, separating environment/harness improvements (`llstack` or general workflow) from project-specific ones.
 
-6. After the user settles what to apply, reject, or defer, append one compact JSON line to `~/.local/share/llstack/retro-log.jsonl` (creating parent directories if needed):
+6. After the user settles what to apply, reject, or defer, append one compact JSON line to `${XDG_DATA_HOME:-$HOME/.local/share}/llstack/retro-log.jsonl` (creating parent directories if needed):
 
 ```json
 {"date":"YYYY-MM-DDTHH:MM+ZZZZ","repo":"<repo>","models":["<model>"],"sessions":["<session-id>"],"findings":[{"what":"...","reason":"..."}],"applied":[{"what":"...","ref":"<commit|PR|path>"}],"rejected":[{"what":"...","reason":"..."}],"open":[{"what":"...","reason":"..."}]}

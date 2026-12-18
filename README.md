@@ -155,7 +155,7 @@ A merged PR closes its issues; owner acceptance is a later, separate event. Anyt
 | [brief](skills/brief/SKILL.md) | A standalone task for an executor, and how to verify the result against it | any agent |
 | [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: headless pi agents, gates, journal, worktrees | pi (`HC_TERMINAL_ID` / `HERDR_ENV=1` in [Herdr](https://herdr.dev), or explicit `HD_SESSION`) |
 | [pr-risk](skills/pr-risk/SKILL.md) | Risk tier from the diff, review depth and merge gates, review packs | any agent |
-| [retro](skills/retro/SKILL.md) | Session retrospectives with a persistent outcome log | any agent |
+| [retro](skills/retro/SKILL.md) | Session retrospectives with a persistent outcome log, a portable `collect.py` telemetry collector, and a systemic `/retro --week` mode | any agent |
 | [unslop](skills/unslop/SKILL.md) | Removes AI writing tells from outward-facing prose | any agent |
 | [github-projects-api](skills/github-projects-api/SKILL.md) | GitHub Projects v2 through `gh`, with the API limits I ran into | any agent |
 | [rules/AGENTS.md](rules/AGENTS.md) | My global rules: look for an existing solution first, change only what the task needs, prove the result, ask before anything irreversible | any agent |
