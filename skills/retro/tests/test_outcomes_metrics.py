@@ -1,0 +1,951 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from retrolib import metrics, schema, sync
+from retrolib.store import RetroStore
+
+SKILL = Path(__file__).resolve().parents[1]
+SCRIPTS = SKILL / "scripts"
+COLLECT = SCRIPTS / "collect.py"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+SINCE = "2026-12-11T00:00:00+05:00"
+UNTIL = "2026-12-19T00:00:00+05:00"
+AS_OF = "2026-12-27T00:00:00+05:00"
+
+
+def _write_jsonl(path: Path, lines: list[Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = [
+        line if isinstance(line, str) else json.dumps(line, ensure_ascii=False) for line in lines
+    ]
+    path.write_text("\n".join(rendered) + "\n", encoding="utf-8")
+    return path
+
+
+def _pi_message(
+    entry_id: str,
+    ts: str,
+    role: str,
+    text: str = "",
+    *,
+    model: str = "",
+    usage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "role": role,
+        "content": [{"type": "text", "text": text}] if text else [],
+    }
+    if role == "assistant":
+        message["model"] = model
+        message["usage"] = usage or {"input": 10, "output": 5, "cacheRead": 1, "cacheWrite": 0}
+    return {"type": "message", "id": entry_id, "timestamp": ts, "message": message}
+
+
+def _pi_session_rows(
+    session_id: str, cwd: str, started: str, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [
+        {"type": "session", "id": session_id, "timestamp": started, "cwd": cwd},
+        *messages,
+    ]
+
+
+def _usage(
+    session_id: str,
+    entry_id: str,
+    ts: str,
+    *,
+    source: str = "pi_session",
+    harness: str = "pi",
+    role: str = "lead",
+    model: str = "m1",
+    cost: float | None = None,
+    ask_id: str = "",
+    host: str = "test-host",
+) -> dict[str, Any]:
+    return {
+        "host": host,
+        "session_id": session_id,
+        "entry_id": entry_id,
+        "source": source,
+        "harness": harness,
+        "role": role,
+        "repo_key": "org/repo",
+        "ts": ts,
+        "model": model,
+        "input_tokens": 100,
+        "output_tokens": 10,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "cost_usd": cost,
+        "priced": 1 if cost is not None else 0,
+        "ask_id": ask_id,
+    }
+
+
+def _ask(
+    event_id: str,
+    ts: str,
+    *,
+    final_outcome: str = "",
+    status: str = "STATUS: done",
+    ask_id: str = "",
+    raw: dict[str, Any] | None = None,
+    host: str = "test-host",
+    repo_key: str = "org/repo",
+) -> dict[str, Any]:
+    raw_value: dict[str, Any] = dict(raw or {})
+    raw_value.setdefault("event_id", event_id)
+    return {
+        "host": host,
+        "event_id": event_id,
+        "event": "ask",
+        "ts": ts,
+        "lead_session": "lead-pi",
+        "repo_key": repo_key,
+        "repo_root": repo_key,
+        "branch": "main",
+        "name": "w1",
+        "role": "worker",
+        "harness": "pi",
+        "slot": "w1",
+        "model": "m1",
+        "thinking": "",
+        "review_id": "",
+        "ask_id": ask_id,
+        "status": status,
+        "final_outcome": final_outcome,
+        "kind": "",
+        "text": "",
+        "raw": raw_value,
+    }
+
+
+def _run_collect(
+    *args: str, env_overrides: dict[str, str] | None = None, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    if env_overrides:
+        env.update(env_overrides)
+    return subprocess.run(
+        [sys.executable, str(COLLECT), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(cwd) if cwd is not None else None,
+        timeout=120,
+    )
+
+
+def _run_git(repo: Path, *args: str, when: str | None = None) -> None:
+    env = dict(os.environ)
+    if when is not None:
+        env["GIT_AUTHOR_DATE"] = when
+        env["GIT_COMMITTER_DATE"] = when
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def _init_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "-b", "main", str(path)], check=True, capture_output=True, text=True
+    )
+    _run_git(path, "config", "user.email", "test@example.invalid")
+    _run_git(path, "config", "user.name", "Test")
+    _run_git(path, "config", "commit.gpgsign", "false")
+    _run_git(path, "remote", "add", "origin", "https://github.com/org/repo.git")
+    return path
+
+
+def _commit(repo: Path, subject: str, when: str) -> None:
+    _run_git(repo, "add", "-A")
+    _run_git(repo, "commit", "-m", subject, when=when)
+
+
+def test_r1_economics_autonomy_and_stale_host(tmp_path: Path) -> None:
+    store = RetroStore(tmp_path / "retro.db")
+    try:
+        store.upsert_lead_sessions(
+            [
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "lead-pi",
+                    "role": "lead",
+                    "repo_key": "org/repo",
+                    "started_at": "2026-12-09T09:00:00+05:00",
+                    "ended_at": "2026-12-12T09:00:00+05:00",
+                    "models": ["m1", "m2"],
+                    "compactions": 1,
+                    "human_turns": 2,
+                },
+                {
+                    "host": "test-host",
+                    "harness": "agy",
+                    "session_id": "lead-agy",
+                    "role": "lead",
+                    "repo_key": "org/repo",
+                    "started_at": "2026-12-13T09:00:00+05:00",
+                    "ended_at": "2026-12-13T10:00:00+05:00",
+                    "models": ["agy-m"],
+                    "compactions": 0,
+                    "human_turns": 1,
+                },
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "worker-brief",
+                    "role": "hd_worker",
+                    "repo_key": "org/repo",
+                    "started_at": "2026-12-14T09:00:00+05:00",
+                    "ended_at": "2026-12-14T10:00:00+05:00",
+                },
+            ]
+        )
+        store.upsert_usage_entries(
+            [
+                _usage("lead-pi", "p1", "2026-12-10T12:00:00+05:00", model="m1", cost=2.00),
+                _usage("lead-pi", "p2", "2026-12-12T09:00:00+05:00", model="m2", cost=1.00),
+                _usage(
+                    "lead-agy",
+                    "a1",
+                    "2026-12-13T09:00:00+05:00",
+                    source="agy",
+                    harness="agy",
+                    model="agy-m",
+                    cost=None,
+                ),
+                _usage(
+                    "worker-c",
+                    "e-before",
+                    "2026-12-10T23:50:00+05:00",
+                    source="pi_session",
+                    role="hd_worker",
+                    cost=0.20,
+                    ask_id="ask-c",
+                ),
+                _usage(
+                    "worker-c",
+                    "e-after",
+                    "2026-12-11T00:10:00+05:00",
+                    source="pi_session",
+                    role="hd_worker",
+                    cost=0.30,
+                    ask_id="ask-c",
+                ),
+                _usage(
+                    "worker-brief",
+                    "b1",
+                    "2026-12-14T09:30:00+05:00",
+                    role="hd_worker",
+                    cost=0.40,
+                ),
+                _usage(
+                    "worker-d",
+                    "d1",
+                    "2026-12-12T10:00:00+05:00",
+                    role="hd_worker",
+                    ask_id="ask-d",
+                ),
+                _usage(
+                    "worker-e",
+                    "e1",
+                    "2026-12-13T10:00:00+05:00",
+                    role="hd_worker",
+                    ask_id="ask-e",
+                ),
+                _usage(
+                    "worker-f",
+                    "f1",
+                    "2026-12-14T10:00:00+05:00",
+                    role="hd_worker",
+                    ask_id="ask-f",
+                ),
+            ]
+        )
+        store.upsert_usage_entries(
+            [
+                _usage(
+                    "worker-c",
+                    "e-before",
+                    "2026-12-10T23:50:00+05:00",
+                    source="hd_journal",
+                    role="hd_worker",
+                    cost=0.20,
+                    ask_id="ask-c",
+                ),
+                _usage(
+                    "worker-c",
+                    "e-after",
+                    "2026-12-11T00:10:00+05:00",
+                    source="hd_journal",
+                    role="hd_worker",
+                    cost=0.30,
+                    ask_id="ask-c",
+                ),
+                _usage(
+                    "worker-c",
+                    "e-after",
+                    "2026-12-11T00:10:00+05:00",
+                    source="hd_pi_session",
+                    role="hd_worker",
+                    cost=0.30,
+                    ask_id="ask-c",
+                ),
+            ]
+        )
+        worker_c_rows = store.conn.execute(
+            "SELECT entry_id, source FROM usage_entries "
+            "WHERE session_id='worker-c' ORDER BY ts, entry_id"
+        ).fetchall()
+        assert worker_c_rows == [("e-before", "hd_journal"), ("e-after", "hd_journal")]
+
+        store.upsert_hd_events(
+            [
+                _ask(
+                    "ask-c-event",
+                    "2026-12-10T23:55:00+05:00",
+                    final_outcome="ok",
+                    ask_id="ask-c",
+                    raw={
+                        "check_exit": "0",
+                        "attempts": [
+                            {
+                                "session_id": "worker-c",
+                                "usage_entries": [
+                                    {
+                                        "session_uuid": "worker-c",
+                                        "entry_id": "e-before",
+                                        "ts": "2026-12-10T23:50:00+05:00",
+                                    },
+                                    {
+                                        "session_uuid": "worker-c",
+                                        "entry_id": "e-after",
+                                        "ts": "2026-12-11T00:10:00+05:00",
+                                    },
+                                ],
+                            }
+                        ],
+                        "model_s": 12,
+                        "gates_s": 3,
+                        "gate_timings": {"check_s": 1, "scope_s": 1, "claims_s": 0, "red_s": 1},
+                    },
+                ),
+                _ask(
+                    "ask-mid-event",
+                    "2026-12-12T11:00:00+05:00",
+                    final_outcome="",
+                    ask_id="ask-mid",
+                    raw={
+                        "attempts": [
+                            {"session_id": "worker-missing", "session_file": "/tmp/missing.jsonl"}
+                        ]
+                    },
+                ),
+                _ask(
+                    "ask-d-event",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="fail",
+                    ask_id="ask-d",
+                    raw={
+                        "check_exit": "1",
+                        "attempts": [{"session_id": "worker-d"}],
+                    },
+                ),
+                _ask(
+                    "ask-e-event",
+                    "2026-12-13T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id="ask-e",
+                    raw={
+                        "check_exit": "0",
+                        "attempts": [{"session_id": "worker-e"}],
+                    },
+                ),
+                {
+                    "host": "test-host",
+                    "event_id": "note-e-event",
+                    "event": "note",
+                    "ts": "2026-12-13T10:05:00+05:00",
+                    "lead_session": "lead-pi",
+                    "repo_key": "org/repo",
+                    "ask_id": "ask-e",
+                    "text": "checked",
+                    "raw": {"event_id": "note-e-event", "text": "checked"},
+                },
+                _ask(
+                    "ask-f-event",
+                    "2026-12-14T10:00:00+05:00",
+                    final_outcome="provider_error",
+                    status="STATUS: provider_error",
+                    ask_id="ask-f",
+                    raw={"provider_errors": ["boom"], "attempts": [{"session_id": "worker-f"}]},
+                ),
+            ]
+        )
+        store.record_source(
+            "remote-off",
+            "remote_ssh",
+            "offline",
+            last_synced_at="2026-12-10T00:00:00+05:00",
+            error="ssh down",
+        )
+
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        leads = report["leads"]
+        workers = report["hd_workers"]
+        assert leads["cost_usd_known"] == pytest.approx(1.00)
+        assert leads["price_coverage_pct"] == pytest.approx(50.0)
+        assert workers["cost_usd_known"] == pytest.approx(0.70)
+        assert workers["unpriced_or_missing_usage_asks"] == 1
+        assert workers["price_coverage_pct"] < 100.0
+        assert report["autonomy_rate"] == pytest.approx(0.5)
+        autonomy = report["human_attention"]["autonomy"]
+        assert autonomy["ok"] == 1
+        assert autonomy["fail"] == 1
+        assert autonomy["provider_error"] == 1
+        assert autonomy["unknown_legacy"] == 1
+        assert report["economics"]["health"]["provider_errors"] == 1
+        stale = report["stale_hosts"]
+        assert len(stale) == 1
+        assert stale[0]["host"] == "remote-off"
+        assert stale[0]["last_synced_at"]
+        assert "2026-12-09" in stale[0]["last_synced_at"]
+        assert schema.normalize_repo_key("org/repo") == "org/repo"
+        markdown = metrics.render_markdown(report)
+        assert "Autonomy" in markdown
+        assert "remote-off" in markdown
+    finally:
+        store.close()
+
+
+def test_r2_packet_budget_tasks_and_truncation(tmp_path: Path) -> None:
+    store = RetroStore(tmp_path / "retro.db")
+    try:
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 10,
+                    "title": "Clean feature",
+                    "state": "merged",
+                    "merge_commit_sha": "merge10",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [5],
+                    "created_at": "2026-12-11T09:00:00+05:00",
+                    "merged_at": "2026-12-11T20:00:00+05:00",
+                    "closed_at": "2026-12-11T20:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/repo",
+                    "number": 11,
+                    "title": "Squash feature",
+                    "state": "merged",
+                    "merge_commit_sha": "merge11",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-13T09:00:00+05:00",
+                    "merged_at": "2026-12-14T09:00:00+05:00",
+                    "closed_at": "2026-12-14T09:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/other",
+                    "number": 12,
+                    "title": "Lonely PR",
+                    "state": "open",
+                    "merge_commit_sha": "",
+                    "changed_files": ["src/other.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-15T09:00:00+05:00",
+                },
+            ]
+        )
+        store.upsert_git_commits(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "sha": "fixsha11",
+                    "ts": "2026-12-15T10:00:00+05:00",
+                    "subject": "fix: handle null in app",
+                    "changed_files": ["src/app.py"],
+                }
+            ]
+        )
+        events: list[dict[str, Any]] = [
+            _ask(
+                "ask-clean-event",
+                "2026-12-11T10:00:00+05:00",
+                final_outcome="ok",
+                ask_id="ask-clean",
+                raw={"check_exit": "0", "attempts": [{"session_id": "worker-clean"}]},
+            )
+        ]
+        for index in range(500):
+            minute = index % 60
+            hour = 1 + (index // 60) % 20
+            events.append(
+                _ask(
+                    f"anom-{index:04d}",
+                    f"2026-12-12T{hour:02d}:{minute:02d}:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"anom-{index:04d}",
+                    raw={
+                        "autofix": 1,
+                        "autofix_history": [{"round": 1, "causes": ["check"]}],
+                        "check_exit": "0",
+                    },
+                )
+            )
+        store.upsert_hd_events(events)
+
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=16384)
+        packet_second = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=16384)
+        assert len(json.dumps(packet).encode("utf-8")) <= 16384
+        assert json.dumps(packet, sort_keys=True) == json.dumps(packet_second, sort_keys=True)
+        assert packet["truncated_counts"]["anomalies"] > 0
+        assert packet["report"]["merged_prs"] == 2
+        assert packet["report"]["outcomes"]["merged_prs"] == 2
+        tasks = packet["tasks"]
+        by_pr = {str(task.get("pr_id")): task for task in tasks}
+        clean = by_pr["org/repo#10"]
+        assert clean["outcome"] == "clean_merged"
+        assert clean["issue_ids"] == [5]
+        assert clean["merge_commit_sha"] == "merge10"
+        assert clean["changed_files"] == ["src/app.py"]
+        assert "ask-clean-event" in clean["hd_event_ids"]
+        assert by_pr["org/repo#11"]["outcome"] == "implicit_rework"
+        assert by_pr["org/other#12"]["hd_event_ids"] == ["unknown"]
+    finally:
+        store.close()
+
+
+def test_trap_compare_prev_missing_on_current_only_db(tmp_path: Path) -> None:
+    store = RetroStore(tmp_path / "retro.db")
+    try:
+        store.upsert_usage_entries(
+            [_usage("lead-pi", "p2", "2026-12-12T09:00:00+05:00", cost=1.00)]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF, compare_prev=True)
+        assert report["prev_window_coverage"] == "missing"
+        comparison = report["comparison"]
+        assert comparison["prev_window_coverage"] == "missing"
+        assert comparison["deltas"]["merged_prs"] is None
+        assert comparison["deltas"]["leads_cost_usd_known"] is None
+    finally:
+        store.close()
+
+
+def _cfg_dict(tmp_path: Path, root_name: str, host: str, **extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "host": host,
+        "paths": {
+            "hd_cache": str(tmp_path / root_name / "hd-cache"),
+            "pi_sessions": str(tmp_path / root_name / "pi-sessions"),
+            "agy_dir": str(tmp_path / root_name / "agy"),
+            "codex_dir": str(tmp_path / root_name / "codex"),
+            "opencode_db": str(tmp_path / root_name / "opencode" / "opencode.db"),
+            "retro_log": str(tmp_path / root_name / "llstack" / "retro-log.jsonl"),
+        },
+    }
+    base.update(extra)
+    return base
+
+
+def _journal_ask(
+    event_id: str, ts: str, session_id: str, entry_id: str, cost: float, repo: Path
+) -> dict[str, Any]:
+    return {
+        "v": 2,
+        "event_id": event_id,
+        "event": "ask",
+        "ts": ts,
+        "project": str(repo),
+        "model": "m1",
+        "ask_id": event_id,
+        "final_outcome": "ok",
+        "status": "STATUS: done",
+        "check_exit": "0",
+        "attempts": [
+            {
+                "session_id": session_id,
+                "session_file": f"/tmp/{session_id}.jsonl",
+                "usage_entries": [
+                    {
+                        "session_uuid": session_id,
+                        "entry_id": entry_id,
+                        "ts": ts,
+                        "model": "m1",
+                        "input": 100,
+                        "output": 10,
+                        "cost_usd": cost,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _make_lead_pi(
+    path: Path, session_id: str, repo: Path, prev_cost: float, curr_cost: float
+) -> None:
+    def usage(cost: float) -> dict[str, Any]:
+        return {"input": 100, "output": 10, "cacheRead": 0, "cacheWrite": 0, "cost": cost}
+
+    _write_jsonl(
+        path,
+        _pi_session_rows(
+            session_id,
+            str(repo),
+            "2026-12-05T09:00:00+05:00",
+            [
+                _pi_message("u-prev", "2026-12-05T09:01:00+05:00", "user", "prev question"),
+                _pi_message(
+                    "a-prev",
+                    "2026-12-05T09:02:00+05:00",
+                    "assistant",
+                    "prev answer",
+                    model="m1",
+                    usage=usage(prev_cost),
+                ),
+                _pi_message("u-curr", "2026-12-13T09:01:00+05:00", "user", "current question"),
+                _pi_message(
+                    "a-curr",
+                    "2026-12-13T09:02:00+05:00",
+                    "assistant",
+                    "current answer",
+                    model="m2",
+                    usage=usage(curr_cost),
+                ),
+            ],
+        ),
+    )
+
+
+def test_r3_fresh_db_sync_compare_prev_then_report(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repos"
+    repo = _init_repo(repo_root / "repo")
+    app = repo / "src" / "app.py"
+    app.parent.mkdir(parents=True, exist_ok=True)
+    orig = "".join(f"orig{i}\n" for i in range(1, 6))
+    app.write_text(orig, encoding="utf-8")
+    _commit(repo, "initial", "2026-12-01T10:00:00+05:00")
+    app.write_text(orig + "".join(f"a{i}\n" for i in range(1, 11)), encoding="utf-8")
+    _commit(repo, "A cohort", "2026-12-18T10:00:00+05:00")
+    app.write_text(
+        orig + "".join(f"b{i}\n" for i in range(1, 5)) + "".join(f"a{i}\n" for i in range(5, 11)),
+        encoding="utf-8",
+    )
+    _commit(repo, "B replace", "2026-12-20T10:00:00+05:00")
+    app.write_text(
+        orig + "".join(f"b{i}\n" for i in range(1, 5)) + "".join(f"a{i}\n" for i in range(7, 11)),
+        encoding="utf-8",
+    )
+    _commit(repo, "C delete", "2026-12-26T10:00:00+05:00")
+
+    local_root = "local"
+    _write_jsonl(
+        tmp_path / local_root / "hd-cache" / "journal.jsonl",
+        [
+            _journal_ask(
+                "local-prev-ask",
+                "2026-12-05T10:00:00+05:00",
+                "local-worker-prev",
+                "lp1",
+                0.50,
+                repo,
+            ),
+            _journal_ask(
+                "local-curr-ask",
+                "2026-12-12T10:00:00+05:00",
+                "local-worker-curr",
+                "lc1",
+                0.25,
+                repo,
+            ),
+        ],
+    )
+    _make_lead_pi(
+        tmp_path / local_root / "pi-sessions" / "proj" / "lead.jsonl",
+        "local-lead",
+        repo,
+        2.00,
+        1.00,
+    )
+    _write_jsonl(
+        tmp_path / local_root / "llstack" / "retro-log.jsonl",
+        [
+            {
+                "date": "2026-12-08T10:00:00+05:00",
+                "repo": "org/repo",
+                "applied": [{"what": "prior local fix", "ref": "prior-local"}],
+                "rejected": [],
+                "open": [],
+            },
+            {
+                "date": "2026-12-15T10:00:00+05:00",
+                "repo": "org/repo",
+                "applied": [{"what": "current local fix", "ref": "curr-local"}],
+                "rejected": [],
+                "open": [],
+            },
+        ],
+    )
+
+    remote_cfg_dict = _cfg_dict(tmp_path, "remote-home", "fake-remote")
+    remote_db = tmp_path / "remote.db"
+    remote_cfg_dict["db_path"] = str(remote_db)
+    remote_config_path = tmp_path / "remote-config.json"
+    remote_config_path.write_text(json.dumps(remote_cfg_dict), encoding="utf-8")
+    _write_jsonl(
+        tmp_path / "remote-home" / "hd-cache" / "journal.jsonl",
+        [
+            _journal_ask(
+                "remote-prev-ask",
+                "2026-12-04T10:00:00+05:00",
+                "remote-worker-prev",
+                "rp1",
+                0.50,
+                repo,
+            ),
+            _journal_ask(
+                "remote-curr-ask",
+                "2026-12-12T11:00:00+05:00",
+                "remote-worker-curr",
+                "rc1",
+                0.25,
+                repo,
+            ),
+        ],
+    )
+    _make_lead_pi(
+        tmp_path / "remote-home" / "pi-sessions" / "proj" / "lead.jsonl",
+        "remote-lead",
+        repo,
+        0.50,
+        0.25,
+    )
+    _write_jsonl(
+        tmp_path / "remote-home" / "llstack" / "retro-log.jsonl",
+        [
+            {
+                "date": "2026-12-06T10:00:00+05:00",
+                "repo": "org/repo",
+                "applied": [{"what": "prior remote fix", "ref": "prior-remote"}],
+                "rejected": [],
+                "open": [],
+            }
+        ],
+    )
+    remote_cfg = sync.load_config(remote_config_path)
+    remote_store = RetroStore(remote_db)
+    try:
+        sync.sync_local(remote_store, remote_cfg, "2026-12-01T00:00:00+05:00")
+    finally:
+        remote_store.close()
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    ssh_script = fake_bin / "ssh"
+    collect_literal = repr(str(COLLECT))
+    remote_literal = repr(str(remote_config_path))
+    ssh_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "idx = args.index('export')\n"
+        f"base = [sys.executable, {collect_literal}, 'export']\n"
+        f"base += ['--config', {remote_literal}, '--host', 'fake-remote']\n"
+        "sys.exit(subprocess.run(base + args[idx + 1:]).returncode)\n",
+        encoding="utf-8",
+    )
+    ssh_script.chmod(0o755)
+
+    main_db = tmp_path / "main.db"
+    config_dict = _cfg_dict(tmp_path, local_root, "test-host")
+    config_dict["db_path"] = str(main_db)
+    config_dict["repo_roots"] = [str(repo_root)]
+    config_dict["remotes"] = [
+        {
+            "name": "fake-remote",
+            "ssh": "fake@example.invalid",
+            "collector_cmd": f"python3 {COLLECT}",
+        }
+    ]
+    config_path = tmp_path / "custom_roots.json"
+    config_path.write_text(json.dumps(config_dict), encoding="utf-8")
+
+    env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+    }
+    sync_run = _run_collect(
+        "sync",
+        "--config",
+        str(config_path),
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--compare-prev",
+        "--db",
+        str(main_db),
+        "--no-gh",
+        env_overrides=env,
+    )
+    assert sync_run.returncode == 0, sync_run.stderr + sync_run.stdout
+
+    packet_path = tmp_path / "packet.json"
+    report_run = _run_collect(
+        "report",
+        "--db",
+        str(main_db),
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--as-of",
+        "2027-01-02T00:00:00+05:00",
+        "--compare-prev",
+        "--format",
+        "json",
+        "--packet-out",
+        str(packet_path),
+        env_overrides=env,
+    )
+    assert report_run.returncode == 0, report_run.stderr + report_run.stdout
+    report = json.loads(report_run.stdout)
+    assert report["prev_window_coverage"] == "complete"
+    assert report["keep_rate_7d_pct"] == pytest.approx(60.0)
+    assert report["keep_rate_14d_pct"] == pytest.approx(40.0)
+    assert report["outcomes"]["keep_rate_7d_pct"] == pytest.approx(60.0)
+    assert report["leads"]["cost_usd_known"] == pytest.approx(1.25)
+    assert report["comparison"]["deltas"]["leads_cost_usd_known"] == pytest.approx(-1.25)
+    prior_applied = report["comparison"]["prior_retro_applied"]
+    prior_text = json.dumps(prior_applied)
+    assert "prior local fix" in prior_text
+    assert packet_path.is_file()
+    packet = json.loads(packet_path.read_text(encoding="utf-8"))
+    assert packet["report"]["prev_window_coverage"] == "complete"
+    assert packet["report"]["keep_rate_7d_pct"] == pytest.approx(60.0)
+
+
+def test_r4_offline_remote_preservation(tmp_path: Path) -> None:
+    db_path = tmp_path / "main.db"
+    store = RetroStore(db_path)
+    try:
+        store.upsert_usage_entries(
+            [
+                _usage(
+                    "remote-lead",
+                    "r1",
+                    "2026-12-12T09:00:00+05:00",
+                    host="fake-remote",
+                    cost=0.25,
+                )
+            ]
+        )
+        store.record_source(
+            "fake-remote",
+            "remote_ssh",
+            "offline",
+            last_synced_at="2026-12-01T00:00:00Z",
+            error="ssh down",
+        )
+    finally:
+        store.close()
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    ssh_script = fake_bin / "ssh"
+    ssh_script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    ssh_script.chmod(0o755)
+
+    config_dict = _cfg_dict(tmp_path, "local", "test-host")
+    config_dict["remotes"] = [
+        {"name": "fake-remote", "ssh": "fake@example.invalid", "collector_cmd": "python3 x.py"}
+    ]
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config_dict), encoding="utf-8")
+
+    run = _run_collect(
+        "sync",
+        "--config",
+        str(config_path),
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--db",
+        str(db_path),
+        "--no-git",
+        "--no-gh",
+        env_overrides={
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "XDG_CONFIG_HOME": str(tmp_path / "empty-xdg"),
+        },
+    )
+    assert run.returncode == 0, run.stderr + run.stdout
+    store = RetroStore(db_path)
+    try:
+        row = store.conn.execute(
+            "SELECT session_id, cost_usd FROM usage_entries WHERE host='fake-remote'"
+        ).fetchall()
+        assert row == [("remote-lead", pytest.approx(0.25))]
+        source = store.conn.execute(
+            "SELECT status, last_synced_at FROM sources "
+            "WHERE host='fake-remote' AND source='remote_ssh'"
+        ).fetchone()
+        assert source is not None
+        assert source[0] == "offline"
+        assert source[1] == "2026-12-01T00:00:00.000000Z"
+    finally:
+        store.close()
+
+
+def test_r4_copied_skill_standalone_report(tmp_path: Path) -> None:
+    copied_root = tmp_path / "isolated"
+    copied_skill = copied_root / "retro"
+    shutil.copytree(
+        SKILL,
+        copied_skill,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    db_path = tmp_path / "empty.db"
+    store = RetroStore(db_path)
+    store.close()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ""
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "empty-xdg")
+    copied_collect = copied_skill / "scripts" / "collect.py"
+    run = subprocess.run(
+        [sys.executable, str(copied_collect), "report", "--db", str(db_path), "--format", "json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(copied_root),
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stderr + run.stdout
+    report = json.loads(run.stdout)
+    assert report["keep_rate_7d_pct"] is None
+    assert report["price_coverage_pct"] is None
+    assert report["leads"]["price_coverage_pct"] is None
+    assert report["hd_workers"]["price_coverage_pct"] is None
