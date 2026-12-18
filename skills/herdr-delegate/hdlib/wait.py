@@ -17,6 +17,7 @@ from .ask import (
     _DeadlineExceeded,
     dispatch_pending_prompt,
     finish,
+    record_wait_timeout,
     still_working,
 )
 from .errors import HdError
@@ -230,6 +231,7 @@ def wait_one(
     deadline: float | None = None,
 ) -> str:
     deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
+    expected_ask_id = state.read_ask_id(name)
     stop = {"code": 0}
     previous = _install_handlers(stop)
     verify.begin_cancellation()
@@ -240,12 +242,28 @@ def wait_one(
         verify.raise_if_cancelled()
         if stop["code"]:
             raise SystemExit(stop["code"])
+        if not expected_ask_id:
+            expected_ask_id = state.read_ask_id(name)
         if name not in ready:
             if state.exists(name, "ask-end"):
-                return finish(name, timeout, transport=transport, deadline=deadline)
+                return finish(
+                    name,
+                    timeout,
+                    transport=transport,
+                    deadline=deadline,
+                    expected_ask_id=expected_ask_id,
+                )
+            record_wait_timeout(name, expected_ask_id)
             return still_working(name, "", transport=transport)
         turn = ready[name]
-        return finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+        return finish(
+            name,
+            timeout,
+            transport=transport,
+            deadline=deadline,
+            turn=turn,
+            expected_ask_id=expected_ask_id,
+        )
     finally:
         verify.end_cancellation()
         _restore_handlers(previous)
@@ -256,6 +274,7 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
     deadline = time.monotonic() + timeout / 1000.0
     if len(names) == 1:
         return wait_one(names[0], timeout, transport=transport, deadline=deadline)
+    expected_ask_ids = {name: state.read_ask_id(name) for name in names}
     stop = {"code": 0}
     previous = _install_handlers(stop)
     verify.begin_cancellation()
@@ -271,7 +290,14 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
         verify.raise_if_cancelled()
         settled_names.append(name)
         try:
-            settled = finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+            settled = finish(
+                name,
+                timeout,
+                transport=transport,
+                deadline=deadline,
+                turn=turn,
+                expected_ask_id=expected_ask_ids[name],
+            )
         except HdError as error:
             errors[name] = str(error)
             return
@@ -307,7 +333,13 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
                 pending.remove(name)
                 settled_names.append(name)
                 try:
-                    outputs[name] = finish(name, timeout, transport=transport, deadline=deadline)
+                    outputs[name] = finish(
+                        name,
+                        timeout,
+                        transport=transport,
+                        deadline=deadline,
+                        expected_ask_id=expected_ask_ids[name],
+                    )
                 except Exception as error:
                     errors[name] = str(error)
                 continue
@@ -344,7 +376,13 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
             if state.exists(name, "ask-end"):
                 settled_names.append(name)
                 try:
-                    outputs[name] = finish(name, timeout, transport=transport, deadline=deadline)
+                    outputs[name] = finish(
+                        name,
+                        timeout,
+                        transport=transport,
+                        deadline=deadline,
+                        expected_ask_id=expected_ask_ids[name],
+                    )
                 except Exception as error:
                     errors[name] = str(error)
                 continue
@@ -442,6 +480,7 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
             if name in outputs:
                 parts.append(outputs[name])
             else:
+                record_wait_timeout(name, expected_ask_ids[name])
                 parts.append(still_working(name, "", transport=transport))
                 still_open.add(name)
         if wait_any and settled_names and len(settling) < len(names):

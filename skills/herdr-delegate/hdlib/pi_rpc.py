@@ -453,6 +453,10 @@ def _turn_to_dict(result: TurnResult, request_id: str | None = None) -> dict[str
         "blocked_ui": _blocked_to_dict(result.blocked_ui),
         "session_file": result.session_file,
         "ended_ts": result.ended_ts,
+        "compaction_starts": result.compaction_starts,
+        "compaction_ends": result.compaction_ends,
+        "compaction_errors": result.compaction_errors,
+        "auto_retries": result.auto_retries,
     }
     if request_id is not None:
         payload["request_id"] = request_id
@@ -468,6 +472,11 @@ def _turn_from_dict(data: Mapping[str, Any]) -> TurnResult:
     error_value = data.get("error")
     session_value = data.get("session_file")
     ended_value = data.get("ended_ts")
+
+    def _counter(key: str) -> int:
+        value = data.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
     return TurnResult(
         turn_id=turn_id if isinstance(turn_id, int) else 0,
         generation=generation if isinstance(generation, int) else 0,
@@ -478,6 +487,10 @@ def _turn_from_dict(data: Mapping[str, Any]) -> TurnResult:
         blocked_ui=_blocked_from_dict(data.get("blocked_ui")),
         session_file=None if session_value is None else str(session_value),
         ended_ts=ended_value if isinstance(ended_value, int) else None,
+        compaction_starts=_counter("compaction_starts"),
+        compaction_ends=_counter("compaction_ends"),
+        compaction_errors=_counter("compaction_errors"),
+        auto_retries=_counter("auto_retries"),
     )
 
 
@@ -2218,6 +2231,10 @@ class _Holder:
         self._last_text = ""
         self._stream_text = ""
         self._provider_candidate: str | None = None
+        self._compaction_starts = 0
+        self._compaction_ends = 0
+        self._compaction_errors = 0
+        self._auto_retries = 0
         self._fatal_extension_error: str | None = None
         self._aborted_candidate = False
         self._stderr_tail = bytearray()
@@ -2706,6 +2723,10 @@ class _Holder:
             self._last_text = ""
             self._stream_text = ""
             self._provider_candidate = None
+            self._compaction_starts = 0
+            self._compaction_ends = 0
+            self._compaction_errors = 0
+            self._auto_retries = 0
             self._fatal_extension_error = None
             self._aborted_candidate = False
             self._blocked_ui = None
@@ -3104,6 +3125,7 @@ class _Holder:
                 self._cond.notify_all()
                 return
             elif event_type == "auto_retry_end":
+                self._auto_retries += 1
                 success_value = payload.get("success")
                 if success_value is True:
                     self._provider_candidate = None
@@ -3111,10 +3133,16 @@ class _Holder:
                     final_error = payload.get("finalError", payload.get("error"))
                     self._provider_candidate = _error_text(final_error) or "provider error"
                 self._cond.notify_all()
-            elif event_type == "compaction_end":
-                compaction_error = payload.get("errorMessage", payload.get("error"))
+            elif event_type in ("compaction_start", "auto_compaction_start"):
+                self._compaction_starts += 1
+                self._cond.notify_all()
+            elif event_type in ("compaction_end", "auto_compaction_end"):
+                self._compaction_ends += 1
+                compaction_error = payload.get("errorMessage") or payload.get("error")
                 if compaction_error:
-                    self._provider_candidate = _error_text(compaction_error)
+                    self._compaction_errors += 1
+                    if event_type == "compaction_end":
+                        self._provider_candidate = _error_text(compaction_error)
                 self._cond.notify_all()
             elif event_type == "extension_error":
                 error_value2 = payload.get("error", payload.get("message"))
@@ -3177,6 +3205,10 @@ class _Holder:
             blocked_ui=self._blocked_ui if status == "blocked_ui" else None,
             session_file=self._session_file or None,
             ended_ts=int(time.time()),
+            compaction_starts=self._compaction_starts,
+            compaction_ends=self._compaction_ends,
+            compaction_errors=self._compaction_errors,
+            auto_retries=self._auto_retries,
         )
         finishing_request_id = self._current_request_id
         _persist_turn_result(self._run_dir, self._name, result, finishing_request_id)

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -263,11 +264,15 @@ def read_claims(name: str) -> str:
 
 
 def read_mark(name: str) -> tuple[str, int] | None:
-    lines = read_lines(name, "mark")
-    if len(lines) != 2:
+    mark = reply.read_mark_file(path(name, "mark"))
+    if mark is None:
         return None
-    offset = _int(lines[1])
-    return (lines[0], offset) if offset is not None else None
+    lines = read_lines(name, "mark")
+    if len(lines) == 2 and _int(lines[1]) is not None:
+        return mark
+    if len(lines) == 1 and reply.LEGACY_MARK.fullmatch(lines[0]):
+        return mark
+    return None
 
 
 def brief_validated(name: str) -> bool:
@@ -377,6 +382,243 @@ def write_model_s(name: str, seconds: int) -> None:
 
 def write_gates_s(name: str, seconds: int) -> None:
     write(name, "gates-s", str(seconds))
+
+
+def read_ask_id(name: str) -> str:
+    return read(name, "ask-id").strip()
+
+
+def write_ask_id(name: str, ask_id: str) -> None:
+    write(name, "ask-id", ask_id)
+
+
+def _counter(name: str, suffix: str) -> int:
+    value = read(name, suffix).strip()
+    return int(value) if value.isdigit() else 0
+
+
+def _set_counter(name: str, suffix: str, value: int) -> None:
+    write(name, suffix, str(value))
+
+
+def add_counter(name: str, suffix: str, delta: int) -> int:
+    value = _counter(name, suffix) + delta
+    _set_counter(name, suffix, value)
+    return value
+
+
+def read_wait_timeouts(name: str) -> int:
+    return _counter(name, "wait-timeouts")
+
+
+def increment_wait_timeouts(name: str, expected_ask_id: str | None = None) -> int:
+    if exists(name, "ask-end"):
+        return _counter(name, "wait-timeouts")
+    if expected_ask_id and read_ask_id(name) != expected_ask_id:
+        return _counter(name, "wait-timeouts")
+    return add_counter(name, "wait-timeouts", 1)
+
+
+def write_pending_wait_timeout(name: str, ask_id: str) -> None:
+    path(name, f"pending-timeout.{ask_id}.{uuid.uuid4().hex}").touch()
+
+
+def drain_pending_wait_timeouts(name: str, run_dir: str | Path | None = None) -> int:
+    directory = Path(run_dir) if run_dir is not None else environment.run_dir()
+    prefix = f"{name}.pending-timeout."
+    try:
+        current = (directory / f"{name}.ask-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        current = ""
+    ended = (directory / f"{name}.ask-end").is_file()
+    count = 0
+    for marker in sorted(directory.glob(f"{prefix}*")):
+        if not marker.is_file():
+            continue
+        marker_ask_id = marker.name[len(prefix) :].split(".", 1)[0]
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            continue
+        if current and marker_ask_id == current and not ended:
+            count += 1
+    if count:
+        counter_path = directory / f"{name}.wait-timeouts"
+        try:
+            existing = counter_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing = ""
+        value = int(existing) if existing.isdigit() else 0
+        counter_path.write_text(f"{value + count}\n", encoding="utf-8")
+    return count
+
+
+def read_blocked_ui_count(name: str) -> int:
+    return _counter(name, "blocked-ui-count")
+
+
+def increment_blocked_ui_count(name: str, turn_key: str) -> int:
+    if read(name, "blocked-turn").strip() == turn_key:
+        return _counter(name, "blocked-ui-count")
+    write(name, "blocked-turn", turn_key)
+    return add_counter(name, "blocked-ui-count", 1)
+
+
+def _counted_turns(name: str) -> list[str]:
+    try:
+        parsed: Any = json.loads(read(name, "counted-turns") or "[]")
+    except json.JSONDecodeError:
+        parsed = []
+    if isinstance(parsed, list):
+        keys = [str(item) for item in parsed if isinstance(item, str)]
+        if keys:
+            return keys
+    legacy = read(name, "counted-turn").strip()
+    return [legacy] if legacy and exists(name, "counted-turn") else []
+
+
+def add_turn_counters(
+    name: str,
+    turn_key: str,
+    *,
+    compaction_starts: int = 0,
+    compaction_ends: int = 0,
+    compaction_errors: int = 0,
+    auto_retries: int = 0,
+) -> bool:
+    counted = _counted_turns(name)
+    if turn_key in counted:
+        return False
+    add_counter(name, "compaction-starts", compaction_starts)
+    add_counter(name, "compaction-ends", compaction_ends)
+    add_counter(name, "compaction-errors", compaction_errors)
+    add_counter(name, "auto-retries", auto_retries)
+    counted.append(turn_key)
+    write_raw(name, "counted-turns", json.dumps(counted, separators=(",", ":")) + "\n")
+    write(name, "counted-turn", turn_key)
+    return True
+
+
+def ask_retried(name: str) -> bool:
+    return exists(name, "ask-retried")
+
+
+def touch_ask_retried(name: str) -> None:
+    path(name, "ask-retried").touch()
+
+
+def read_gate_timings(name: str) -> dict[str, int | None]:
+    timings: dict[str, int | None] = {
+        "check_s": None,
+        "scope_s": None,
+        "claims_s": None,
+        "red_s": None,
+    }
+    try:
+        parsed: Any = json.loads(read(name, "gate-timings") or "{}")
+    except json.JSONDecodeError:
+        return timings
+    if isinstance(parsed, dict):
+        for key in timings:
+            value = parsed.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                timings[key] = value
+    return timings
+
+
+def set_gate_timing(name: str, key: str, seconds: int) -> None:
+    timings = read_gate_timings(name)
+    value = max(0, seconds)
+    if key == "check_s" and exists(name, "check-timeout-pending"):
+        value += timings[key] or 0
+    timings[key] = value
+    write_raw(name, "gate-timings", json.dumps(timings, separators=(",", ":")) + "\n")
+
+
+def read_autofix_history(name: str) -> list[dict[str, Any]]:
+    try:
+        parsed: Any = json.loads(read(name, "autofix-history") or "[]")
+    except json.JSONDecodeError:
+        return []
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    return []
+
+
+def append_autofix_history(name: str, round_no: int, causes: Iterable[str]) -> None:
+    history = read_autofix_history(name)
+    history.append({"round": round_no, "causes": [str(cause) for cause in causes]})
+    write_raw(name, "autofix-history", json.dumps(history, separators=(",", ":")) + "\n")
+
+
+def check_timed_out(name: str) -> bool:
+    return exists(name, "check-timed-out")
+
+
+def write_check_timed_out(name: str) -> None:
+    path(name, "check-timed-out").touch()
+
+
+def write_check_timeout_pending(name: str) -> None:
+    path(name, "check-timeout-pending").touch()
+
+
+def read_red_skip_reason(name: str) -> str | None:
+    reason = read(name, "red-skip-reason").strip()
+    if reason:
+        return reason
+    if exists(name, "red-skip"):
+        return "skip"
+    return None
+
+
+def write_red_skip_reason(name: str, reason: str | None) -> None:
+    if reason:
+        write(name, "red-skip-reason", reason)
+    else:
+        remove(name, "red-skip-reason")
+
+
+def read_attempts(name: str) -> list[dict[str, Any]]:
+    try:
+        parsed: Any = json.loads(read(name, "attempts") or "[]")
+    except json.JSONDecodeError:
+        return []
+    if isinstance(parsed, list):
+        attempts: list[dict[str, Any]] = []
+        for item in parsed:
+            if isinstance(item, dict):
+                attempts.append({str(key): value for key, value in item.items()})
+        return attempts
+    return []
+
+
+TELEMETRY_SUFFIXES = (
+    "wait-timeouts",
+    "blocked-ui-count",
+    "blocked-turn",
+    "compaction-starts",
+    "compaction-ends",
+    "compaction-errors",
+    "auto-retries",
+    "counted-turn",
+    "counted-turns",
+    "ask-retried",
+    "autofix-history",
+    "gate-timings",
+    "check-timed-out",
+    "check-timeout-pending",
+    "red-skip-reason",
+    "attempts",
+    "attempt-keys",
+)
+
+
+def clear_ask_telemetry(name: str) -> None:
+    for suffix in TELEMETRY_SUFFIXES:
+        remove(name, suffix)
+    for marker in environment.run_dir().glob(f"{name}.pending-timeout.*"):
+        marker.unlink(missing_ok=True)
 
 
 def write_provider_errors(name: str, errors: Iterable[str]) -> list[str]:
@@ -569,7 +811,7 @@ def _json_lines(target: Path) -> list[dict[str, Any]]:
         text = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return records
-    for line in text.splitlines():
+    for line in text.split("\n"):
         if not line.strip():
             continue
         try:
@@ -625,3 +867,166 @@ def agent_ctx(name: str, transport: WorkerTransport) -> str:
         return transport.status(environment.run_dir(), name).ctx or ""
     except Exception:
         return _ctx_from_session(session) if session else ""
+
+
+def _usage_int(usage: dict[str, Any], key: str) -> int:
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _usage_cost(usage: dict[str, Any]) -> float | None:
+    cost = usage.get("cost")
+    if not isinstance(cost, dict):
+        return None
+    total = cost.get("total")
+    if isinstance(total, bool) or not isinstance(total, (int, float)):
+        return None
+    return float(total)
+
+
+def _session_lines(session: str) -> list[str]:
+    try:
+        with Path(session).open(encoding="utf-8", errors="replace", newline="\n") as handle:
+            return [line.removesuffix("\n") for line in handle]
+    except OSError:
+        return []
+
+
+def _parse_line(line: str) -> dict[str, Any]:
+    try:
+        value: Any = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    if isinstance(value, dict):
+        return {str(key): item for key, item in value.items()}
+    return {}
+
+
+def ask_session_usage(
+    name: str,
+    transport: WorkerTransport | int | tuple[str, int] | None = None,
+    *,
+    session_file: str | None = None,
+    offset: int | None = None,
+    mark: tuple[str, int] | None = None,
+    model: str = "",
+) -> dict[str, Any]:
+    session = session_file or ""
+    mark_offset = offset
+    if isinstance(transport, int):
+        session = session or name
+        if mark_offset is None:
+            mark_offset = transport
+    elif isinstance(transport, tuple):
+        session = session or name
+        if mark_offset is None:
+            mark_offset = transport[1]
+    elif session_file is None:
+        session = agent_session(name, transport) if transport is not None else read_session(name)
+    if mark_offset is None and mark is not None:
+        mark_offset = mark[1] if mark[0] == session else 0
+    if mark_offset is None:
+        mark = read_mark(name)
+        mark_offset = mark[1] if mark is not None and mark[0] == session else 0
+    lines = _session_lines(session)
+    session_id = Path(session).stem if session else ""
+    for line in lines:
+        record = _parse_line(line)
+        if record.get("type") == "session":
+            header_id = record.get("id")
+            if isinstance(header_id, str) and header_id:
+                session_id = header_id
+            break
+    slice_lines = lines[mark_offset:] if mark_offset > 0 else lines
+    usage_entries: list[dict[str, Any]] = []
+    tokens = 0
+    cost_total: float | None = None
+    tool_calls = 0
+    session_compactions = 0
+    first_model = ""
+    for index, line in enumerate(slice_lines):
+        record = _parse_line(line)
+        if record.get("type") == "compaction":
+            session_compactions += 1
+            continue
+        if record.get("type") != "message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") != "assistant":
+            continue
+        usage = message.get("usage")
+        content = message.get("content")
+        calls = 0
+        if isinstance(content, list):
+            calls = sum(
+                1 for item in content if isinstance(item, dict) and item.get("type") == "toolCall"
+            )
+        tool_calls += calls
+        usage_dict = usage if isinstance(usage, dict) else {}
+        entry_model = message.get("model") or message.get("modelId") or model or ""
+        if not first_model and entry_model:
+            first_model = str(entry_model)
+        entry_input = _usage_int(usage_dict, "input")
+        entry_output = _usage_int(usage_dict, "output")
+        entry_cache_read = _usage_int(usage_dict, "cacheRead")
+        entry_cache_write = _usage_int(usage_dict, "cacheWrite")
+        tokens += entry_input + entry_output + entry_cache_read + entry_cache_write
+        entry_cost = _usage_cost(usage_dict)
+        if entry_cost is not None:
+            cost_total = entry_cost if cost_total is None else cost_total + entry_cost
+        entry_id = record.get("id") or message.get("id") or f"line-{mark_offset + index}"
+        ts_value = record.get("timestamp")
+        if ts_value is None:
+            ts_value = message.get("timestamp")
+        usage_entries.append(
+            {
+                "entry_id": str(entry_id),
+                "ts": "" if ts_value is None else str(ts_value),
+                "model": str(entry_model),
+                "input": entry_input,
+                "output": entry_output,
+                "cache_read": entry_cache_read,
+                "cache_write": entry_cache_write,
+                "cost_usd": entry_cost,
+            }
+        )
+    return {
+        "model": model or first_model,
+        "session_file": session,
+        "session_id": session_id,
+        "tokens": tokens,
+        "cost_usd": cost_total,
+        "turns": len(usage_entries),
+        "tool_calls": tool_calls,
+        "session_compactions": session_compactions,
+        "usage_entries": usage_entries,
+    }
+
+
+def archive_ask_attempt(
+    name: str, transport: WorkerTransport | None = None
+) -> dict[str, Any] | None:
+    session = agent_session(name, transport) if transport is not None else read_session(name)
+    if not session or not Path(session).is_file():
+        return None
+    mark = read_mark(name)
+    offset = mark[1] if mark is not None and mark[0] == session else 0
+    model = read_model(name)
+    attempt = ask_session_usage(name, transport, session_file=session, offset=offset, model=model)
+    key = f"{session}@{offset}@{model}"
+    attempts = read_attempts(name)
+    keys = read_lines(name, "attempt-keys")
+    if key in keys:
+        for existing in attempts:
+            if (
+                str(existing.get("session_file", "")) == session
+                and str(existing.get("model", "")) == model
+            ):
+                return existing
+        return attempt
+    attempts.append(attempt)
+    write_raw(name, "attempts", json.dumps(attempts, separators=(",", ":")) + "\n")
+    write_lines(name, "attempt-keys", [*keys, key])
+    return attempt

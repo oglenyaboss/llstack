@@ -466,6 +466,30 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                     state.write_model_s(name, max(0, reply_ts - start_ts))
                 else:
                     state.write_model_s(name, 0)
+            stop_turn_id = state.read_turn_id(name)
+            if stop_turn_id is not None:
+                ready_turn = None
+                stop_handle = None
+                try:
+                    stop_handle = transport.wait_handle(run_dir, name, stop_turn_id)
+                    ready_turn = stop_handle.wait(timeout_s=0.0)
+                except Exception:  # noqa: BLE001 - stop must not fail on a peek
+                    ready_turn = None
+                finally:
+                    if stop_handle is not None:
+                        with contextlib.suppress(Exception):
+                            stop_handle.cancel()
+                if ready_turn is not None:
+                    state.add_turn_counters(
+                        name,
+                        f"{ready_turn.generation}:{ready_turn.turn_id}",
+                        compaction_starts=ready_turn.compaction_starts,
+                        compaction_ends=ready_turn.compaction_ends,
+                        compaction_errors=ready_turn.compaction_errors,
+                        auto_retries=ready_turn.auto_retries,
+                    )
+            state.archive_ask_attempt(name, transport)
+            state.drain_pending_wait_timeouts(name, run_dir)
             journal.journal_ask(
                 name,
                 None,
@@ -474,6 +498,7 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                 reply="",
                 ctx="",
                 status_override="STATUS: stopped",
+                final_outcome="stopped",
             )
         state.remove(name, "mark")
         state.remove(name, "turn-id")

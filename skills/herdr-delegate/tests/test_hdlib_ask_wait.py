@@ -18,6 +18,7 @@ import hdlib.brief as briefs
 import hdlib.cli as cli
 import hdlib.gates as gates
 import hdlib.gitops as gitops
+import hdlib.journal as journal
 import hdlib.locks as locks
 import hdlib.pi_rpc as pi_rpc
 import hdlib.reply as reply_module
@@ -206,6 +207,10 @@ class FakeHerdr(BaseFakeTransport):
                 ctx=handler_result.ctx,
                 blocked_ui=handler_result.blocked_ui,
                 session_file=handler_result.session_file or worker.session_file,
+                compaction_starts=handler_result.compaction_starts,
+                compaction_ends=handler_result.compaction_ends,
+                compaction_errors=handler_result.compaction_errors,
+                auto_retries=handler_result.auto_retries,
             )
         else:
             queued = self.results.get(name, [])
@@ -219,6 +224,10 @@ class FakeHerdr(BaseFakeTransport):
                 ctx=template.ctx if template else "",
                 blocked_ui=template.blocked_ui if template else None,
                 session_file=worker.session_file,
+                compaction_starts=template.compaction_starts if template else 0,
+                compaction_ends=template.compaction_ends if template else 0,
+                compaction_errors=template.compaction_errors if template else 0,
+                auto_retries=template.auto_retries if template else 0,
             )
         self.pending[(name, turn_id)] = result
         self.last_texts[name] = result.text
@@ -703,6 +712,7 @@ def test_dispatch_pending_prompt_journals_on_error_on_dead_worker(
     ]
     assert len(asks) == 1
     assert asks[0]["status"] == "STATUS: worker_exited"
+    assert asks[0]["final_outcome"] == "worker_exited"
     assert asks[0]["reply_ts"] == submitted + 5
     assert asks[0]["model_s"] == 5
     state.write_pending("w1", "autofix", "fix it", pending_data)
@@ -2071,6 +2081,7 @@ def test_cmd_wait_any_keeps_an_autofix_timeout_winner_in_still_working_footer(
         transport: WorkerTransport,
         deadline: float | None = None,
         turn: TurnResult | None = None,
+        expected_ask_id: str | None = None,
     ) -> str:
         return "STATUS: still_working\nctx=10k elapsed=1s\na was sent an autofix round"
 
@@ -2652,9 +2663,17 @@ def test_cmd_wait_any_drains_peer_ready_during_winner_settlement(
         transport: Any,
         deadline: float | None = None,
         turn: Any = None,
+        expected_ask_id: str | None = None,
     ) -> str:
         nonlocal flipped
-        result = original_finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+        result = original_finish(
+            name,
+            timeout,
+            transport=transport,
+            deadline=deadline,
+            turn=turn,
+            expected_ask_id=expected_ask_id,
+        )
         if name == "a" and not flipped:
             flipped = True
             assert b_turn is not None
@@ -2971,3 +2990,865 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
     assert len(lock_timeouts) >= 2
     assert all(t <= 0.8 for t in lock_timeouts)
     assert lock_timeouts[-1] < lock_timeouts[0] - 0.05
+
+
+def _usage_entry(
+    entry_id: str,
+    ts: str,
+    *,
+    inp: int,
+    out: int = 0,
+    cache_read: int = 0,
+    cache_write: int = 0,
+    cost: float | None = None,
+    text: str = "x",
+    tool: bool = False,
+) -> dict[str, Any]:
+    content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    if tool:
+        content.append({"type": "toolCall", "id": "call-1", "name": "read", "arguments": {}})
+    usage: dict[str, Any] = {
+        "input": inp,
+        "output": out,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+    }
+    if cost is not None:
+        usage["cost"] = {"total": cost}
+    return {
+        "id": entry_id,
+        "type": "message",
+        "timestamp": ts,
+        "message": {
+            "role": "assistant",
+            "model": "prov/m1",
+            "content": content,
+            "usage": usage,
+            "stopReason": "stop",
+        },
+    }
+
+
+def test_turn_counters_accumulate_once_per_turn(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    turn = TurnResult(
+        turn_id=5,
+        generation=1,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+        compaction_starts=2,
+        compaction_ends=3,
+        compaction_errors=1,
+        auto_retries=4,
+    )
+    first = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert first.settled
+    second = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert second.settled
+    events = [e for e in journal_events(paths) if e["event"] == "ask"]
+    assert len(events) == 2
+    for event in events:
+        assert event["compaction_starts"] == 2
+        assert event["compaction_ends"] == 3
+        assert event["compaction_errors"] == 1
+        assert event["auto_retries"] == 4
+
+
+def test_fallback_pre_advances_on_wait_and_archives_attempt_usage(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths.config.write_text(
+        json.dumps(
+            {
+                "default": {"harness": "pi", "model": "prov/m1"},
+                "slots": {
+                    "worker": {
+                        "harness": "pi",
+                        "model": "prov/m1",
+                        "fallback": [{"harness": "pi", "model": "prov/m2"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_dir = paths.tmp / "bin"
+    bin_dir.mkdir()
+    pi = bin_dir / "pi"
+    catalog = "provider model\nprov m1\nprov m2\n"
+    pi.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.write({catalog!r})\n",
+        encoding="utf-8",
+    )
+    pi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    session = setup_agent(paths, fake)
+    header = {"type": "session", "id": "sess-1", "timestamp": "2025-01-01T23:40:00Z"}
+    pre_mark = _usage_entry("e0", "2025-01-01T23:50:00Z", inp=500, cost=0.10)
+    post1 = _usage_entry(
+        "e1",
+        "2025-01-01T23:55:00Z",
+        inp=100,
+        out=50,
+        cache_read=20,
+        cache_write=10,
+        cost=0.02,
+        tool=True,
+    )
+    post2 = _usage_entry("e2", "2025-01-02T00:05:00Z", inp=40, out=30, cost=0.01)
+    write_session(session, header, pre_mark, post1, post2)
+    state.write_mark("w1", str(session), 2)
+    state.touch_retried("w1")
+    state.touch_ask_retried("w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("partial\n", encoding="utf-8")
+    (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    state.write_ask_start("w1", 1700000000)
+    state.write_submit_ts("w1", 1700000000)
+    state.write_turn_start("w1", 1700000000)
+    state.write_pending(
+        "w1",
+        "fallback",
+        "Please continue the brief.",
+        {
+            "phase": "pre",
+            "error": "Bearer tok123 boom",
+            "archived": [],
+            "failed_at": 1700000000,
+            "old_turn_id": 1,
+        },
+    )
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        assert "Please continue" in message
+        fresh = session.with_name("fresh.jsonl")
+        write_session(
+            fresh,
+            _usage_entry(
+                "f1",
+                "2025-01-02T00:10:00Z",
+                inp=10,
+                out=5,
+                cost=0.005,
+                text="fallback done\nSTATUS: done",
+            ),
+        )
+        fake.workers["w1"].session_file = str(fresh)
+        return completed()
+
+    fake.prompt_handler = respond
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "fallback done" in waited
+    assert state.read_model("w1") == "prov/m2"
+    assert len(fake.prompts) == 1
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert len(event["attempts"]) == 2
+    first_attempt = event["attempts"][0]
+    assert first_attempt["model"] == "prov/m1"
+    assert first_attempt["session_id"] == "sess-1"
+    assert first_attempt["tool_calls"] == 1
+    entries = first_attempt["usage_entries"]
+    assert [entry["entry_id"] for entry in entries] == ["e1", "e2"]
+    assert entries[0]["ts"] != entries[1]["ts"]
+    assert entries[0]["input"] == 100
+    assert entries[0]["cache_read"] == 20
+    assert first_attempt["tokens"] == 250
+    assert abs(first_attempt["cost_usd"] - 0.03) < 1e-9
+    assert event["attempts"][1]["model"] == "prov/m2"
+    assert event["tokens"] == 265
+    assert abs(event["cost_usd"] - 0.035) < 1e-9
+    assert event["retried"] is True
+    assert event["ask_retried"] is True
+    assert "tok123" not in json.dumps(event["fallback_errors"])
+    assert "[REDACTED]" in json.dumps(event["fallback_errors"])
+
+
+def test_gate_timings_autofix_history_and_red_skip_reason(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    clock = Clock(1000)
+    monkeypatch.setattr(ask, "time", clock)
+    outside = paths.repo / "outside.txt"
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 1:
+            outside.write_text("x\n", encoding="utf-8")
+        elif index == 2:
+            outside.unlink(missing_ok=True)
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    original_run_check = verify.run_check
+    check_calls: list[int] = []
+
+    def fake_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        clock.now += 3
+        check_calls.append(1)
+        rc = 1 if len(check_calls) < 3 else 0
+        name = kwargs.get("name") or "w1"
+        (paths.run_dir / f"{name}.check-exit").write_text(f"{rc}\n", encoding="utf-8")
+        (paths.run_dir / f"{name}.check-out").write_text("out\n", encoding="utf-8")
+        return rc, "out"
+
+    monkeypatch.setattr(verify, "run_check", fake_check)
+    _ = original_run_check
+    original_scope = verify.run_scope
+
+    def fake_scope(*args: Any, **kwargs: Any) -> Any:
+        clock.now += 1
+        return original_scope(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_scope", fake_scope)
+    output = make_ask_call(
+        paths,
+        fake,
+        "w1",
+        "Do work.\nScope: `src/a.txt`\nCheck: `check-cmd`\nRed: skip (docs only)\n",
+    )
+    assert "STATUS: done" in output
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["gate_timings"] == {
+        "check_s": 3,
+        "scope_s": 1,
+        "claims_s": None,
+        "red_s": None,
+    }
+    assert event["autofix_history"] == [
+        {"round": 1, "causes": ["check", "scope"]},
+        {"round": 2, "causes": ["check"]},
+    ]
+    assert event["red_skip_reason"] == "docs only"
+    assert event["final_outcome"] == "ok"
+
+
+def test_check_timeout_persists_timed_out_and_wait_timeout(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    first = make_ask_call(paths, fake, "w1", "Do it.\nCheck: `sleep 2`", "--timeout", "300")
+    assert "STATUS: still_working" in first
+    assert state.check_timed_out("w1")
+    assert state.read_gate_timings("w1")["check_s"] is not None
+    original_run_check = verify.run_check
+
+    def ok_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        return original_run_check("true", *args[1:], **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", ok_check)
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "STATUS: done" in waited
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["check_timed_out"] is True
+    assert event["wait_timeouts"] == 1
+    assert event["final_outcome"] == "ok"
+
+
+def test_wait_timeout_bound_to_ask_id_and_any_loser_not_counted(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    state.write_ask_id("w1", "a" * 32)
+    ask.record_wait_timeout("w1", "b" * 32)
+    assert state.read_wait_timeouts("w1") == 0
+    ask.record_wait_timeout("w1", "a" * 32)
+    assert state.read_wait_timeouts("w1") == 1
+    _wait_setup(paths, fake, "a", delay=0.0)
+    _wait_setup(paths, fake, "b", delay=10.0)
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "5000"], client_of(fake))
+    assert "--- still_working: b" in output
+    assert state.read_wait_timeouts("b") == 0
+
+
+def test_new_ask_rotates_ask_id_and_resets_telemetry(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    state.write_ask_id("w1", "c" * 32)
+    state.add_counter("w1", "wait-timeouts", 3)
+    state.set_gate_timing("w1", "check_s", 9)
+    state.write_check_timed_out("w1")
+    state.touch_ask_retried("w1")
+    state.append_autofix_history("w1", 1, ["check"])
+    output = make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert output == "asked w1"
+    ask_id = state.read_ask_id("w1")
+    assert ask_id != "c" * 32
+    assert len(ask_id) == 32
+    assert state.read_wait_timeouts("w1") == 0
+    assert state.read_gate_timings("w1") == {
+        "check_s": None,
+        "scope_s": None,
+        "claims_s": None,
+        "red_s": None,
+    }
+    assert not state.check_timed_out("w1")
+    assert not state.ask_retried("w1")
+    assert state.read_autofix_history("w1") == []
+    assert state.read_attempts("w1") == []
+
+
+def test_done_with_failing_check_after_autofix_journals_fail(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+
+    def failing_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        name = kwargs.get("name") or "w1"
+        (paths.run_dir / f"{name}.check-exit").write_text("1\n", encoding="utf-8")
+        (paths.run_dir / f"{name}.check-out").write_text("bad\n", encoding="utf-8")
+        return 1, "bad"
+
+    monkeypatch.setattr(verify, "run_check", failing_check)
+    output = make_ask_call(paths, fake, "w1", "Do it.\nCheck: `check-cmd`")
+    assert "STATUS: done" in output
+    assert "--- autofix 2/2" in output
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["status"] == "STATUS: done"
+    assert event["check_exit"] == "1"
+    assert event["final_outcome"] == "fail"
+
+
+def test_exhausted_provider_error_journals_redacted_rpc_error(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("working\nSTATUS: done"))
+    state.touch_retried("w1")
+    turn = TurnResult(
+        turn_id=9,
+        generation=1,
+        status="provider_error",
+        text="",
+        error="Bearer secret99",
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+    )
+    result = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.output.startswith("STATUS: provider_error")
+    events = [e for e in journal_events(paths) if e["event"] == "ask"]
+    assert len(events) == 1
+    event = events[-1]
+    assert event["status"] == "STATUS: provider_error"
+    assert event["final_outcome"] == "provider_error"
+    assert event["provider_errors"] == ["Bearer [REDACTED]"]
+    assert "secret99" not in json.dumps(event)
+
+
+def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    turn = TurnResult(
+        turn_id=3,
+        generation=1,
+        status="cancelled",
+        text="",
+        error="aborted",
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+        ended_ts=105,
+    )
+    result = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.output.startswith("STATUS: cancelled")
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["final_outcome"] == "cancelled"
+
+
+def test_stop_journals_stopped_and_note_carries_ask_id(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    assert make_ask_call(paths, fake, "w1", "Q", "--no-wait") == "asked w1"
+    expected_ask_id = state.read_ask_id("w1")
+    assert len(expected_ask_id) == 32
+    stopped = spawn.cmd_stop("w1", transport=client_of(fake))
+    assert stopped.startswith("stopped w1")
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["final_outcome"] == "stopped"
+    assert event["ask_id"] == expected_ask_id
+    note = journal.journal_note("w1", "root cause", run_dir=paths.run_dir, run_root=paths.run_root)
+    assert note["ask_id"] == expected_ask_id
+
+
+def test_rv_w1a_slow_fallback_spawn_keeps_prompt_pending_after_deadline(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = {
+        "harness": "pi",
+        "model": "prov/m1",
+        "fallback": [{"harness": "pi", "model": "prov/m2"}],
+    }
+    paths.config.write_text(
+        json.dumps({"default": {"harness": "pi", "model": "prov/m1"}, "slots": {"worker": slot}}),
+        encoding="utf-8",
+    )
+    setup_agent(paths, fake)
+    state.write_raw("w1", "fallback", json.dumps(slot["fallback"]))
+    state.write_pending(
+        "w1", "fallback", "Continue", {"phase": "pre", "error": "oops", "old_turn_id": 1}
+    )
+    state.write_ask_start("w1", 100)
+    original_spawn = fake.spawn
+
+    def slow_spawn(launch: Any) -> Any:
+        result = original_spawn(launch)
+        time.sleep(0.4)
+        return result
+
+    def no_validate(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(fake, "spawn", slow_spawn)
+    monkeypatch.setattr(spawn, "validate_slot_models", no_validate)
+    output = wait.cmd_wait(["w1", "--timeout", "250"], client_of(fake))
+    assert output.startswith("STATUS: still_working")
+    assert fake.prompts == []
+    pending = state.read_pending("w1")
+    assert pending is not None and pending["kind"] == "fallback"
+    assert pending["data"]["phase"] == "prompt"
+
+
+def test_rv_w1a_wait_timeout_under_held_settle_lock_returns_promptly(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    fake.pending.clear()
+    entered = threading.Event()
+
+    def hold() -> None:
+        with locks.settle_lock(paths.run_dir, "w1"):
+            entered.set()
+            time.sleep(0.35)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert entered.wait(1)
+        started = time.monotonic()
+        output = wait.cmd_wait(["w1", "--timeout", "20"], client_of(fake))
+        elapsed = time.monotonic() - started
+    finally:
+        holder.join(timeout=5)
+    assert output.startswith("STATUS: still_working")
+    assert elapsed < 0.2
+
+
+def test_rv_w1a_usage_splits_only_on_lf_and_counts_missing_usage(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    pre = pi_reply("earlier", 500)
+    post = pi_reply("new", 100)
+    error = pi_error("error")
+    pre["id"] = "pre"
+    post["id"] = "post"
+    error["id"] = "error"
+    error["timestamp"] = "2025-01-02T00:01:00Z"
+    session.write_text(
+        "".join(
+            json.dumps(item, ensure_ascii=False) + "\n"
+            for item in [
+                {"type": "session", "id": "s"},
+                {"type": "message", "message": {"role": "user", "content": "a\u2028b"}},
+                pre,
+                post,
+                error,
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = state.ask_session_usage(str(session), 3)
+    assert result["tokens"] == 100
+    assert [entry["entry_id"] for entry in result["usage_entries"]] == ["post", "error"]
+    assert result["turns"] == 2
+    missing = result["usage_entries"][1]
+    assert missing["input"] == 0
+    assert missing["output"] == 0
+    assert missing["cache_read"] == 0
+    assert missing["cache_write"] == 0
+    assert missing["cost_usd"] is None
+
+
+def test_rv_w1a_legacy_single_line_mark_excludes_pre_mark_tokens(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("old", 500), pi_reply("new", 100))
+    state.write("w1", "mark", f"{session} 1")
+    assert reply_module.read_mark_file(state.path("w1", "mark")) == (str(session), 1)
+    result = state.archive_ask_attempt("w1", client_of(fake))
+    assert result is not None
+    assert result["tokens"] == 100
+
+
+def test_rv_w1a_late_ask_id_read_does_not_count_new_ask_timeout(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake)
+
+    def race(*args: Any) -> None:
+        old = state.read_ask_id("w1")
+        spawn.cmd_stop("w1", transport=client_of(fake))
+        setup_agent(paths, fake)
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+        assert state.read_ask_id("w1") != old
+        return None
+
+    monkeypatch.setattr(ask, "_wait_turn", race)
+    output = make_ask_call(paths, fake, "w1", "Q")
+    assert output.startswith("STATUS: still_working")
+    assert state.read_wait_timeouts("w1") == 0
+
+
+def test_rv_w1a_telemetry_rotation_is_atomic_against_old_waiter(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake)
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    old = state.read_ask_id("w1")
+    spawn.cmd_stop("w1", transport=client_of(fake))
+    setup_agent(paths, fake)
+    original_write_id = state.write_ask_id
+
+    def interleave(name: str, value: str) -> None:
+        ask.record_wait_timeout(name, old)
+        original_write_id(name, value)
+
+    monkeypatch.setattr(state, "write_ask_id", interleave)
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert state.read_ask_id("w1") != old
+    assert state.read_wait_timeouts("w1") == 0
+
+
+def test_rv_w1a_ready_old_turn_does_not_count_new_ask_timeout(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_agent(paths, fake)
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    old = state.read_ask_id("w1")
+
+    def race(*args: Any, **kwargs: Any) -> tuple[dict[str, TurnResult], dict[str, HdError]]:
+        turn_id = state.read_turn_id("w1")
+        assert turn_id is not None
+        turn = fake.pending[("w1", turn_id)]
+        spawn.cmd_stop("w1", transport=client_of(fake))
+        setup_agent(paths, fake)
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+        assert state.read_ask_id("w1") != old
+        time.sleep(0.04)
+        return {"w1": turn}, {}
+
+    monkeypatch.setattr(wait, "_poll", race)
+    output = wait.cmd_wait(["w1", "--timeout", "30"], client_of(fake))
+    assert output.startswith("STATUS: still_working")
+    assert state.read_wait_timeouts("w1") == 0
+
+
+def test_rv_w1a_nonconsecutive_stale_turn_is_not_double_counted(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def handler(name: str, message: str, index: int) -> TurnResult:
+        if index == 1:
+            return TurnResult(
+                1, 1, "provider_error", "", "err", "", None, str(session), auto_retries=2
+            )
+        return TurnResult(
+            2, 1, "done", "STATUS: done", None, "", None, str(session), auto_retries=1
+        )
+
+    fake.prompt_handler = handler
+    make_ask_call(paths, fake, "w1", "Q\nCheck: `sleep 1`", "--no-wait")
+    old_turn = fake.pending[("w1", 1)]
+    first = ask.finish("w1", 200, transport=client_of(fake), turn=old_turn)
+    assert first.startswith("STATUS: still_working")
+    assert state.read("w1", "auto-retries") == "3"
+    second = ask.finish(
+        "w1", 200, transport=client_of(fake), turn=old_turn, deadline=time.monotonic() - 1
+    )
+    assert second.startswith("STATUS: still_working")
+    assert state.read("w1", "auto-retries") == "3"
+
+
+def test_rv_w1a_stop_preserves_ready_turn_rpc_counters(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+
+    def handler(name: str, message: str, index: int) -> TurnResult:
+        return TurnResult(
+            1,
+            1,
+            "done",
+            "STATUS: done",
+            None,
+            "",
+            None,
+            str(session),
+            auto_retries=3,
+            compaction_starts=2,
+        )
+
+    fake.prompt_handler = handler
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    state.write_session("w1", str(session))
+    turn_id = state.read_turn_id("w1")
+    assert turn_id is not None
+    pi_rpc._persist_turn_result(paths.run_dir, "w1", fake.pending[("w1", turn_id)])
+    rpc = pi_rpc.RpcTransport()
+    ready = rpc.wait_handle(paths.run_dir, "w1", turn_id).wait(timeout_s=0.0)
+    assert ready is not None
+    assert ready.auto_retries == 3
+    assert ready.compaction_starts == 2
+    spawn.cmd_stop("w1", transport=rpc)
+    event = journal_events(paths)[-1]
+    assert event["event"] == "ask"
+    assert event["auto_retries"] == 3
+    assert event["compaction_starts"] == 2
+
+
+def test_rv_w1a_check_s_accumulates_across_timeout_retry(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    first = make_ask_call(
+        paths,
+        fake,
+        "w1",
+        "Q\nCheck: `if ! test -e flag-rv; then touch flag-rv; sleep 3; fi`",
+        "--timeout",
+        "2200",
+    )
+    assert first.startswith("STATUS: still_working")
+    assert state.read_gate_timings("w1")["check_s"] is not None
+    assert (state.read_gate_timings("w1")["check_s"] or 0) >= 2
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "STATUS: done" in waited
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["gate_timings"]["check_s"] >= 2
+    assert event["check_timed_out"] is True
+
+
+def test_rv_w1a_scope_s_none_when_readonly_scope_skipped(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    state.write_base("w1", "tree")
+    state.write_head("w1", "old")
+    state.write_role("w1", "scout")
+    turn = TurnResult(1, 1, "done", "STATUS: done", None, "", None, str(session))
+    scope_calls: list[Any] = []
+
+    def fake_scope(*args: Any, **kwargs: Any) -> list[str]:
+        scope_calls.append(args)
+        return []
+
+    def fake_git(*args: Any) -> tuple[int, str]:
+        return 0, "new"
+
+    monkeypatch.setattr(ask, "_git_stdout", fake_git)
+    monkeypatch.setattr(ask, "_tree_clean", lambda cwd: True)
+    monkeypatch.setattr(verify, "run_scope", fake_scope)
+    result = ask.settle_ask("w1", 5000, transport=client_of(fake), turn=turn)
+    assert scope_calls == []
+    assert "skipping read-only scope check" in result.output
+    event = journal_events(paths)[-1]
+    assert event["gate_timings"]["scope_s"] is None
+
+
+def test_rv_w1a_scope_s_recorded_on_critic_provider_error_diff(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    state.write_base("w1", "tree")
+    state.write_head("w1", "head")
+    state.write_role("w1", "ui-critic")
+    state.touch_retried("w1")
+    turn = TurnResult(1, 1, "provider_error", "", "err", "", None, str(session))
+    diff_calls: list[Any] = []
+
+    def fake_diff(*args: Any, **kwargs: Any) -> list[str]:
+        diff_calls.append(args)
+        return ["file"]
+
+    def fake_git(*args: Any) -> tuple[int, str]:
+        return 0, "head"
+
+    monkeypatch.setattr(ask, "_git_stdout", fake_git)
+    monkeypatch.setattr(verify, "diff_changed_strict", fake_diff)
+    monkeypatch.setattr(verify, "git_state_fingerprint_strict", lambda *a, **k: "head")
+    monkeypatch.setattr(state, "read_critic_state", lambda name: "head")
+    result = ask.settle_ask("w1", 5000, transport=client_of(fake), turn=turn)
+    assert len(diff_calls) == 1
+    assert "--- scope: 1 changed, 1 outside Scope" in result.output
+    event = journal_events(paths)[-1]
+    assert event["gate_timings"]["scope_s"] is not None
+
+
+def test_rv_w1a_scheduled_retry_not_counted_until_dispatched(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def handler(name: str, message: str, index: int) -> TurnResult:
+        return TurnResult(1, 1, "provider_error", "", "err", "", None, str(session))
+
+    fake.prompt_handler = handler
+    original_write_pending = state.write_pending
+
+    def expire_after_write(*args: Any, **kwargs: Any) -> None:
+        original_write_pending(*args, **kwargs)
+        time.sleep(0.35)
+
+    monkeypatch.setattr(state, "write_pending", expire_after_write)
+    output = make_ask_call(paths, fake, "w1", "Q", "--timeout", "250")
+    assert output.startswith("STATUS: still_working")
+    spawn.cmd_stop("w1", transport=client_of(fake))
+    event = journal_events(paths)[-1]
+    assert len(fake.prompts) == 1
+    assert event["ask_retried"] is False
+
+
+def test_rv_w1a_manual_exit_124_is_not_check_timeout(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    output = make_ask_call(paths, fake, "w1", "Q\nCheck: `exit 124`", "--timeout", "6000")
+    assert "exit=124" in output
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["check_timed_out"] is False
+
+
+def test_rv_w1a_02_early_wait_binds_to_first_ask_id(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    assert state.read_ask_id("w1") == ""
+
+    def publish() -> None:
+        time.sleep(0.06)
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    try:
+        output = wait.cmd_wait(["w1", "--timeout", "2000"], client_of(fake))
+    finally:
+        publisher.join(timeout=5)
+    assert "STATUS: done" in output
+    assert state.exists("w1", "ask-end")
+
+
+def test_rv_w1a_02_concurrent_wait_timeout_under_settle_lock_counts_both(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def handler(*args: Any) -> TurnResult:
+        if len(fake.prompts) == 1:
+            return TurnResult(1, 1, "provider_error", "", "err", "", None, str(session))
+        return TurnResult(2, 1, "done", "STATUS: done", None, "", None, str(session))
+
+    fake.prompt_handler = handler
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    turn = fake.pending[("w1", 1)]
+    started = threading.Event()
+    original_wait_handle = fake.wait_handle
+
+    def get_handle(directory: Path, name: str, turn_id: int) -> Any:
+        handle = original_wait_handle(directory, name, turn_id)
+        if threading.current_thread() is not threading.main_thread() and turn_id == 2:
+            fake.ready_at[("w1", 2)] = time.monotonic() + 10
+            started.set()
+        return handle
+
+    monkeypatch.setattr(fake, "wait_handle", get_handle)
+    first_output: list[str] = []
+
+    def settle() -> None:
+        first_output.append(ask.finish("w1", 400, transport=client_of(fake), turn=turn))
+
+    settler = threading.Thread(target=settle)
+    settler.start()
+    try:
+        assert started.wait(2)
+        started_at = time.monotonic()
+        second = wait.cmd_wait(["w1", "--timeout", "50"], client_of(fake))
+        second_elapsed = time.monotonic() - started_at
+    finally:
+        settler.join(timeout=5)
+    assert second.startswith("STATUS: still_working")
+    assert second_elapsed < 0.2
+    assert first_output and first_output[0].startswith("STATUS: still_working")
+    fake.ready_at[("w1", 2)] = 0
+    last = wait.cmd_wait(["w1", "--timeout", "1000"], client_of(fake))
+    assert "STATUS: done" in last
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["wait_timeouts"] == 2
+
+
+def test_rv_w1a_02_check_s_not_carried_across_autofix_after_timeout(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    cmd = (
+        "if ! test -e flag; then touch flag; sleep 2; "
+        "elif ! test -e flag2; then touch flag2; sleep 1.1; exit 1; fi"
+    )
+    first = make_ask_call(paths, fake, "w1", f"Q\nCheck: `{cmd}`", "--timeout", "1200")
+    assert first.startswith("STATUS: still_working")
+    waited = wait.cmd_wait(["w1", "--timeout", "5000"], client_of(fake))
+    assert "STATUS: done" in waited
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["check_timed_out"] is True
+    assert event["autofix"] == 1
+    assert event["gate_timings"]["check_s"] == 0
+
+
+def test_rv_w1a_02_manual_exit_124_under_tiny_budget_is_not_timeout(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    rc, _ = verify.run_check("sleep 2", cwd=paths.repo, timeout_s=0.05)
+    assert rc == 124
+    assert verify.last_check_timed_out() is True
+    rc, _ = verify.run_check("exit 124", cwd=paths.repo, timeout_s=0.05)
+    assert rc == 124
+    assert verify.last_check_timed_out() is False
+    event: dict[str, Any] = {}
+    for _ in range(3):
+        make_ask_call(paths, fake, "w1", "Q\nCheck: `exit 124`", "--no-wait")
+        wait.cmd_wait(["w1", "--timeout", "50"], client_of(fake))
+        if not state.exists("w1", "ask-end"):
+            wait.cmd_wait(["w1", "--timeout", "2000"], client_of(fake))
+        event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+        if event["check_timed_out"] is False:
+            break
+    assert event["check_timed_out"] is False

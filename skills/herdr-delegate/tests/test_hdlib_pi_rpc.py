@@ -2254,3 +2254,65 @@ def test_holder_op_prompt_stale_refresh_does_not_overwrite_finish(
     finally:
         sink.release.set()
         holder._stop_sink_thread()
+
+
+def test_holder_counts_compaction_and_retry_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holder, sink = _make_op_prompt_holder(tmp_path / "run")
+    holder._compaction_starts = 9
+    holder._auto_retries = 9
+
+    def fake_send(payload: Mapping[str, Any]) -> None:
+        return None
+
+    monkeypatch.setattr(holder, "_send_pi", fake_send)
+    try:
+        assert holder._op_prompt("go") == {"ok": True, "turn_id": 1}
+        assert holder._compaction_starts == 0
+        assert holder._auto_retries == 0
+        for event in (
+            {"type": "auto_compaction_start"},
+            {"type": "auto_compaction_end", "errorMessage": "oom"},
+            {"type": "compaction_start"},
+            {"type": "compaction_end"},
+            {"type": "auto_retry_end", "success": True},
+            {"type": "auto_retry_end", "success": False, "finalError": "boom"},
+        ):
+            holder._on_pi_event(event)
+        with holder._cond:
+            result = holder._finish_turn_locked("done", "ok", None)
+        assert result is not None
+        assert result.compaction_starts == 2
+        assert result.compaction_ends == 2
+        assert result.compaction_errors == 1
+        assert result.auto_retries == 2
+        payload = pi_rpc._turn_to_dict(result)
+        assert payload["compaction_starts"] == 2
+        assert payload["compaction_ends"] == 2
+        assert payload["compaction_errors"] == 1
+        assert payload["auto_retries"] == 2
+        assert pi_rpc._turn_from_dict(payload) == result
+    finally:
+        sink.release.set()
+        holder._stop_sink_thread()
+
+
+def test_turn_from_dict_defaults_counters_for_legacy_records() -> None:
+    legacy = pi_rpc._turn_from_dict(
+        {
+            "turn_id": 7,
+            "generation": 1,
+            "status": "done",
+            "text": "ok",
+            "error": None,
+            "ctx": "",
+            "blocked_ui": None,
+            "session_file": None,
+            "ended_ts": 123,
+        }
+    )
+    assert legacy.compaction_starts == 0
+    assert legacy.compaction_ends == 0
+    assert legacy.compaction_errors == 0
+    assert legacy.auto_retries == 0

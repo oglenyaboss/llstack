@@ -126,6 +126,13 @@ def cancellation_code() -> int:
     return int(getattr(_cancellation, "code", 0))
 
 
+_LAST_CHECK_TIMED_OUT = threading.local()
+
+
+def last_check_timed_out() -> bool:
+    return getattr(_LAST_CHECK_TIMED_OUT, "value", None) is True
+
+
 def raise_if_cancelled() -> None:
     code = cancellation_code()
     if code:
@@ -170,6 +177,7 @@ def run_check(
     name: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[int, str]:
+    _LAST_CHECK_TIMED_OUT.value = False
     if run_dir is not None and name is not None:
         (Path(run_dir) / f"{name}.check-exit").unlink(missing_ok=True)
     raise_if_cancelled()
@@ -196,6 +204,7 @@ def run_check(
                 rc = 128 - rc
             raise_if_cancelled()
         except subprocess.TimeoutExpired:
+            _LAST_CHECK_TIMED_OUT.value = True
             _restore_signal_handlers(previous)
             previous = {}
             _kill_group(process)
