@@ -14,8 +14,10 @@ POLL_INTERVAL_S = 0.1
 ADMIT_TIMEOUT_S = 10.0
 REVIEW_TIMEOUT_S = 10.0
 SETTLE_TIMEOUT_S = 60.0
+JOURNAL_TIMEOUT_S = 10.0
 ADMIT_BUSY = "cannot ask: another ask is being admitted in this run"
 REVIEW_BUSY = "cannot ask reviewer: review ledger is busy"
+JOURNAL_BUSY = "journal lock is busy"
 
 
 class FileLock:
@@ -83,3 +85,16 @@ def settle_lock(
         f"another process is settling {name}",
         timeout_s,
     )
+
+
+@contextmanager
+def journal_lock(run_root: str | Path, *, timeout_s: float = JOURNAL_TIMEOUT_S) -> Iterator[Path]:
+    lock = FileLock(Path(run_root) / ".journal.flock", JOURNAL_BUSY, timeout_s)
+    try:
+        lock.acquire()
+    except HdError as error:
+        raise TimeoutError(str(error)) from None
+    try:
+        yield lock.lock_file
+    finally:
+        lock.release()

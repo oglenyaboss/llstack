@@ -19,6 +19,7 @@ the future ask/gates ports rely on.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -712,6 +713,97 @@ def test_friction_requires_non_blank_text(hd_env: HdEnv) -> None:
         assert result.returncode == 2
         assert "hd friction <text>" in result.output
     assert not (hd_env.run_root / "journal.jsonl").exists()
+
+
+def test_note_and_friction_strict_cli(hd_env: HdEnv) -> None:
+    bad_argv = [
+        ("note", "", "x"),
+        ("note", "w1", "   "),
+        ("note", "w1", "a", "b"),
+        ("friction", "--bad", "x"),
+        ("friction", "--kind", "a", "--kind", "b", "x"),
+        ("friction", "--kind", "   ", "x"),
+        ("friction", "a", "b"),
+    ]
+    for argv in bad_argv:
+        result = hd_env.hd(*argv)
+        assert result.returncode == 2, (argv, result.output)
+        assert "hd friction <text>" in result.output
+    assert not (hd_env.run_root / "journal.jsonl").exists()
+
+
+def test_friction_flags_double_dash_and_v2_fields(hd_env: HdEnv) -> None:
+    env = {"HD_HOST": "pc-test"}
+    branch = hd_env.git("branch", "--show-current").stdout.strip()
+    results = [
+        hd_env.hd("friction", "--kind", "gate", "--agent", "w1", "msg", env=env),
+        hd_env.hd("friction", "msg", "--kind", "gate", env=env),
+        hd_env.hd("friction", "--", "--slow", env=env),
+    ]
+    for result in results:
+        assert result.returncode == 0, result.output
+    entries = hd_env.journal_entries()
+    assert len(entries) == 3
+    assert entries[0]["text"] == "msg"
+    assert entries[0]["name"] == "w1"
+    assert entries[0]["kind"] == "gate"
+    assert entries[1]["text"] == "msg"
+    assert "name" not in entries[1]
+    assert entries[1]["kind"] == "gate"
+    assert entries[2]["text"] == "--slow"
+    assert "name" not in entries[2]
+    assert "kind" not in entries[2]
+    assert len({entry["event_id"] for entry in entries}) == 3
+    for entry in entries:
+        assert entry["v"] == 2
+        assert re.fullmatch(r"[0-9a-f]{32}", entry["event_id"])
+        assert entry["host"] == "pc-test"
+        assert entry["lead_session"] == "h1_test_p0"
+        assert entry["repo_root"] == str(hd_env.repo)
+        assert entry["branch"] == branch
+
+
+def test_friction_in_linked_worktree_records_main_repo_and_branch(hd_env: HdEnv) -> None:
+    created = hd_env.hd("wt", "create", "feat-a")
+    assert created.returncode == 0, created.output
+    worktree = Path(created.output.strip())
+    result = hd_env.hd("friction", "slow", cwd=worktree)
+    assert result.returncode == 0, result.output
+    [entry] = hd_env.journal_entries()
+    assert entry["repo_root"] == str(hd_env.repo)
+    assert entry["branch"] == "feat-a"
+
+
+def test_note_friction_unwritable_journal(hd_env: HdEnv) -> None:
+    (hd_env.run_root / "journal.jsonl").mkdir(parents=True)
+    friction = hd_env.hd("friction", "x")
+    assert friction.returncode == 1
+    assert "failed to append friction to journal" in friction.output
+    note = hd_env.hd("note", "w1", "x")
+    assert note.returncode == 1
+    assert "failed to append note to journal" in note.output
+
+
+def test_stop_completes_under_held_journal_lock(hd_env: HdEnv) -> None:
+    spawned = hd_env.hd("spawn", "w1", "worker")
+    assert spawned.returncode == 0, spawned.output
+    run_dir = hd_env.run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "w1.ask-start").write_text("1700000000\n", encoding="utf-8")
+    fd = os.open(hd_env.run_root / ".journal.flock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        stopped = hd_env.hd("stop", "w1")
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert stopped.returncode == 0, stopped.output
+    assert "failed to append ask to journal" in stopped.output
+    assert (run_dir / "w1.ask-end").is_file()
+    again = hd_env.hd("stop", "w1")
+    assert again.returncode == 0, again.output
+    entries = hd_env.journal_entries()
+    assert [e for e in entries if e.get("status") == "STATUS: stopped"] == []
 
 
 def test_friction_and_rejected_documentation() -> None:

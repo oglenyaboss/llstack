@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,8 @@ import hdlib.config as hd_config
 import hdlib.env as hd_env
 import hdlib.gitops as gitops
 import hdlib.inspect as inspect
+import hdlib.journal as journal
+import hdlib.locks as locks
 import hdlib.spawn as spawn
 import hdlib.state as state
 import pytest
@@ -1020,6 +1024,163 @@ def test_cli_friction_requires_one_non_blank_text_argument(
         assert capsys.readouterr().out == cli.USAGE
         assert "hd friction <text>" in cli.USAGE
     assert not (paths.run_root / "journal.jsonl").exists()
+
+
+@contextlib.contextmanager
+def _held_journal_lock(run_root: Path) -> Iterator[None]:
+    run_root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(run_root / ".journal.flock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _setup_worker(paths: Paths, transport: FakeTransport, name: str = "w1") -> Path:
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    state.write_role(name, "worker")
+    state.write_slot(name, "worker")
+    state.write_kind(name, "pi")
+    state.write_model(name, "prov/m1")
+    state.write_cwd(name, str(paths.repo))
+    session = paths.session_dir / f"{name}.jsonl"
+    transport.add_worker(name, session_file=str(session))
+    return session
+
+
+def test_cli_note_and_friction_strict_parsing(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_argv = [
+        ["note", "", "x"],
+        ["note", "w1", "   "],
+        ["note", "w1", "a", "b"],
+        ["friction", "--bad", "x"],
+        ["friction", "--kind", "a", "--kind", "b", "x"],
+        ["friction", "--kind", "   ", "x"],
+        ["friction", "a", "b"],
+    ]
+    for argv in bad_argv:
+        with pytest.raises(SystemExit) as raised:
+            cli.main(argv, transport=fake_transport)
+        assert raised.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == cli.USAGE
+        assert "hd friction <text>" in captured.out
+        assert captured.err == ""
+    assert not (paths.run_root / "journal.jsonl").exists()
+
+
+def test_cli_friction_flags_and_double_dash(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli.main(["friction", "--kind", "gate", "--agent", "w1", "msg"], transport=fake_transport)
+    cli.main(["friction", "msg", "--kind", "gate"], transport=fake_transport)
+    cli.main(["friction", "--", "--slow"], transport=fake_transport)
+    captured = capsys.readouterr()
+    assert captured.out.count("recorded friction in") == 3
+    entries = [
+        json.loads(line)
+        for line in (paths.run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert entries[0]["text"] == "msg"
+    assert entries[0]["name"] == "w1"
+    assert entries[0]["kind"] == "gate"
+    assert entries[1]["text"] == "msg"
+    assert "name" not in entries[1]
+    assert entries[1]["kind"] == "gate"
+    assert entries[2]["text"] == "--slow"
+    assert "name" not in entries[2]
+    assert "kind" not in entries[2]
+
+
+def test_note_and_friction_raise_hderr_when_journal_is_a_directory(paths: Paths) -> None:
+    (paths.run_root / "journal.jsonl").mkdir(parents=True)
+    with pytest.raises(HdError, match="failed to append friction to journal"):
+        inspect.cmd_friction("x")
+    with pytest.raises(HdError, match="failed to append note to journal"):
+        inspect.cmd_note("w1", "x")
+    with pytest.raises(OSError):
+        journal.journal_rejected(
+            "w1", "worker_brief", ["bad"], run_dir=paths.run_dir, run_root=paths.run_root
+        )
+
+
+def test_stop_completes_under_held_journal_lock(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn_pi(paths, fake_transport)
+    state.write_ask_start("w1", int(time.time()) - 5)
+    monkeypatch.setattr(locks, "JOURNAL_TIMEOUT_S", 0.2)
+    with _held_journal_lock(paths.run_root):
+        line = spawn.cmd_stop("w1", transport=fake_transport)
+    assert line.startswith("stopped w1")
+    assert state.exists("w1", "ask-end")
+    assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
+    spawn.cmd_stop("w1", transport=fake_transport)
+    target = paths.run_root / "journal.jsonl"
+    entries = (
+        [json.loads(item) for item in target.read_text(encoding="utf-8").splitlines()]
+        if target.is_file()
+        else []
+    )
+    assert [e for e in entries if e.get("status") == "STATUS: stopped"] == []
+
+
+def test_finish_completes_under_held_journal_lock(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worker(paths, fake_transport)
+    assert ask.cmd_ask(["w1", "Q", "--no-wait"], fake_transport) == "asked w1"
+    monkeypatch.setattr(locks, "JOURNAL_TIMEOUT_S", 0.2)
+    with _held_journal_lock(paths.run_root):
+        result = ask.finish("w1", 600000, transport=fake_transport)
+    assert "STATUS: done" in result
+    assert state.exists("w1", "ask-end")
+    assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
+
+
+def test_dispatch_pending_failure_completes_under_held_journal_lock(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worker(paths, fake_transport)
+    submitted = int(time.time()) - 10
+    state.write_ask_start("w1", submitted)
+    state.write_submit_ts("w1", submitted)
+    state.write_turn_start("w1", submitted)
+    state.write_reply_ts("w1", submitted + 5)
+    state.write_model_s("w1", 5)
+    state.write_turn_id("w1", 1)
+    state.write_pending(
+        "w1",
+        "autofix",
+        "fix it",
+        {"rounds": 1, "reasons": ["check"], "output": "--- autofix 1/2: check", "old_turn_id": 1},
+    )
+    fake_transport.set_probe("w1", "dead")
+    monkeypatch.setattr(locks, "JOURNAL_TIMEOUT_S", 0.2)
+    with _held_journal_lock(paths.run_root), pytest.raises(HdError):
+        ask.dispatch_pending_prompt("w1", transport=fake_transport, deadline=time.monotonic() + 5)
+    assert state.read_pending("w1") is None
+    assert state.exists("w1", "ask-end")
+    assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

@@ -109,11 +109,19 @@ def cmd_ls(*, transport: WorkerTransport) -> str:
 
 
 def cmd_note(name: str, text: str) -> str:
-    journal.journal_note(name, text, run_dir=environment.run_dir(), run_root=environment.run_root())
+    try:
+        journal.journal_note(
+            name, text, run_dir=environment.run_dir(), run_root=environment.run_root()
+        )
+    except OSError as error:
+        raise HdError(f"failed to append note to journal: {error}") from None
     return f"noted in {environment.run_root() / 'journal.jsonl'}"
 
 
-def cmd_friction(text: str) -> str:
+def cmd_friction(text: str, agent: str | None = None, kind: str | None = None) -> str:
     run_root = environment.run_root()
-    journal.journal_friction(text, run_root=run_root)
+    try:
+        journal.journal_friction(text, run_root=run_root, agent=agent, kind=kind)
+    except OSError as error:
+        raise HdError(f"failed to append friction to journal: {error}") from None
     return f"recorded friction in {run_root / 'journal.jsonl'}"
