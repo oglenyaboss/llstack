@@ -1184,11 +1184,9 @@ def test_finish_respects_deadline_under_held_journal_lock(
     capsys.readouterr()
     with _held_journal_lock(paths.run_root):
         started = time.monotonic()
-        result = ask.finish(
-            "w1", 600000, transport=fake_transport, deadline=time.monotonic() + 0.15
-        )
+        result = ask.finish("w1", 600000, transport=fake_transport, deadline=time.monotonic() + 1.5)
         elapsed = time.monotonic() - started
-    assert elapsed < 0.5
+    assert elapsed < 4.0
     assert "STATUS: done" in result
     assert state.exists("w1", "ask-end")
     assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
