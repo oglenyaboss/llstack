@@ -28,6 +28,8 @@ from .store import (
     parse_ts,
     repo_candidates,
     repo_is_allowed,
+    repo_values_from_row,
+    repo_values_overlap,
 )
 
 
@@ -417,6 +419,9 @@ def sync_local(
                 for session_entry in results[name].get("lead_sessions") or []:
                     if isinstance(session_entry, Mapping) and session_entry.get("session_id"):
                         hd_known_ids.add(str(session_entry["session_id"]))
+                for known_id in results[name].get("hd_session_ids") or []:
+                    if known_id:
+                        hd_known_ids.add(str(known_id))
         except Exception as error:  # noqa: BLE001 - one bad source must not abort others
             results[name] = {
                 "status": "missing",
@@ -461,17 +466,26 @@ def sync_local(
             best_repo_key_from_row(session_row),
         )
         session_decision[sid_value] = decision
-        session_decision_by_harness[(str(session_row.get("harness") or ""), sid_value)] = decision
+        session_decision_by_harness[(_norm_harness(session_row.get("harness")), sid_value)] = (
+            decision
+        )
 
     def _apply_session_decision(row: dict[str, Any]) -> bool:
-        key = (str(row.get("harness") or ""), str(row.get("session_id") or ""))
-        decision = session_decision_by_harness.get(key) or session_decision.get(key[1])
+        key = (_norm_harness(row.get("harness")), str(row.get("session_id") or ""))
+        decision = session_decision_by_harness.get(key)
+        if decision is None and not key[0]:
+            decision = session_decision.get(key[1])
         if decision is None:
             return True
         allowed, best = decision
         if not allowed:
             return False
-        if best and "/" in best:
+        explicit_values: list[Any] = repo_values_from_row(row)
+        if (
+            best
+            and "/" in best
+            and (not explicit_values or repo_values_overlap([best], explicit_values))
+        ):
             row["repo_key"] = best
         return True
 
@@ -597,9 +611,24 @@ _REPO_FILTER_KEYS = (
     "root",
     "cwd",
     "directory",
+    "dir",
+    "path_dir",
     "workspace",
     "worktree",
 )
+
+
+def _norm_harness(value: Any) -> str:
+    text = str(value or "")
+    return "pi" if text == "pi_rpc" else text
+
+
+def _canonical_ref(
+    table: str, row: Mapping[str, Any], host: str = ""
+) -> tuple[str, str, dict[str, Any]]:
+    normalized = normalize_row(table, row, host)
+    sid = str(normalized.get("session_id") or "")
+    return _norm_harness(normalized.get("harness")), sid, normalized
 
 
 def _repo_filter_ok(row: Mapping[str, Any], include: list[str], exclude: list[str]) -> bool:
@@ -613,6 +642,11 @@ def _repo_filter_ok(row: Mapping[str, Any], include: list[str], exclude: list[st
             return
         for nested_key in ("raw", "raw_json"):
             nested = mapping.get(nested_key)
+            if isinstance(nested, str) and nested.strip():
+                try:
+                    nested = _json_loads_strict(nested)
+                except ValueError:
+                    nested = None
             if isinstance(nested, Mapping):
                 collect(nested, depth - 1)
 
@@ -827,21 +861,26 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
             best_repo_key_from_row(session_row),
         )
         export_session_decision[sid_value] = decision
-        export_session_decision_by_harness[(str(session_row.get("harness") or ""), sid_value)] = (
-            decision
-        )
+        export_session_decision_by_harness[
+            (_norm_harness(session_row.get("harness")), sid_value)
+        ] = decision
 
     def _export_child_record(table: str, row: dict[str, Any]) -> dict[str, Any] | None:
-        key = (str(row.get("harness") or ""), str(row.get("session_id") or ""))
-        decision = export_session_decision_by_harness.get(key) or export_session_decision.get(
-            key[1]
-        )
+        key = (_norm_harness(row.get("harness")), str(row.get("session_id") or ""))
+        decision = export_session_decision_by_harness.get(key)
+        if decision is None and not key[0]:
+            decision = export_session_decision.get(key[1])
         enriched = dict(row)
         if decision is not None:
             allowed, best = decision
             if not allowed:
                 return None
-            if best and "/" in best:
+            explicit_values = repo_values_from_row(enriched)
+            if (
+                best
+                and "/" in best
+                and (not explicit_values or repo_values_overlap([best], explicit_values))
+            ):
                 enriched["repo_key"] = best
         return _prepare_record(_record_from_row(table, enriched, host), include, exclude)
 
@@ -1297,19 +1336,35 @@ def sync_remote(
             if table_name != "lead_sessions":
                 continue
             converted_session = _record_row(record_in, table_name, remote_name)
-            session_allowed = _repo_filter_ok(
-                converted_session, include, exclude
-            ) and _repo_filter_ok(record_in, include, exclude)
-            merged_session: dict[str, Any] = dict(record_in)
-            merged_session.update(converted_session)
+            parsed_session_any: Any = _transform_json_string_fields(
+                dict(converted_session), strict=False
+            )
+            parsed_session = (
+                {str(k): v for k, v in parsed_session_any.items()}
+                if isinstance(parsed_session_any, dict)
+                else converted_session
+            )
+            parsed_record_any: Any = _transform_json_string_fields(dict(record_in), strict=False)
+            parsed_record = (
+                {str(k): v for k, v in parsed_record_any.items()}
+                if isinstance(parsed_record_any, dict)
+                else dict(record_in)
+            )
+            _, _, normalized_session = _canonical_ref(table_name, parsed_session, remote_name)
+            session_allowed = (
+                _repo_filter_ok(parsed_session, include, exclude)
+                and _repo_filter_ok(parsed_record, include, exclude)
+                and _repo_filter_ok(normalized_session, include, exclude)
+            )
+            merged_session: dict[str, Any] = dict(parsed_record)
+            merged_session.update(parsed_session)
             session_best = best_repo_key_from_row(merged_session)
-            normalized_session = normalize_row(table_name, converted_session, remote_name)
             sid_value = str(normalized_session.get("session_id") or "")
             if sid_value:
                 decision = (session_allowed, session_best)
                 remote_session_decision[sid_value] = decision
                 remote_session_decision_by_harness[
-                    (str(normalized_session.get("harness") or ""), sid_value)
+                    (_norm_harness(normalized_session.get("harness")), sid_value)
                 ] = decision
     except Exception:  # noqa: BLE001 - malformed payload must abort before writes
         return fail("remote bundle conversion failed")
@@ -1321,44 +1376,59 @@ def sync_remote(
             if table_name is None or table_name not in allowed_remote_tables:
                 return fail("remote bundle invalid record type")
             converted = _record_row(record_in, table_name, remote_name)
-            if not _repo_filter_ok(converted, include, exclude):
-                continue
-            if not _repo_filter_ok(record_in, include, exclude):
-                continue
-            if table_name in ("lead_turns", "usage_entries"):
-                child_session_id = ""
-                for alias_key in ("session_id", "sessionId", "session_uuid", "session"):
-                    alias_value = converted.get(alias_key) or record_in.get(alias_key)
-                    if isinstance(alias_value, str) and alias_value:
-                        child_session_id = alias_value
-                        break
-                child_key = (str(converted.get("harness") or ""), child_session_id)
-                child_decision = remote_session_decision_by_harness.get(
-                    child_key
-                ) or remote_session_decision.get(child_session_id)
-                if child_decision is not None:
-                    child_allowed, child_best = child_decision
-                    if not child_allowed:
-                        continue
-                    if child_best and "/" in child_best:
-                        converted["repo_key"] = child_best
             parsed_converted_any: Any = _transform_json_string_fields(converted, strict=True)
             if not isinstance(parsed_converted_any, dict):
                 return fail("remote bundle conversion failed")
             converted = {str(k): v for k, v in parsed_converted_any.items()}
+            parsed_record_any = _transform_json_string_fields(record_in, strict=False)
+            parsed_record = (
+                {str(k): v for k, v in parsed_record_any.items()}
+                if isinstance(parsed_record_any, dict)
+                else dict(record_in)
+            )
+            if not _repo_filter_ok(converted, include, exclude):
+                continue
+            if not _repo_filter_ok(parsed_record, include, exclude):
+                continue
+            if table_name in ("lead_turns", "usage_entries"):
+                child_harness, child_session_id, normalized_child = _canonical_ref(
+                    table_name, converted, remote_name
+                )
+                child_key = (child_harness, child_session_id)
+                child_decision = remote_session_decision_by_harness.get(child_key)
+                if child_decision is None and not child_harness:
+                    child_decision = remote_session_decision.get(child_session_id)
+                if child_decision is not None:
+                    child_allowed, child_best = child_decision
+                    if not child_allowed:
+                        continue
+                    explicit_values = repo_values_from_row(converted)
+                    if normalized_child.get("repo_key"):
+                        explicit_values.append(normalized_child["repo_key"])
+                    if (
+                        child_best
+                        and "/" in child_best
+                        and (
+                            not explicit_values
+                            or repo_values_overlap([child_best], explicit_values)
+                        )
+                    ):
+                        converted["repo_key"] = child_best
             redacted_any = schema.redact_obj(converted)
             if isinstance(redacted_any, dict):
                 converted = {str(k): v for k, v in redacted_any.items()}
             bounded_any = bound_excerpt_obj(converted)
             if isinstance(bounded_any, dict):
                 converted = {str(k): v for k, v in bounded_any.items()}
+            if not _repo_filter_ok(converted, include, exclude):
+                continue
             converted["host"] = remote_name
             normalized_row = normalize_row(table_name, converted, remote_name)
             for pk_column in PRIMARY_KEYS[table_name]:
                 if pk_column == "host":
                     continue
                 pk_value = normalized_row.get(pk_column)
-                if pk_value is None or pk_value == "":
+                if not isinstance(pk_value, str) or pk_value == "":
                     return fail("remote bundle invalid record")
             grouped.setdefault(table_name, []).append(converted)
     except Exception:  # noqa: BLE001 - malformed payload must abort before writes

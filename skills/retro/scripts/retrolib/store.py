@@ -420,10 +420,7 @@ def parse_ts(value: Any) -> datetime | None:
 
 def _format_utc(moment: datetime) -> str:
     utc = moment.astimezone(timezone.utc)
-    base = utc.strftime("%Y-%m-%dT%H:%M:%S")
-    if utc.microsecond:
-        base += "." + f"{utc.microsecond:06d}".rstrip("0")
-    return base + "Z"
+    return utc.strftime("%Y-%m-%dT%H:%M:%S") + f".{utc.microsecond:06d}Z"
 
 
 def format_ts(value: Any) -> str:
@@ -629,9 +626,23 @@ _REPO_VALUE_KEYS = (
     "root",
     "cwd",
     "directory",
+    "dir",
+    "path_dir",
     "workspace",
     "worktree",
 )
+
+
+def _parsed_json_mapping(value: Any) -> Mapping[str, Any] | None:
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed: Any = json.loads(value, parse_constant=_reject_constant)
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, Mapping) else None
+    return None
 
 
 def repo_values_from_row(row: Mapping[str, Any]) -> list[Any]:
@@ -640,8 +651,8 @@ def repo_values_from_row(row: Mapping[str, Any]) -> list[Any]:
         if key in row and row[key] not in (None, ""):
             values.append(row[key])
     for nested_key in ("raw", "raw_json"):
-        nested = row.get(nested_key)
-        if isinstance(nested, Mapping):
+        nested = _parsed_json_mapping(row.get(nested_key))
+        if nested is not None:
             for key in _REPO_VALUE_KEYS:
                 if key in nested and nested[key] not in (None, ""):
                     values.append(nested[key])
@@ -650,6 +661,22 @@ def repo_values_from_row(row: Mapping[str, Any]) -> list[Any]:
 
 def best_repo_key_from_row(row: Mapping[str, Any]) -> str:
     return best_repo_key(repo_values_from_row(row))
+
+
+def _expanded_repo_set(values: Iterable[Any]) -> set[str]:
+    expanded: set[str] = set()
+    for value in values:
+        if isinstance(value, str):
+            expanded.update(repo_candidates(value))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str):
+                    expanded.update(repo_candidates(item))
+    return expanded
+
+
+def repo_values_overlap(values: Iterable[Any], others: Iterable[Any]) -> bool:
+    return bool(_expanded_repo_set(values) & _expanded_repo_set(others))
 
 
 def _merged_view(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -713,7 +740,7 @@ def normalize_row(
         if column == "excerpt" and (value is None or value == ""):
             value = _text_value(view.get("content"))
         if column == "repo_key" and (value is None or value == ""):
-            for key in ("repo_root", "project", "root", "cwd", "workspace"):
+            for key in ("repo_root", "project", "root", "cwd", "directory", "dir", "workspace"):
                 candidate = view.get(key)
                 if isinstance(candidate, str) and candidate:
                     value = candidate
@@ -801,6 +828,7 @@ class RetroStore:
         host: str | None = None,
     ) -> None:
         self._tx_depth = 0
+        self._session_row_cache: dict[tuple[str, str, str], dict[str, Any] | None] = {}
         self.include_repos: list[str] = list(include_repos) if include_repos else []
         self.exclude_repos: list[str] = list(exclude_repos) if exclude_repos else []
         self.host = host or ""
@@ -906,16 +934,21 @@ class RetroStore:
     ) -> dict[str, Any] | None:
         if not session_id:
             return None
+        normalized_harness = "pi" if harness == "pi_rpc" else harness
+        cache_key = (host, normalized_harness, session_id)
+        if cache_key in self._session_row_cache:
+            cached = self._session_row_cache[cache_key]
+            return dict(cached) if cached is not None else None
         columns = ("host", "harness", "session_id", "role", "repo_key", "project", "cwd")
         try:
             row: Any = None
-            if harness:
+            if normalized_harness:
                 row = self.conn.execute(
                     "SELECT host, harness, session_id, role, repo_key, project, cwd "
-                    "FROM lead_sessions WHERE host=? AND session_id=? AND harness=?",
-                    (host, session_id, harness),
+                    "FROM lead_sessions WHERE host=? AND harness=? AND session_id=?",
+                    (host, normalized_harness, session_id),
                 ).fetchone()
-            if row is None:
+            else:
                 row = self.conn.execute(
                     "SELECT host, harness, session_id, role, repo_key, project, cwd "
                     "FROM lead_sessions WHERE host=? AND session_id=?",
@@ -923,9 +956,37 @@ class RetroStore:
                 ).fetchone()
         except sqlite3.Error:
             return None
-        if row is None:
+        result = dict(zip(columns, row)) if row is not None else None
+        self._session_row_cache[cache_key] = result
+        return dict(result) if result is not None else None
+
+    def _expanded_repo_candidates(self, values: Iterable[Any]) -> list[str]:
+        expanded: list[str] = []
+        for candidate in values:
+            if isinstance(candidate, list):
+                for item in candidate:
+                    if isinstance(item, str):
+                        expanded.extend(repo_candidates(item))
+            elif isinstance(candidate, Mapping):
+                nested_values = repo_values_from_row(candidate)
+                for item in nested_values:
+                    if isinstance(item, str):
+                        expanded.extend(repo_candidates(item))
+            elif isinstance(candidate, str) and candidate:
+                expanded.extend(repo_candidates(candidate))
+        return expanded
+
+    def _values_repo_allowed(self, expanded: list[str]) -> bool | None:
+        if not expanded:
             return None
-        return dict(zip(columns, row))
+        if self.exclude_repos and any(
+            not schema.repo_allowed(c, None, self.exclude_repos) for c in expanded
+        ):
+            return False
+        return not (
+            self.include_repos
+            and not any(schema.repo_allowed(c, self.include_repos, None) for c in expanded)
+        )
 
     def _allowed_for_row(
         self, table: str, raw: Mapping[str, Any], normalized: Mapping[str, Any]
@@ -934,6 +995,7 @@ class RetroStore:
             return True
         if "repo_key" not in TABLE_COLUMNS[table]:
             return True
+        session_ok: bool | None = None
         if table in ("lead_turns", "usage_entries"):
             session_row = self._lookup_session_row(
                 str(normalized.get("host") or self.host or ""),
@@ -941,49 +1003,20 @@ class RetroStore:
                 str(normalized.get("harness") or ""),
             )
             if session_row is not None:
-                session_values = repo_values_from_row(session_row)
-                expanded_session: list[str] = []
-                for candidate in session_values:
-                    if isinstance(candidate, str) and candidate:
-                        expanded_session.extend(repo_candidates(candidate))
-                if expanded_session:
-                    if self.exclude_repos and any(
-                        not schema.repo_allowed(c, None, self.exclude_repos)
-                        for c in expanded_session
-                    ):
-                        return False
-                    if self.include_repos:
-                        return any(
-                            schema.repo_allowed(c, self.include_repos, None)
-                            for c in expanded_session
-                        )
-        candidates: list[Any] = []
-        for key in _REPO_VALUE_KEYS:
-            if key in raw:
-                candidates.append(raw[key])
-        for nested_key in ("raw", "raw_json"):
-            nested = raw.get(nested_key)
-            if isinstance(nested, Mapping):
-                for key in _REPO_VALUE_KEYS:
-                    if key in nested:
-                        candidates.append(nested[key])
+                expanded_session = self._expanded_repo_candidates(repo_values_from_row(session_row))
+                session_ok = self._values_repo_allowed(expanded_session)
+                if session_ok is False:
+                    return False
+        candidates: list[Any] = repo_values_from_row(raw)
         if normalized.get("repo_key"):
             candidates.append(normalized["repo_key"])
-        expanded: list[str] = []
-        for candidate in candidates:
-            if isinstance(candidate, list):
-                for item in candidate:
-                    if isinstance(item, str):
-                        expanded.extend(repo_candidates(item))
-            elif isinstance(candidate, str) and candidate:
-                expanded.extend(repo_candidates(candidate))
-        if self.exclude_repos and any(
-            not schema.repo_allowed(c, None, self.exclude_repos) for c in expanded
-        ):
-            return False
-        if self.include_repos:
-            return any(schema.repo_allowed(c, self.include_repos, None) for c in expanded)
-        return True
+        expanded = self._expanded_repo_candidates(candidates)
+        row_ok = self._values_repo_allowed(expanded)
+        if row_ok is not None:
+            return row_ok
+        if session_ok is not None:
+            return session_ok
+        return not self.include_repos
 
     def _upsert(self, table: str, rows: Iterable[Mapping[str, Any]] | Mapping[str, Any]) -> int:
         if isinstance(rows, Mapping):
@@ -1052,7 +1085,14 @@ class RetroStore:
                 )
                 if session_row is not None:
                     best = best_repo_key_from_row(session_row)
-                    if best and "/" in best:
+                    explicit_values: list[Any] = repo_values_from_row(raw)
+                    if normalized.get("repo_key"):
+                        explicit_values.append(normalized["repo_key"])
+                    if (
+                        best
+                        and "/" in best
+                        and (not explicit_values or repo_values_overlap([best], explicit_values))
+                    ):
                         normalized["repo_key"] = best
                     if table == "usage_entries" and session_row.get("role") == "hd_worker":
                         normalized["role"] = "hd_worker"
@@ -1069,12 +1109,16 @@ class RetroStore:
             params = tuple(_finalize_value(table, col, normalized.get(col)) for col in columns)
             params_list.append(params)
         if not params_list:
+            if table == "lead_sessions":
+                self._session_row_cache.clear()
             return 0
         if self._tx_depth > 0 or self.conn.in_transaction:
             self.conn.executemany(sql, params_list)
         else:
             with self.transaction():
                 self.conn.executemany(sql, params_list)
+        if table == "lead_sessions":
+            self._session_row_cache.clear()
         return len(params_list)
 
     def upsert_sources(self, rows: Iterable[Mapping[str, Any]] | Mapping[str, Any]) -> int:

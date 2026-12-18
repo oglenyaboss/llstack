@@ -426,6 +426,34 @@ def _session_id_from_filename(path: Path) -> str:
     return stem
 
 
+def _session_id_from_pi_header(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for header_line, line in enumerate(handle):
+                if header_line >= 50:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    parsed: Any = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                session_id = _first_str(
+                    parsed,
+                    ("session_id", "sessionId", "sessionID", "session_uuid", "session"),
+                )
+                if _as_str(parsed.get("type")) == "session":
+                    header_id = _first_str(parsed, ("id",)) or session_id
+                    return header_id or _session_id_from_filename(path)
+                if session_id:
+                    return session_id
+    except OSError:
+        return _session_id_from_filename(path)
+    return _session_id_from_filename(path)
+
+
 def _known_hd_session_ids(kwargs: Mapping[str, Any]) -> set[str]:
     ids: set[str] = set()
     for key in ("hd_session_ids", "known_hd_session_ids", "hd_worker_session_ids"):
@@ -829,16 +857,16 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
     host, include, exclude, since_raw, lookback_raw = _resolve_filters(kwargs, cfg)
     since = coerce_since(lookback_raw if lookback_raw is not None else since_raw)
     result = _result()
+    result["hd_session_ids"] = []
     root_missing = root is None or not root.exists()
+    root_symlink = root is not None and root.is_symlink()
     journal_path: Path | None = None
-    if root is not None:
-        journal_path = (
-            Path(kwargs["journal_path"]) if "journal_path" in kwargs else root / "journal.jsonl"
-        )
+    if "journal_path" in kwargs:
+        journal_path = Path(kwargs["journal_path"])
+    elif root is not None and not root_symlink:
+        journal_path = root / "journal.jsonl"
         if root.is_file():
             journal_path = root
-    elif "journal_path" in kwargs:
-        journal_path = Path(kwargs["journal_path"])
     found_any = False
 
     if journal_path is not None and journal_path.is_file() and not journal_path.is_symlink():
@@ -929,7 +957,7 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
     reviews_path: Path | None = (
         Path(kwargs["reviews_path"])
         if "reviews_path" in kwargs
-        else (root / "reviews.jsonl" if root is not None else None)
+        else (root / "reviews.jsonl" if root is not None and not root.is_symlink() else None)
     )
     if reviews_path is not None and reviews_path.is_file() and not reviews_path.is_symlink():
         found_any = True
@@ -1068,12 +1096,16 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
                 }
             )
 
-    sessions_root = root / "sessions" if root is not None and root.is_dir() else None
+    sessions_root = (
+        root / "sessions" if root is not None and not root_symlink and root.is_dir() else None
+    )
     pi_session_files: list[Path] = []
     search_roots: list[Path] = []
-    if sessions_root is not None and sessions_root.is_dir():
+    if sessions_root is not None and sessions_root.is_dir() and not sessions_root.is_symlink():
         search_roots.append(sessions_root)
-    direct_pi = root / "pi-sessions" if root is not None and root.is_dir() else None
+    direct_pi = (
+        root / "pi-sessions" if root is not None and not root_symlink and root.is_dir() else None
+    )
     if direct_pi is not None and direct_pi.is_dir():
         search_roots.append(direct_pi)
     for search_root in search_roots:
@@ -1082,8 +1114,12 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         for candidate in walked:
             if "pi-sessions" in candidate.parts or search_root == direct_pi:
                 pi_session_files.append(candidate)
+    hd_session_ids: set[str] = set()
     for pi_file in sorted(set(pi_session_files)):
         found_any = True
+        header_id = _session_id_from_pi_header(pi_file)
+        if header_id:
+            hd_session_ids.add(header_id)
         _parse_pi_file(
             pi_file,
             host=host,
@@ -1094,6 +1130,7 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
             forced_role="hd_worker",
             result=result,
         )
+    result["hd_session_ids"] = sorted(hd_session_ids)
 
     if not found_any:
         result["status"] = "missing"
@@ -1156,11 +1193,16 @@ def _clean_agy_text(text: str) -> str:
 
 
 def _agy_db_info(db_path: Path) -> tuple[dict[str, dict[str, Any]], str]:
+    candidates = ("conversation_summaries", "conversations", "summaries", "conversation_summary")
+
     def reader(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-        rows = _table_rows(
-            conn,
-            ("conversation_summaries", "conversations", "summaries", "conversation_summary"),
-        )
+        existing = {
+            str(row[0])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if not any(name in existing for name in candidates):
+            raise sqlite3.DatabaseError("conversation_summaries table missing")
+        rows = _table_rows(conn, candidates)
         info: dict[str, dict[str, Any]] = {}
         for row in rows:
             cid = _first_str(row, ("conversation_id", "id", "cid", "conversationId"))
@@ -1184,10 +1226,12 @@ def parse_agy(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         result["error"] = "agy dir missing"
         return result
     agy_dir = root
+    agy_root_symlink = agy_dir.is_symlink() and not agy_dir.is_file()
     db_path = agy_dir if agy_dir.is_file() else agy_dir / "conversation_summaries.db"
     if agy_dir.is_file():
         agy_dir = agy_dir.parent
-    if not db_path.is_file():
+        agy_root_symlink = False
+    if not db_path.is_file() and not agy_root_symlink:
         walked_db: list[Path] = []
         if agy_dir.is_dir() and not agy_dir.is_symlink():
             for dirpath, dirnames, filenames in os.walk(agy_dir, followlinks=False):
@@ -1202,13 +1246,18 @@ def parse_agy(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
             agy_dir = db_path.parent
     db_info: dict[str, dict[str, Any]] = {}
     db_error = ""
-    db_missing = not db_path.is_file()
+    db_missing = agy_root_symlink or not db_path.is_file()
     if not db_missing:
         db_info, db_error = _agy_db_info(db_path)
     transcript_files: list[Path] = []
     brain_dir = agy_dir / "brain"
     search_root: Path | None = brain_dir if brain_dir.is_dir() else agy_dir
-    if search_root is not None and search_root.is_dir():
+    if (
+        not agy_root_symlink
+        and search_root is not None
+        and search_root.is_dir()
+        and not search_root.is_symlink()
+    ):
         walked, skipped = _walk_jsonl(search_root)
         result["counters"]["skipped_symlinks"] += skipped
         for candidate in walked:
@@ -1296,6 +1345,8 @@ def parse_agy(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
             existing_vals = sessions[cid_from_path].get("_repo_values")
             if isinstance(existing_vals, list):
                 repo_values_t = [str(x) for x in existing_vals]
+        if (include or exclude) and not repo_values_t:
+            continue
         depth_t = _first_present(db_row, ("nesting_depth", "depth")) if db_row else 0
         entry_t = ensure_session(cid_from_path, repo_values_t, depth_t)
         records_t = _read_jsonl(transcript, result)

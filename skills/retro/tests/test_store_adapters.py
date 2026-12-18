@@ -18,6 +18,11 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_xdg_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg-config"))
+
+
 def _write_jsonl(path: Path, lines: list[Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     rendered: list[str] = []
@@ -325,7 +330,7 @@ def test_r2d_week_boundary_gate_feedback_and_models(tmp_path: Path) -> None:
         split = _query(
             store_obj,
             "SELECT entry_id, model FROM usage_entries "
-            "WHERE session_id='week-sess' AND ts >= '2026-01-05T00:00:00Z'",
+            "WHERE session_id='week-sess' AND ts >= '2026-01-05T00:00:00.000000Z'",
         )
         assert split == [("a2", "m2")]
         gate = _query(
@@ -659,7 +664,7 @@ def test_r2g_and_r3_excluded_repo_undated_and_retro_log(tmp_path: Path) -> None:
         reviews = _query(store_obj, "SELECT review_id, ts FROM hd_reviews")
         assert reviews == [("r1", None)]
         retro_rows = _query(store_obj, "SELECT ts, date FROM retro_log_entries")
-        assert retro_rows == [("2025-12-31T00:00:00Z", "2025-12-31T00:00:00Z")]
+        assert retro_rows == [("2025-12-31T00:00:00.000000Z", "2025-12-31T00:00:00.000000Z")]
         assert _query(store_obj, "SELECT COUNT(*) FROM hd_events WHERE text LIKE '%private%'") == [
             (0,)
         ]
@@ -970,7 +975,10 @@ def test_retro_log_both_locations(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     try:
         sync.sync_local(store_obj, cfg, "2025-01-01T00:00:00+00:00")
         rows = _query(store_obj, "SELECT date FROM retro_log_entries ORDER BY date")
-        assert rows == [("2026-01-01T00:00:00Z",), ("2026-01-02T00:00:00Z",)]
+        assert rows == [
+            ("2026-01-01T00:00:00.000000Z",),
+            ("2026-01-02T00:00:00.000000Z",),
+        ]
     finally:
         store_obj.close()
 
@@ -1378,16 +1386,16 @@ def test_f11_overlapping_pi_session_role_and_span(tmp_path: Path) -> None:
                 "e1",
                 "hd_pi_session",
                 "hd_worker",
-                "2026-01-01T00:00:00Z",
-                "2026-01-02T00:00:00Z",
+                "2026-01-01T00:00:00.000000Z",
+                "2026-01-02T00:00:00.000000Z",
             ),
             (
                 "hd_worker",
                 "e2",
                 "pi_session",
                 "hd_worker",
-                "2026-01-01T00:00:00Z",
-                "2026-01-02T00:00:00Z",
+                "2026-01-01T00:00:00.000000Z",
+                "2026-01-02T00:00:00.000000Z",
             ),
         ]
     finally:
@@ -1450,14 +1458,14 @@ def test_f15_timestamps_normalized_sql_and_export_agree(tmp_path: Path) -> None:
     try:
         sync.sync_local(store_obj, cfg, "2025-12-31T00:00:00Z")
         stored = dict(_query(store_obj, "SELECT entry_id, ts FROM usage_entries"))
-        assert stored["e2"] == "2025-12-31T23:30:00Z"
-        assert stored["e3"] == "2026-01-01T02:30:00Z"
+        assert stored["e2"] == "2025-12-31T23:30:00.000000Z"
+        assert stored["e3"] == "2026-01-01T02:30:00.000000Z"
         sql_ids = [
             row[0]
             for row in _query(
                 store_obj,
                 "SELECT entry_id FROM usage_entries "
-                "WHERE ts >= '2026-01-01T00:00:00Z' ORDER BY entry_id",
+                "WHERE ts >= '2026-01-01T00:00:00.000000Z' ORDER BY entry_id",
             )
         ]
         assert sql_ids == ["e1", "e3"]
