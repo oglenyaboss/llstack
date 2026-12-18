@@ -17,10 +17,10 @@ from .store import format_ts, parse_ts
 _PACKED_CATEGORIES = (
     "tasks",
     "implicit_rework_candidates",
-    "human_turn_excerpts",
     "notes",
     "friction",
     "anomalies",
+    "human_turn_excerpts",
 )
 _RELATIVE_WINDOW = re.compile(r"(\d+)([dhms])")
 _OUTCOMES = (

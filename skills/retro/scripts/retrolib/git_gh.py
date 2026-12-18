@@ -1333,7 +1333,8 @@ def _graphql_items(
             "mergeCommit { oid } commits(first: 100) { nodes { commit { oid } } "
             "pageInfo { hasNextPage endCursor } } "
             "files(first: 100) { nodes { path } pageInfo { hasNextPage endCursor } } "
-            "closingIssuesReferences { nodes { number url repository { name owner { login } } } } "
+            "closingIssuesReferences(first: 20) "
+            "{ nodes { number url repository { name owner { login } } } } "
             "labels(first: 100) { nodes { name } } "
             "reviews(first: 100) { nodes { author { login } } } "
             "createdAt updatedAt mergedAt closedAt url"
@@ -1366,7 +1367,7 @@ def _graphql_items(
             "-F",
             f"name={repo_name}",
             "-F",
-            "limit=100",
+            "limit=50" if kind == "pullRequests" else "limit=100",
         ]
         if cursor:
             argv.extend(["-F", f"endCursor={cursor}"])
@@ -1707,25 +1708,35 @@ def _enrich_pr_item(
     item: dict[str, Any],
     fields: str,
 ) -> tuple[dict[str, Any], bool, str]:
-    groups = (
+    required_non_null = (
         ("files", "changed_files", "changedFiles"),
         ("commits", "commit_shas", "commitShas"),
-        ("mergeCommit", "merge_commit", "merge_commit_sha", "mergeCommitSha"),
         ("closingIssuesReferences", "closing_issues", "closingIssues"),
     )
-    if all(any(key in item and item[key] is not None for key in group) for group in groups):
+    merge_group = ("mergeCommit", "merge_commit", "merge_commit_sha", "mergeCommitSha")
+    is_merged = _string_value(item.get("state")).lower() == "merged" or bool(
+        _first_value(item, "mergedAt", "merged_at")
+    )
+    has_merge_field = (
+        any(key in item and item[key] is not None for key in merge_group)
+        if is_merged
+        else any(key in item for key in merge_group)
+    )
+    if has_merge_field and all(
+        any(key in item and item[key] is not None for key in group) for group in required_non_null
+    ):
         return item, True, ""
     argv = ["gh", "pr", "view", str(number), "--repo", slug, "--json", fields]
     try:
         completed = _call_runner(runner, argv)
-    except Exception:
-        return item, True, ""
+    except Exception as exc:
+        return item, False, str(exc) or "pr view raised"
     if completed.returncode != 0:
         message = (completed.stderr or completed.stdout).strip()
         return item, False, message or f"pr view exited {completed.returncode}"
     data = _loads_json(completed.stdout)
     if not isinstance(data, Mapping):
-        return item, True, ""
+        return item, False, "invalid pr view response"
     merged = dict(item)
     for key, value in data.items():
         if key not in merged or merged[key] in (None, ""):
@@ -1768,6 +1779,10 @@ def collect_github(
         "number,title,state,author,headRefName,baseRefName,mergeCommit,commits,files,"
         "closingIssuesReferences,labels,reviews,createdAt,mergedAt,closedAt,updatedAt,url"
     )
+    pr_list_fields = (
+        "number,title,state,author,headRefName,baseRefName,mergeCommit,files,"
+        "closingIssuesReferences,labels,reviews,createdAt,mergedAt,closedAt,updatedAt,url"
+    )
     issue_fields = "number,title,state,author,labels,createdAt,updatedAt,closedAt,url"
 
     for slug in slugs:
@@ -1782,27 +1797,29 @@ def collect_github(
             "--limit",
             "1000",
             "--json",
-            pr_fields,
+            pr_list_fields,
         ]
+        pr_items: list[dict[str, Any]] = []
+        pr_completed: subprocess.CompletedProcess[str] | None = None
         try:
             pr_completed = _call_runner(active_runner, pr_argv)
         except Exception as exc:
             missing = True
             partial_failure = True
             last_error = str(exc)
-            continue
-        if pr_completed.returncode != 0:
+            pr_completed = None
+        if pr_completed is not None and pr_completed.returncode != 0:
             partial_failure = True
             last_error = (pr_completed.stderr or pr_completed.stdout).strip() or last_error
             if pr_completed.returncode == 127 or probe_state != "ok":
                 missing = True
-            continue
-        fetched_any = True
-        pr_items = [
-            cast(dict[str, Any], dict(raw))
-            for raw in _as_list(_loads_json(pr_completed.stdout))
-            if isinstance(raw, Mapping)
-        ]
+        if pr_completed is not None and pr_completed.returncode == 0:
+            fetched_any = True
+            pr_items = [
+                cast(dict[str, Any], dict(raw))
+                for raw in _as_list(_loads_json(pr_completed.stdout))
+                if isinstance(raw, Mapping)
+            ]
         if len(pr_items) >= 1000:
             extra_pr_items, graphql_ok, graphql_error = _graphql_items(
                 active_runner, slug, "pullRequests", since_epoch
@@ -1813,7 +1830,7 @@ def collect_github(
                     last_error = graphql_error
             if len(extra_pr_items) <= len(pr_items):
                 search_items, search_ok, search_error = _search_items(
-                    active_runner, slug, True, pr_fields, since_epoch
+                    active_runner, slug, True, pr_list_fields, since_epoch
                 )
                 if not search_ok and not graphql_ok:
                     partial_failure = True
