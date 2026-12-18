@@ -2893,6 +2893,14 @@ def test_review_f5_settle_cancelled_bounds_progress_by_deadline(
     assert elapsed < 0.25
 
 
+def test_journal_timeout_caps_by_deadline() -> None:
+    assert ask._journal_timeout(None) is None
+    assert ask._journal_timeout(time.monotonic() + 100) == locks.JOURNAL_TIMEOUT_S
+    remaining = ask._journal_timeout(time.monotonic() + 0.05)
+    assert remaining is not None and 0 < remaining <= 0.05
+    assert ask._journal_timeout(time.monotonic() - 1) == 0.0
+
+
 def test_review_r5_contended_locks_share_single_ask_deadline(
     paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
 ) -> None:

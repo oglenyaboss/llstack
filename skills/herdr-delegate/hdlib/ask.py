@@ -223,6 +223,12 @@ def _gate_timeout(deadline: float) -> float:
     return remaining
 
 
+def _journal_timeout(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    return min(locks.JOURNAL_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
+
+
 def _ack_turn(name: str, turn: TurnResult, transport: WorkerTransport) -> None:
     if turn.turn_id and turn.turn_id > 0:
         transport.ack_turn(environment.run_dir(), name, turn.turn_id)
@@ -426,6 +432,7 @@ def dispatch_pending_prompt(
                 reply="",
                 ctx="",
                 status_override=status_override,
+                timeout_s=_journal_timeout(deadline),
             )
         state.close_ask(name)
         raise
@@ -1209,6 +1216,7 @@ def _settle_ask_inner(
                 reply="\n".join(lines),
                 ctx=_ctx(name, transport),
                 status_override=f"STATUS: {turn.status}",
+                timeout_s=_journal_timeout(deadline),
             )
         _report_outcome(name, "clear", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
@@ -1236,6 +1244,7 @@ def _settle_ask_inner(
                 reply="\n".join(lines),
                 ctx=_ctx(name, transport),
                 status_override=f"STATUS: {turn.status}",
+                timeout_s=_journal_timeout(deadline),
             )
         _report_outcome(name, "exit", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
@@ -1391,6 +1400,7 @@ def _settle_ask_inner(
                         if critic_kind_p is not None
                         else "STATUS: provider_error"
                     ),
+                    timeout_s=_journal_timeout(deadline),
                 )
             _report_outcome(
                 name,
@@ -1892,6 +1902,7 @@ def _settle_ask_inner(
         ctx=_ctx(name, transport),
         now=datetime.fromtimestamp(gate_end).astimezone(),
         status_override=f"STATUS: {critic_kind}" if critic_kind is not None else None,
+        timeout_s=_journal_timeout(deadline),
     )
     if (
         reply.reply_failed(result_text)

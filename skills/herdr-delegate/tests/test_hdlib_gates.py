@@ -1653,6 +1653,51 @@ def test_git_common_root_and_branch(tmp_path: Path) -> None:
     assert gitops.git_branch(worktree) == ""
 
 
+def test_journal_rejected_never_opens_review_id(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "rv")
+    review_id_path = run_dir / "rv.review-id"
+    review_id_path.write_bytes(b"\xff")
+    opened: list[str] = []
+    active = [True]
+
+    def audit(event: str, args: tuple[Any, ...]) -> None:
+        if active[0] and event == "open" and args and "review-id" in str(args[0]):
+            opened.append(str(args[0]))
+
+    sys.addaudithook(audit)
+    try:
+        event = journal.journal_rejected(
+            "rv", "review_gate", ["bad brief"], run_dir=run_dir, run_root=run_root
+        )
+    finally:
+        active[0] = False
+    assert event["review_id"] == ""
+    assert opened == []
+    assert review_id_path.read_bytes() == b"\xff"
+
+
+def test_file_lock_cancel_after_flock_releases_lock(tmp_path: Path) -> None:
+    lock_file = tmp_path / ".journal.flock"
+    calls = 0
+
+    def check_cancel() -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise SystemExit(130)
+
+    lock = locks.FileLock(lock_file, "busy", 5.0)
+    with pytest.raises(SystemExit) as raised:
+        lock.acquire(check_cancel=check_cancel)
+    assert raised.value.code == 130
+    started = time.monotonic()
+    follow_up = locks.FileLock(lock_file, "busy", 1.0)
+    follow_up.acquire()
+    follow_up.release()
+    assert time.monotonic() - started < 0.5
+
+
 def test_journal_rejected_raises_timeout_under_held_journal_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

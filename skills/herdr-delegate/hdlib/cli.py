@@ -144,7 +144,7 @@ def _friction(arguments: Sequence[str]) -> tuple[str, str | None, str | None]:
                 kind = value
             index += 2
             continue
-        if not end_of_options and argument.startswith("--"):
+        if not end_of_options and argument.startswith("-") and argument != "-":
             usage()
         positional.append(argument)
         index += 1

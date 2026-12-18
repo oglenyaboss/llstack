@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import sqlite3
@@ -57,13 +58,40 @@ def test_retro_no_hardwired_hostnames() -> None:
     assert not _hits(HARDWIRED_HOST)
 
 
+def _hdlib_import_names(source: str) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names.extend(
+                alias.name
+                for alias in node.names
+                if alias.name == "hdlib" or alias.name.startswith("hdlib.")
+            )
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module == "hdlib" or module.startswith("hdlib."):
+                names.append(module)
+    return names
+
+
 def test_retro_no_hdlib_imports() -> None:
     hits: list[str] = []
     for path in retro_sources():
         text = path.read_text(encoding="utf-8", errors="replace")
-        for match in HDLIB_IMPORT.finditer(text):
-            hits.append(f"{path.relative_to(SKILL)}: {match.group(0)}")
+        if path.suffix == ".py":
+            for name in _hdlib_import_names(text):
+                hits.append(f"{path.relative_to(SKILL)}: import {name}")
+        else:
+            for match in HDLIB_IMPORT.finditer(text):
+                hits.append(f"{path.relative_to(SKILL)}: {match.group(0)}")
     assert not hits
+
+
+def test_hdlib_import_detector_catches_second_module() -> None:
+    assert _hdlib_import_names("import os, hdlib") == ["hdlib"]
+    assert _hdlib_import_names("import sys; import hdlib") == ["hdlib"]
+    assert _hdlib_import_names("from hdlib import locks") == ["hdlib"]
+    assert _hdlib_import_names("import os") == []
 
 
 def test_normalize_repo_key_remote_urls() -> None:
@@ -97,6 +125,47 @@ def test_redact_text() -> None:
     assert "ghp_canary1234567890" not in schema.redact_text("ghp_canary1234567890")
     assert "AKIAIOSFODNN7EXAMPLE" not in schema.redact_text("AKIAIOSFODNN7EXAMPLE")
     assert schema.redact_text("plain text") == "plain text"
+
+
+def test_normalize_repo_key_scp_alias_and_local_paths() -> None:
+    assert schema.normalize_repo_key("gh:org/priv.git") == "org/priv"
+    assert schema.repo_allowed("gh:org/priv.git", None, ["org/priv"]) is False
+    assert schema.normalize_repo_key("tmp/checkouts/priv.git") == "priv"
+    assert schema.normalize_repo_key("./tmp/checkouts/priv.git") == "priv"
+    assert schema.normalize_repo_key("org/repo") == "org/repo"
+    assert schema.normalize_repo_key("/tmp/a/b") == "b"
+    assert schema.normalize_repo_key("~/a/b") == "b"
+    assert schema.normalize_repo_key("../a/b") == "b"
+
+
+def test_redact_obj_compound_credentials_and_token_metrics() -> None:
+    value = {
+        "check": "DB_PASSWORD=canaryDb run",
+        "note": "GITHUB_TOKEN=canaryGh",
+        "escaped": r'{"password": "x\"canaryEscaped"}',
+        "nested": [{"x-api-key": ["canaryList"], "password": 123456}],
+        "input_tokens": 500,
+        "output_tokens": 120,
+        "cache_read_tokens": 10,
+        "cache_write_tokens": 20,
+        "total_tokens": 650,
+        "tokens": {"input": 500},
+        "tokens_json": '{"input": 500}',
+        "token_count": 3,
+    }
+    redacted = schema.redact_obj(value)
+    serialized = json.dumps(redacted)
+    for canary in ("canaryDb", "canaryGh", "canaryEscaped", "canaryList", "123456"):
+        assert canary not in serialized
+    assert redacted["nested"] == [{"x-api-key": ["[REDACTED]"], "password": "[REDACTED]"}]
+    assert redacted["input_tokens"] == 500
+    assert redacted["output_tokens"] == 120
+    assert redacted["cache_read_tokens"] == 10
+    assert redacted["cache_write_tokens"] == 20
+    assert redacted["total_tokens"] == 650
+    assert redacted["tokens"] == {"input": 500}
+    assert redacted["tokens_json"] == '{"input": 500}'
+    assert redacted["token_count"] == 3
 
 
 def test_redact_obj() -> None:

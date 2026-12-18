@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import config, gitops, locks
+from . import config, gitops, locks, verify
 from . import env as hd_env
 from .errors import HdError
 from .verify import Claims
@@ -116,8 +116,10 @@ def _append(path: Path, event: Mapping[str, Any], *, timeout_s: float | None = N
     path.parent.mkdir(parents=True, exist_ok=True)
     effective_timeout = locks.JOURNAL_TIMEOUT_S if timeout_s is None else timeout_s
     context = locks.journal_lock(path.parent, timeout_s=effective_timeout)
-    with context, path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(dict(event), separators=(",", ":"), ensure_ascii=False) + "\n")
+    with context:
+        verify.raise_if_cancelled()
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(dict(event), separators=(",", ":"), ensure_ascii=False) + "\n")
 
 
 def _host() -> str:
@@ -155,12 +157,14 @@ def _harness(agent: str) -> str:
     return "pi_rpc" if agent == "pi" else agent
 
 
-def _agent_fields(directory: Path, name: str, agent: str, role: str) -> dict[str, Any]:
+def _agent_fields(
+    directory: Path, name: str, agent: str, role: str, *, include_review_id: bool = True
+) -> dict[str, Any]:
     return {
         "harness": _harness(agent),
         "slot": _read(directory, name, "slot") or role,
         "thinking": _read(directory, name, "thinking"),
-        "review_id": _read(directory, name, "review-id").strip(),
+        "review_id": _read(directory, name, "review-id").strip() if include_review_id else "",
     }
 
 
@@ -325,8 +329,6 @@ def journal_rejected(
         "reasons": [line.strip() for line in reasons if line.strip()],
     }
     event.update(_v2_fields(resolved_cwd, lead_session=lead_session, directory=directory))
-    agent_fields = _agent_fields(directory, name, agent, resolved_role)
-    agent_fields["review_id"] = ""
-    event.update(agent_fields)
+    event.update(_agent_fields(directory, name, agent, resolved_role, include_review_id=False))
     _append(root / "journal.jsonl", event, timeout_s=timeout_s)
     return event

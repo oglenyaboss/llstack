@@ -4,8 +4,10 @@ import contextlib
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -22,6 +24,7 @@ import hdlib.journal as journal
 import hdlib.locks as locks
 import hdlib.spawn as spawn
 import hdlib.state as state
+import hdlib.verify as verify
 import pytest
 from conftest import FakeTransport
 from hdlib.config import FallbackEntry
@@ -1075,6 +1078,23 @@ def test_cli_note_and_friction_strict_parsing(
     assert not (paths.run_root / "journal.jsonl").exists()
 
 
+def test_cli_friction_rejects_short_flags_before_double_dash(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for argv in (["friction", "-x"], ["friction", "-h"]):
+        with pytest.raises(SystemExit) as raised:
+            cli.main(argv, transport=fake_transport)
+        assert raised.value.code == 2
+        assert capsys.readouterr().out == cli.USAGE
+    assert not (paths.run_root / "journal.jsonl").exists()
+    cli.main(["friction", "--", "-x"], transport=fake_transport)
+    assert capsys.readouterr().out == f"recorded friction in {paths.run_root / 'journal.jsonl'}\n"
+    raw = (paths.run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    assert json.loads(raw)["text"] == "-x"
+
+
 def test_cli_friction_flags_and_double_dash(
     paths: Paths,
     fake_transport: FakeTransport,
@@ -1152,6 +1172,75 @@ def test_finish_completes_under_held_journal_lock(
     assert "STATUS: done" in result
     assert state.exists("w1", "ask-end")
     assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
+
+
+def test_finish_respects_deadline_under_held_journal_lock(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worker(paths, fake_transport)
+    assert ask.cmd_ask(["w1", "Q", "--no-wait"], fake_transport) == "asked w1"
+    capsys.readouterr()
+    with _held_journal_lock(paths.run_root):
+        started = time.monotonic()
+        result = ask.finish(
+            "w1", 600000, transport=fake_transport, deadline=time.monotonic() + 0.15
+        )
+        elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert "STATUS: done" in result
+    assert state.exists("w1", "ask-end")
+    assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
+
+
+def test_finish_cancelled_under_held_journal_lock_never_journals(
+    paths: Paths,
+    fake_transport: FakeTransport,
+) -> None:
+    _setup_worker(paths, fake_transport)
+    assert ask.cmd_ask(["w1", "Q", "--no-wait"], fake_transport) == "asked w1"
+    paths.run_root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(paths.run_root / ".journal.flock", os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def handler(signum: int, frame: Any) -> None:
+        verify.note_cancellation(signum)
+
+    verify.begin_cancellation()
+    previous = signal.signal(signal.SIGINT, handler)
+
+    def release_after_signal() -> None:
+        time.sleep(0.25)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.25)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    releaser = threading.Thread(target=release_after_signal)
+    releaser.start()
+    try:
+        with pytest.raises(SystemExit) as raised:
+            ask.finish("w1", 600000, transport=fake_transport)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        verify.end_cancellation()
+        releaser.join(timeout=5)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert raised.value.code == 130
+    target = paths.run_root / "journal.jsonl"
+    entries = (
+        [json.loads(item) for item in target.read_text(encoding="utf-8").splitlines()]
+        if target.is_file()
+        else []
+    )
+    assert [entry.get("status") for entry in entries] == []
+    assert not state.exists("w1", "ask-end")
+    spawn.cmd_stop("w1", transport=fake_transport)
+    statuses = [
+        json.loads(item).get("status") for item in target.read_text(encoding="utf-8").splitlines()
+    ]
+    assert statuses == ["STATUS: stopped"]
 
 
 def test_dispatch_pending_failure_completes_under_held_journal_lock(

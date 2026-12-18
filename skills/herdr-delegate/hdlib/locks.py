@@ -4,10 +4,11 @@ import errno
 import fcntl
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
+from . import verify
 from .errors import HdError
 
 POLL_INTERVAL_S = 0.1
@@ -27,23 +28,36 @@ class FileLock:
         self.timeout_s = timeout_s
         self._fd: int | None = None
 
-    def acquire(self) -> None:
+    def acquire(self, *, check_cancel: Callable[[], None] | None = None) -> None:
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
         self._fd = os.open(self.lock_file, os.O_RDWR | os.O_CREAT, 0o644)
-        deadline = time.monotonic() + self.timeout_s
-        while True:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN):
-                    self.release()
-                    raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self.release()
-                raise HdError(self.message)
-            time.sleep(min(POLL_INTERVAL_S, remaining))
+        try:
+            if check_cancel is not None:
+                check_cancel()
+            deadline = time.monotonic() + self.timeout_s
+            while True:
+                try:
+                    fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                else:
+                    if check_cancel is not None:
+                        try:
+                            check_cancel()
+                        except BaseException:
+                            self.release()
+                            raise
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HdError(self.message)
+                if check_cancel is not None:
+                    check_cancel()
+                time.sleep(min(POLL_INTERVAL_S, remaining))
+        except BaseException:
+            self.release()
+            raise
 
     def release(self) -> None:
         if self._fd is None:
@@ -91,7 +105,7 @@ def settle_lock(
 def journal_lock(run_root: str | Path, *, timeout_s: float = JOURNAL_TIMEOUT_S) -> Iterator[Path]:
     lock = FileLock(Path(run_root) / ".journal.flock", JOURNAL_BUSY, timeout_s)
     try:
-        lock.acquire()
+        lock.acquire(check_cancel=verify.raise_if_cancelled)
     except HdError as error:
         raise TimeoutError(str(error)) from None
     try:

@@ -19,9 +19,9 @@ SOURCE_PRECEDENCE: dict[str, int] = {
 }
 
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)\b(authorization|proxy-authorization|x-api-key|api[-_]?key|access[-_]?token|"
-    r"refresh[-_]?token|id[-_]?token|client[-_]?secret|secret|password|token)\b"
-    "[\"']?(\\s*[:=]\\s*)(?!\\[REDACTED\\])(?:\"[^\"]*\"|'[^']*'|[^\\s,;}\\]\n]+)"
+    r"(?i)([A-Za-z0-9_-]*?(?:authorization|proxy-authorization|x-api-key|api[-_]?key|access[-_]?token|"
+    r"refresh[-_]?token|id[-_]?token|client[-_]?secret|secret|password|token))\b"
+    r"[\"']?(\s*[:=]\s*)(?!\[REDACTED\])(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\]\n]+)"
 )
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+")
 _API_TOKEN = re.compile(
@@ -255,6 +255,14 @@ def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
     return conn
 
 
+def _is_scp_remote(host: str, path: str) -> bool:
+    if len(host) <= 1 or "/" in host or any(char.isspace() for char in host):
+        return False
+    if not path or any(char.isspace() for char in path):
+        return False
+    return "/" in path or path.endswith(".git")
+
+
 def _strip_git_suffix(value: str) -> str:
     return value[:-4] if value.endswith(".git") and len(value) > 4 else value
 
@@ -268,7 +276,7 @@ def normalize_repo_key(remote_url_or_path: str) -> str:
         remote_path = urlparse(value).path
     else:
         match = _SCP_REMOTE.match(value)
-        if match is not None and (match.group("user") is not None or "." in match.group("host")):
+        if match is not None and _is_scp_remote(match.group("host"), match.group("path")):
             remote_path = match.group("path")
     path_value = remote_path if remote_path is not None else value
     path_value = _strip_git_suffix(path_value.rstrip("/"))
@@ -281,7 +289,7 @@ def normalize_repo_key(remote_url_or_path: str) -> str:
         return ""
     if remote_path is not None:
         return "/".join(segments[-2:]) if len(segments) >= 2 else segments[-1]
-    if value.startswith(("/", "~", "./", "../")):
+    if value.startswith(("/", "~", "./", "../")) or len(segments) >= 3:
         return segments[-1]
     return "/".join(segments[-2:]) if len(segments) >= 2 else segments[-1]
 
@@ -312,7 +320,30 @@ def redact_text(text: str) -> str:
 
 def _is_sensitive_key(key: str) -> bool:
     compact = re.sub(r"[^a-z0-9]", "", key.lower())
+    if compact in ("tokens", "tokensjson", "tokencount") or compact.endswith("tokens"):
+        return False
     return any(phrase in compact for phrase in _SENSITIVE_KEY_PHRASES)
+
+
+def _redact_sensitive_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return "[REDACTED]" if value else value
+    if isinstance(value, Mapping):
+        return {
+            redact_text(key) if isinstance(key, str) else key: _redact_sensitive_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_sensitive_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return type(value)(_redact_sensitive_value(item) for item in value)
+    if isinstance(value, (bool, int, float)):
+        return "[REDACTED]" if value else value
+    return "[REDACTED]" if value else value
 
 
 def redact_obj(value: Any) -> Any:
@@ -322,8 +353,8 @@ def redact_obj(value: Any) -> Any:
         redacted: dict[Any, Any] = {}
         for key, item in value.items():
             new_key = redact_text(key) if isinstance(key, str) else key
-            if isinstance(key, str) and _is_sensitive_key(key) and isinstance(item, str):
-                redacted[new_key] = "[REDACTED]" if item else item
+            if isinstance(key, str) and _is_sensitive_key(key):
+                redacted[new_key] = _redact_sensitive_value(item)
             else:
                 redacted[new_key] = redact_obj(item)
         return redacted
