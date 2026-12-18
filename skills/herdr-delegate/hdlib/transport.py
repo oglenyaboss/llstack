@@ -108,6 +108,10 @@ class TurnResult:
     blocked_ui: BlockedUi | None
     session_file: str | None
     ended_ts: int | None = None
+    compaction_starts: int = 0
+    compaction_ends: int = 0
+    compaction_errors: int = 0
+    auto_retries: int = 0
 
 
 class WaitHandle(Protocol):

@@ -466,6 +466,7 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                     state.write_model_s(name, max(0, reply_ts - start_ts))
                 else:
                     state.write_model_s(name, 0)
+            state.archive_ask_attempt(name, transport)
             journal.journal_ask(
                 name,
                 None,
@@ -474,6 +475,7 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                 reply="",
                 ctx="",
                 status_override="STATUS: stopped",
+                final_outcome="stopped",
             )
         state.remove(name, "mark")
         state.remove(name, "turn-id")

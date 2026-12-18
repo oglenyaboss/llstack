@@ -18,6 +18,7 @@ import hdlib.brief as briefs
 import hdlib.cli as cli
 import hdlib.gates as gates
 import hdlib.gitops as gitops
+import hdlib.journal as journal
 import hdlib.locks as locks
 import hdlib.pi_rpc as pi_rpc
 import hdlib.reply as reply_module
@@ -206,6 +207,10 @@ class FakeHerdr(BaseFakeTransport):
                 ctx=handler_result.ctx,
                 blocked_ui=handler_result.blocked_ui,
                 session_file=handler_result.session_file or worker.session_file,
+                compaction_starts=handler_result.compaction_starts,
+                compaction_ends=handler_result.compaction_ends,
+                compaction_errors=handler_result.compaction_errors,
+                auto_retries=handler_result.auto_retries,
             )
         else:
             queued = self.results.get(name, [])
@@ -219,6 +224,10 @@ class FakeHerdr(BaseFakeTransport):
                 ctx=template.ctx if template else "",
                 blocked_ui=template.blocked_ui if template else None,
                 session_file=worker.session_file,
+                compaction_starts=template.compaction_starts if template else 0,
+                compaction_ends=template.compaction_ends if template else 0,
+                compaction_errors=template.compaction_errors if template else 0,
+                auto_retries=template.auto_retries if template else 0,
             )
         self.pending[(name, turn_id)] = result
         self.last_texts[name] = result.text
@@ -703,6 +712,7 @@ def test_dispatch_pending_prompt_journals_on_error_on_dead_worker(
     ]
     assert len(asks) == 1
     assert asks[0]["status"] == "STATUS: worker_exited"
+    assert asks[0]["final_outcome"] == "worker_exited"
     assert asks[0]["reply_ts"] == submitted + 5
     assert asks[0]["model_s"] == 5
     state.write_pending("w1", "autofix", "fix it", pending_data)
@@ -2971,3 +2981,414 @@ def test_review_r5_contended_locks_share_single_ask_deadline(
     assert len(lock_timeouts) >= 2
     assert all(t <= 0.8 for t in lock_timeouts)
     assert lock_timeouts[-1] < lock_timeouts[0] - 0.05
+
+
+def _usage_entry(
+    entry_id: str,
+    ts: str,
+    *,
+    inp: int,
+    out: int = 0,
+    cache_read: int = 0,
+    cache_write: int = 0,
+    cost: float | None = None,
+    text: str = "x",
+    tool: bool = False,
+) -> dict[str, Any]:
+    content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    if tool:
+        content.append({"type": "toolCall", "id": "call-1", "name": "read", "arguments": {}})
+    usage: dict[str, Any] = {
+        "input": inp,
+        "output": out,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+    }
+    if cost is not None:
+        usage["cost"] = {"total": cost}
+    return {
+        "id": entry_id,
+        "type": "message",
+        "timestamp": ts,
+        "message": {
+            "role": "assistant",
+            "model": "prov/m1",
+            "content": content,
+            "usage": usage,
+            "stopReason": "stop",
+        },
+    }
+
+
+def test_turn_counters_accumulate_once_per_turn(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("done\nSTATUS: done"))
+    turn = TurnResult(
+        turn_id=5,
+        generation=1,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+        compaction_starts=2,
+        compaction_ends=3,
+        compaction_errors=1,
+        auto_retries=4,
+    )
+    first = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert first.settled
+    second = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert second.settled
+    events = [e for e in journal_events(paths) if e["event"] == "ask"]
+    assert len(events) == 2
+    for event in events:
+        assert event["compaction_starts"] == 2
+        assert event["compaction_ends"] == 3
+        assert event["compaction_errors"] == 1
+        assert event["auto_retries"] == 4
+
+
+def test_fallback_pre_advances_on_wait_and_archives_attempt_usage(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths.config.write_text(
+        json.dumps(
+            {
+                "default": {"harness": "pi", "model": "prov/m1"},
+                "slots": {
+                    "worker": {
+                        "harness": "pi",
+                        "model": "prov/m1",
+                        "fallback": [{"harness": "pi", "model": "prov/m2"}],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_dir = paths.tmp / "bin"
+    bin_dir.mkdir()
+    pi = bin_dir / "pi"
+    catalog = "provider model\nprov m1\nprov m2\n"
+    pi.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.write({catalog!r})\n",
+        encoding="utf-8",
+    )
+    pi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    session = setup_agent(paths, fake)
+    header = {"type": "session", "id": "sess-1", "timestamp": "2025-01-01T23:40:00Z"}
+    pre_mark = _usage_entry("e0", "2025-01-01T23:50:00Z", inp=500, cost=0.10)
+    post1 = _usage_entry(
+        "e1",
+        "2025-01-01T23:55:00Z",
+        inp=100,
+        out=50,
+        cache_read=20,
+        cache_write=10,
+        cost=0.02,
+        tool=True,
+    )
+    post2 = _usage_entry("e2", "2025-01-02T00:05:00Z", inp=40, out=30, cost=0.01)
+    write_session(session, header, pre_mark, post1, post2)
+    state.write_mark("w1", str(session), 2)
+    state.touch_retried("w1")
+    state.touch_ask_retried("w1")
+    state.write_raw("w1", "fallback", '[{"harness":"pi","model":"prov/m2","thinking":""}]\n')
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("partial\n", encoding="utf-8")
+    (paths.run_dir / "w1-01.brief").write_text("Do the work.\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    state.write_ask_start("w1", 1700000000)
+    state.write_submit_ts("w1", 1700000000)
+    state.write_turn_start("w1", 1700000000)
+    state.write_pending(
+        "w1",
+        "fallback",
+        "Please continue the brief.",
+        {
+            "phase": "pre",
+            "error": "Bearer tok123 boom",
+            "archived": [],
+            "failed_at": 1700000000,
+            "old_turn_id": 1,
+        },
+    )
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        assert "Please continue" in message
+        fresh = session.with_name("fresh.jsonl")
+        write_session(
+            fresh,
+            _usage_entry(
+                "f1",
+                "2025-01-02T00:10:00Z",
+                inp=10,
+                out=5,
+                cost=0.005,
+                text="fallback done\nSTATUS: done",
+            ),
+        )
+        fake.workers["w1"].session_file = str(fresh)
+        return completed()
+
+    fake.prompt_handler = respond
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "fallback done" in waited
+    assert state.read_model("w1") == "prov/m2"
+    assert len(fake.prompts) == 1
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert len(event["attempts"]) == 2
+    first_attempt = event["attempts"][0]
+    assert first_attempt["model"] == "prov/m1"
+    assert first_attempt["session_id"] == "sess-1"
+    assert first_attempt["tool_calls"] == 1
+    entries = first_attempt["usage_entries"]
+    assert [entry["entry_id"] for entry in entries] == ["e1", "e2"]
+    assert entries[0]["ts"] != entries[1]["ts"]
+    assert entries[0]["input"] == 100
+    assert entries[0]["cache_read"] == 20
+    assert first_attempt["tokens"] == 250
+    assert abs(first_attempt["cost_usd"] - 0.03) < 1e-9
+    assert event["attempts"][1]["model"] == "prov/m2"
+    assert event["tokens"] == 265
+    assert abs(event["cost_usd"] - 0.035) < 1e-9
+    assert event["retried"] is True
+    assert event["ask_retried"] is True
+    assert "tok123" not in json.dumps(event["fallback_errors"])
+    assert "[REDACTED]" in json.dumps(event["fallback_errors"])
+
+
+def test_gate_timings_autofix_history_and_red_skip_reason(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+    clock = Clock(1000)
+    monkeypatch.setattr(ask, "time", clock)
+    outside = paths.repo / "outside.txt"
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if index == 1:
+            outside.write_text("x\n", encoding="utf-8")
+        elif index == 2:
+            outside.unlink(missing_ok=True)
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    original_run_check = verify.run_check
+    check_calls: list[int] = []
+
+    def fake_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        clock.now += 3
+        check_calls.append(1)
+        rc = 1 if len(check_calls) < 3 else 0
+        name = kwargs.get("name") or "w1"
+        (paths.run_dir / f"{name}.check-exit").write_text(f"{rc}\n", encoding="utf-8")
+        (paths.run_dir / f"{name}.check-out").write_text("out\n", encoding="utf-8")
+        return rc, "out"
+
+    monkeypatch.setattr(verify, "run_check", fake_check)
+    _ = original_run_check
+    original_scope = verify.run_scope
+
+    def fake_scope(*args: Any, **kwargs: Any) -> Any:
+        clock.now += 1
+        return original_scope(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_scope", fake_scope)
+    output = make_ask_call(
+        paths,
+        fake,
+        "w1",
+        "Do work.\nScope: `src/a.txt`\nCheck: `check-cmd`\nRed: skip (docs only)\n",
+    )
+    assert "STATUS: done" in output
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["gate_timings"] == {
+        "check_s": 3,
+        "scope_s": 1,
+        "claims_s": None,
+        "red_s": None,
+    }
+    assert event["autofix_history"] == [
+        {"round": 1, "causes": ["check", "scope"]},
+        {"round": 2, "causes": ["check"]},
+    ]
+    assert event["red_skip_reason"] == "docs only"
+    assert event["final_outcome"] == "ok"
+
+
+def test_check_timeout_persists_timed_out_and_wait_timeout(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    first = make_ask_call(paths, fake, "w1", "Do it.\nCheck: `sleep 2`", "--timeout", "300")
+    assert "STATUS: still_working" in first
+    assert state.check_timed_out("w1")
+    assert state.read_gate_timings("w1")["check_s"] is not None
+    original_run_check = verify.run_check
+
+    def ok_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        return original_run_check("true", *args[1:], **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", ok_check)
+    waited = wait.cmd_wait(["w1"], client_of(fake))
+    assert "STATUS: done" in waited
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["check_timed_out"] is True
+    assert event["wait_timeouts"] == 1
+    assert event["final_outcome"] == "ok"
+
+
+def test_wait_timeout_bound_to_ask_id_and_any_loser_not_counted(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    state.write_ask_id("w1", "a" * 32)
+    ask.record_wait_timeout("w1", "b" * 32)
+    assert state.read_wait_timeouts("w1") == 0
+    ask.record_wait_timeout("w1", "a" * 32)
+    assert state.read_wait_timeouts("w1") == 1
+    _wait_setup(paths, fake, "a", delay=0.0)
+    _wait_setup(paths, fake, "b", delay=10.0)
+    output = wait.cmd_wait(["--any", "a", "b", "--timeout", "5000"], client_of(fake))
+    assert "--- still_working: b" in output
+    assert state.read_wait_timeouts("b") == 0
+
+
+def test_new_ask_rotates_ask_id_and_resets_telemetry(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    state.write_ask_id("w1", "c" * 32)
+    state.add_counter("w1", "wait-timeouts", 3)
+    state.set_gate_timing("w1", "check_s", 9)
+    state.write_check_timed_out("w1")
+    state.touch_ask_retried("w1")
+    state.append_autofix_history("w1", 1, ["check"])
+    output = make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    assert output == "asked w1"
+    ask_id = state.read_ask_id("w1")
+    assert ask_id != "c" * 32
+    assert len(ask_id) == 32
+    assert state.read_wait_timeouts("w1") == 0
+    assert state.read_gate_timings("w1") == {
+        "check_s": None,
+        "scope_s": None,
+        "claims_s": None,
+        "red_s": None,
+    }
+    assert not state.check_timed_out("w1")
+    assert not state.ask_retried("w1")
+    assert state.read_autofix_history("w1") == []
+    assert state.read_attempts("w1") == []
+
+
+def test_done_with_failing_check_after_autofix_journals_fail(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+
+    def failing_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        name = kwargs.get("name") or "w1"
+        (paths.run_dir / f"{name}.check-exit").write_text("1\n", encoding="utf-8")
+        (paths.run_dir / f"{name}.check-out").write_text("bad\n", encoding="utf-8")
+        return 1, "bad"
+
+    monkeypatch.setattr(verify, "run_check", failing_check)
+    output = make_ask_call(paths, fake, "w1", "Do it.\nCheck: `check-cmd`")
+    assert "STATUS: done" in output
+    assert "--- autofix 2/2" in output
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["status"] == "STATUS: done"
+    assert event["check_exit"] == "1"
+    assert event["final_outcome"] == "fail"
+
+
+def test_exhausted_provider_error_journals_redacted_rpc_error(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    session = setup_agent(paths, fake)
+    write_session(session, pi_reply("working\nSTATUS: done"))
+    state.touch_retried("w1")
+    turn = TurnResult(
+        turn_id=9,
+        generation=1,
+        status="provider_error",
+        text="",
+        error="Bearer secret99",
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+    )
+    result = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.output.startswith("STATUS: provider_error")
+    events = [e for e in journal_events(paths) if e["event"] == "ask"]
+    assert len(events) == 1
+    event = events[-1]
+    assert event["status"] == "STATUS: provider_error"
+    assert event["final_outcome"] == "provider_error"
+    assert event["provider_errors"] == ["Bearer [REDACTED]"]
+    assert "secret99" not in json.dumps(event)
+
+
+def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    turn = TurnResult(
+        turn_id=3,
+        generation=1,
+        status="cancelled",
+        text="",
+        error="aborted",
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+        ended_ts=105,
+    )
+    result = ask.settle_ask(
+        "w1", 600000, transport=client_of(fake), deadline=time.monotonic() + 5, turn=turn
+    )
+    assert result.output.startswith("STATUS: cancelled")
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["final_outcome"] == "cancelled"
+
+
+def test_stop_journals_stopped_and_note_carries_ask_id(paths: Paths, fake: FakeHerdr) -> None:
+    session = setup_agent(paths, fake)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        write_session(session, pi_reply("done\nSTATUS: done"))
+        return completed()
+
+    fake.prompt_handler = respond
+    assert make_ask_call(paths, fake, "w1", "Q", "--no-wait") == "asked w1"
+    expected_ask_id = state.read_ask_id("w1")
+    assert len(expected_ask_id) == 32
+    stopped = spawn.cmd_stop("w1", transport=client_of(fake))
+    assert stopped.startswith("stopped w1")
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["final_outcome"] == "stopped"
+    assert event["ask_id"] == expected_ask_id
+    note = journal.journal_note("w1", "root cause", run_dir=paths.run_dir, run_root=paths.run_root)
+    assert note["ask_id"] == expected_ask_id
