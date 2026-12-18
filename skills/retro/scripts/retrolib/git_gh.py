@@ -39,7 +39,7 @@ _DAY_SECONDS = 86400
 
 
 def _default_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, capture_output=True, text=True)
+    return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def _to_text(value: Any) -> str:
@@ -345,6 +345,11 @@ def _sha_value(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, Mapping):
+        nested_commit = value.get("commit")
+        if isinstance(nested_commit, Mapping):
+            text = _sha_value(nested_commit)
+            if text:
+                return text
         for key in ("oid", "sha", "id", "commit", "mergeCommitOid"):
             nested = value.get(key)
             text = _string_value(nested)
@@ -377,6 +382,93 @@ def _issue_numbers(value: Any) -> list[int]:
         if num and num not in numbers:
             numbers.append(num)
     return numbers
+
+
+def _split_qualified_issue_ref(text: str) -> tuple[str, int]:
+    match = re.fullmatch(r"(?:([^/#\s]+/[^/#\s]+)#)?(\d+)", text.strip())
+    if not match:
+        return "", 0
+    return match.group(1) or "", int(match.group(2))
+
+
+def _closing_issue_repo(item: Mapping[str, Any]) -> str:
+    repo_raw = item.get("repository")
+    if isinstance(repo_raw, Mapping):
+        owner_raw = repo_raw.get("owner")
+        owner = _author_value(owner_raw) if isinstance(owner_raw, (str, Mapping)) else ""
+        name = _string_value(repo_raw.get("name"))
+        if owner and name:
+            return f"{owner}/{name}"
+        if name and "/" in name:
+            return schema.normalize_repo_key(name) or name
+    elif isinstance(repo_raw, str) and repo_raw.strip():
+        text = repo_raw.strip()
+        if "://" in text or "/" in text.rstrip(".git"):
+            qualified = schema.normalize_repo_key(text)
+            if qualified.count("/") == 1:
+                return qualified
+        elif "/" in text:
+            return text.strip("/")
+    for key in ("url", "html_url", "htmlUrl"):
+        url = _string_value(item.get(key))
+        match = re.search(r"/([^/\s]+)/([^/\s]+)/issues/\d+", url) if url else None
+        if match:
+            return f"{match.group(1)}/{match.group(2)}"
+    return ""
+
+
+def _closing_issue_refs(value: Any, slug: str) -> list[Any]:
+    refs: list[Any] = []
+    slug_key = (schema.normalize_repo_key(slug) or slug.strip()).lower()
+    items = _as_list(value) if not isinstance(value, (int, str)) else [value]
+    for item in items:
+        ref: Any = None
+        if isinstance(item, Mapping):
+            num = _int_value(_first_value(item, "number", "id", "issue_number", "issueNumber"))
+            if not num:
+                continue
+            other_repo = _closing_issue_repo(item)
+            other_key = (schema.normalize_repo_key(other_repo) or other_repo).lower()
+            if other_repo and other_key and other_key != slug_key:
+                ref = f"{other_repo}#{num}"
+            else:
+                ref = num
+        elif isinstance(item, str):
+            repo_part, num = _split_qualified_issue_ref(item)
+            if not num:
+                continue
+            repo_key_part = (schema.normalize_repo_key(repo_part) or repo_part).lower()
+            ref = f"{repo_part}#{num}" if repo_part and repo_key_part != slug_key else num
+        else:
+            num = _int_value(item)
+            if not num:
+                continue
+            ref = num
+        if ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def _closing_ref_tuples(value: Any) -> list[tuple[str, int]]:
+    tuples: list[tuple[str, int]] = []
+    items = _as_list(value) if not isinstance(value, (int, str)) else [value]
+    for item in items:
+        repo_part = ""
+        num = 0
+        if isinstance(item, Mapping):
+            num = _int_value(_first_value(item, "number", "id", "issue_number", "issueNumber"))
+            repo_part = _string_value(
+                _first_value(item, "repo", "repository_slug", "repositorySlug")
+            )
+            if not repo_part:
+                repo_part = _closing_issue_repo(item)
+        elif isinstance(item, str):
+            repo_part, num = _split_qualified_issue_ref(item)
+        else:
+            num = _int_value(item)
+        if num and (repo_part, num) not in tuples:
+            tuples.append((repo_part, num))
+    return tuples
 
 
 def _name_list(value: Any) -> list[str]:
@@ -628,7 +720,6 @@ def _fetch_git_commits(
     since_epoch: float | None,
     until_epoch: float | None,
 ) -> list[_GitCommit]:
-    del since_epoch, until_epoch
     argv = [
         "git",
         "-C",
@@ -649,36 +740,89 @@ def _fetch_git_commits(
     commits = _parse_git_log(completed.stdout)
     for commit in commits:
         if len(commit.parents) >= 2:
-            commit.files = _merge_only_files(repo_path, runner, commit)
+            in_window = (since_epoch is None or commit.ts_epoch >= since_epoch) and (
+                until_epoch is None or commit.ts_epoch <= until_epoch
+            )
+            if in_window:
+                commit.files = _merge_only_files(repo_path, runner, commit)
+            else:
+                commit.files = {}
     return commits
+
+
+def _combined_patch_path(token: str) -> str:
+    text = token.strip()
+    if len(text) >= 2 and text[0] == '"':
+        text = _unquote_git_path(text)
+    if text.startswith(("a/", "b/")):
+        return text[2:]
+    return text
+
+
+def _parse_combined_patch(text: str, parent_count: int) -> dict[str, tuple[int, int]]:
+    width = max(1, parent_count)
+    all_added = "+" * width
+    all_deleted = "-" * width
+    result: dict[str, tuple[int, int]] = {}
+    current: str | None = None
+    in_hunk = False
+
+    def ensure(path: str) -> None:
+        nonlocal current
+        current = path
+        result.setdefault(path, (0, 0))
+
+    for line in text.splitlines():
+        if line.startswith("diff --cc "):
+            rest = line[len("diff --cc ") :].strip()
+            if rest:
+                ensure(
+                    _combined_patch_path(rest)
+                    if not rest.startswith('"')
+                    else _unquote_git_path(rest)
+                )
+            else:
+                current = None
+            in_hunk = False
+            continue
+        if current is None:
+            continue
+        if line.startswith("rename to "):
+            ensure(_combined_patch_path(line[len("rename to ") :]))
+            in_hunk = False
+        elif line.startswith("+++ "):
+            token = line[4:].strip()
+            if token != "/dev/null":
+                ensure(_combined_patch_path(token))
+            in_hunk = False
+        elif line.startswith("--- "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif line.startswith("Binary files"):
+            in_hunk = False
+            result.setdefault(current, (0, 0))
+        elif in_hunk and len(line) >= width:
+            prefix = line[:width]
+            if prefix == all_added:
+                added, deleted = result[current]
+                result[current] = (added + 1, deleted)
+            elif prefix == all_deleted:
+                added, deleted = result[current]
+                result[current] = (added, deleted + 1)
+    return result
 
 
 def _merge_only_files(
     repo_path: Path, runner: Runner, commit: _GitCommit
 ) -> dict[str, tuple[int, int]]:
     fallback = commit.files
-    diffs: list[dict[str, tuple[int, int]]] = []
-    for parent in commit.parents:
-        completed = _run_git(runner, repo_path, "diff", "--numstat", "-z", parent, commit.sha)
-        if completed.returncode != 0:
-            return fallback
-        if "\x1e" in completed.stdout:
-            return fallback
-        diffs.append(_parse_numstat_section(completed.stdout))
-    if not diffs:
+    completed = _run_git(runner, repo_path, "diff-tree", "--cc", "-p", "-r", commit.sha)
+    if completed.returncode != 0:
         return fallback
-    if fallback and all(not diff for diff in diffs):
+    if "\x1e" in completed.stdout:
         return fallback
-    common = set(diffs[0])
-    for diff in diffs[1:]:
-        common.intersection_update(diff)
-    result: dict[str, tuple[int, int]] = {}
-    for path in common:
-        result[path] = (
-            min(diff[path][0] for diff in diffs),
-            min(diff[path][1] for diff in diffs),
-        )
-    return result
+    return _parse_combined_patch(completed.stdout, len(commit.parents))
 
 
 def _run_git(runner: Runner, repo_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -871,6 +1015,12 @@ def _explicit_remote_host(text: str) -> str | None:
         after_at = text.split("@", 1)[1]
         host = after_at.split(":", 1)[0].strip().lower()
         return host
+    scp_match = re.match(r"^(?:[^@/\s]+@)?([^/@:\s]+):(\S.*)$", text.strip())
+    if scp_match:
+        host = scp_match.group(1).strip().lower()
+        remote_path = scp_match.group(2).strip()
+        if "/" in remote_path or remote_path.endswith(".git"):
+            return host
     return None
 
 
@@ -1062,7 +1212,7 @@ def _pr_row_values(
     closing_raw = _first_value(
         item, "closingIssuesReferences", "closing_issues", "closingIssues", "closing_issues_json"
     )
-    closing = _issue_numbers(closing_raw)
+    closing = _closing_issue_refs(closing_raw, slug)
     labels_raw = _first_value(item, "labels", "label_names")
     labels = _name_list(labels_raw)
     reviews_raw = _first_value(item, "reviews", "latestReviews")
@@ -1171,16 +1321,19 @@ def _gh_probe_state(runner: Runner) -> tuple[str, str]:
     return "unknown", auth_error or version_error
 
 
-def _graphql_items(runner: Runner, slug: str, kind: str) -> list[dict[str, Any]]:
+def _graphql_items(
+    runner: Runner, slug: str, kind: str, since_epoch: float | None = None
+) -> tuple[list[dict[str, Any]], bool, str]:
     if "/" not in slug:
-        return []
+        return [], False, "invalid repository slug"
     owner, repo_name = slug.split("/", 1)
     if kind == "pullRequests":
         fields = (
             "number title state author { login } headRefName baseRefName "
-            "mergeCommit { oid } commits(first: 100) { nodes { oid } } "
-            "files(first: 100) { nodes { path } } "
-            "closingIssuesReferences { nodes { number } } "
+            "mergeCommit { oid } commits(first: 100) { nodes { commit { oid } } "
+            "pageInfo { hasNextPage endCursor } } "
+            "files(first: 100) { nodes { path } pageInfo { hasNextPage endCursor } } "
+            "closingIssuesReferences { nodes { number url repository { name owner { login } } } } "
             "labels(first: 100) { nodes { name } } "
             "reviews(first: 100) { nodes { author { login } } } "
             "createdAt updatedAt mergedAt closedAt url"
@@ -1199,7 +1352,9 @@ def _graphql_items(runner: Runner, slug: str, kind: str) -> list[dict[str, Any]]
     )
     collected: list[dict[str, Any]] = []
     cursor: str | None = None
-    for _page in range(100):
+    complete = False
+    error = ""
+    for _page in range(10000):
         argv = [
             "gh",
             "api",
@@ -1217,31 +1372,66 @@ def _graphql_items(runner: Runner, slug: str, kind: str) -> list[dict[str, Any]]
             argv.extend(["-F", f"endCursor={cursor}"])
         try:
             completed = _call_runner(runner, argv)
-        except Exception:
+        except Exception as exc:
+            error = str(exc)
             break
         if completed.returncode != 0:
+            error = (completed.stderr or completed.stdout).strip() or (
+                f"graphql request exited {completed.returncode}"
+            )
             break
         data = _loads_json(completed.stdout)
         if not isinstance(data, Mapping):
+            error = "invalid graphql response"
+            break
+        if data.get("errors"):
+            errors = _as_list(data.get("errors"))
+            first_error = errors[0] if errors else None
+            error = (
+                _string_value(first_error.get("message"))
+                if isinstance(first_error, Mapping)
+                else ""
+            ) or "graphql errors"
             break
         data_map = data.get("data")
         repository = data_map.get("repository") if isinstance(data_map, Mapping) else None
         connection = repository.get(kind) if isinstance(repository, Mapping) else None
         if not isinstance(connection, Mapping):
+            error = "invalid graphql response"
             break
         nodes = connection.get("nodes")
+        page_nodes: list[dict[str, Any]] = []
         if isinstance(nodes, list):
             for node in nodes:
                 if isinstance(node, Mapping):
-                    collected.append(cast(dict[str, Any], dict(node)))
+                    page_dict = cast(dict[str, Any], dict(node))
+                    collected.append(page_dict)
+                    page_nodes.append(page_dict)
         page_info = connection.get("pageInfo")
         if not isinstance(page_info, Mapping) or not page_info.get("hasNextPage"):
+            complete = True
             break
+        if since_epoch is not None and page_nodes:
+            epochs = [
+                epoch
+                for epoch in (
+                    _parse_ts(_first_value(node, "updatedAt", "updated_at")) for node in page_nodes
+                )
+                if epoch is not None
+            ]
+            if len(epochs) == len(page_nodes) and epochs and max(epochs) < since_epoch:
+                complete = True
+                break
         next_cursor = _string_value(page_info.get("endCursor"))
         if not next_cursor or next_cursor == cursor:
+            error = "graphql pagination cursor did not advance"
             break
         cursor = next_cursor
-    return collected
+    else:
+        error = "graphql pagination exceeded safety limit"
+    if not complete and not error:
+        error = "graphql pagination incomplete"
+    return collected, complete, error
 
 
 def _search_items(
@@ -1250,9 +1440,9 @@ def _search_items(
     is_pr: bool,
     fields: str,
     since_epoch: float | None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool, str]:
     search = (
-        f"updated:{_iso_from_epoch(since_epoch)}"
+        f"updated:>={_iso_from_epoch(since_epoch)}"
         if since_epoch is not None
         else "updated:>1970-01-01"
     )
@@ -1273,15 +1463,20 @@ def _search_items(
     ]
     try:
         completed = _call_runner(runner, argv)
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], False, str(exc)
     if completed.returncode != 0:
-        return []
-    return [
-        cast(dict[str, Any], dict(item))
-        for item in _as_list(_loads_json(completed.stdout))
-        if isinstance(item, Mapping)
-    ]
+        message = (completed.stderr or completed.stdout).strip()
+        return [], False, message or f"search request exited {completed.returncode}"
+    return (
+        [
+            cast(dict[str, Any], dict(item))
+            for item in _as_list(_loads_json(completed.stdout))
+            if isinstance(item, Mapping)
+        ],
+        True,
+        "",
+    )
 
 
 def _merge_gh_items(
@@ -1305,23 +1500,28 @@ def _merge_gh_items(
     return merged
 
 
-def _fetch_rest_pr_values(runner: Runner, slug: str, number: int, resource: str) -> list[str]:
+def _fetch_rest_pr_values(
+    runner: Runner, slug: str, number: int, resource: str
+) -> tuple[list[str], bool, str]:
     argv = ["gh", "api", f"repos/{slug}/pulls/{number}/{resource}", "--paginate"]
     try:
         completed = _call_runner(runner, argv)
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], False, str(exc)
     if completed.returncode != 0:
-        return []
+        message = (completed.stderr or completed.stdout).strip()
+        return [], False, message or f"rest request exited {completed.returncode}"
     items = _loads_json_pages(completed.stdout)
     if resource == "files":
-        return _path_list(items)
-    return _sha_list(items)
+        return _path_list(items), True, ""
+    return _sha_list(items), True, ""
 
 
-def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: str) -> list[str]:
+def _fetch_graphql_pr_values(
+    runner: Runner, slug: str, number: int, resource: str
+) -> tuple[list[str], bool, str]:
     if "/" not in slug:
-        return []
+        return [], False, "invalid repository slug"
     owner, repo_name = slug.split("/", 1)
     if resource == "files":
         inner = (
@@ -1330,7 +1530,7 @@ def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: s
         )
     else:
         inner = (
-            "commits(first: 100, after: $cursor) { nodes { oid } "
+            "commits(first: 100, after: $cursor) { nodes { commit { oid } } "
             "pageInfo { hasNextPage endCursor } }"
         )
     query = (
@@ -1342,7 +1542,9 @@ def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: s
     )
     collected: list[str] = []
     cursor: str | None = None
-    for _page in range(100):
+    complete = False
+    error = ""
+    for _page in range(10000):
         argv = [
             "gh",
             "api",
@@ -1362,16 +1564,32 @@ def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: s
             argv.extend(["-F", f"endCursor={cursor}", "-F", f"cursor={cursor}"])
         try:
             completed = _call_runner(runner, argv)
-        except Exception:
+        except Exception as exc:
+            error = str(exc)
             break
         if completed.returncode != 0:
+            error = (completed.stderr or completed.stdout).strip() or (
+                f"graphql request exited {completed.returncode}"
+            )
             break
         data = _loads_json(completed.stdout)
+        if isinstance(data, list) and not data:
+            complete = True
+            break
         if not isinstance(data, Mapping):
+            error = "invalid graphql response"
+            break
+        if data.get("errors"):
+            errors = _as_list(data.get("errors"))
+            first = errors[0] if errors else None
+            error = (
+                _string_value(first.get("message")) if isinstance(first, Mapping) else ""
+            ) or "graphql errors"
             break
         data_map = data.get("data")
         repository = data_map.get("repository") if isinstance(data_map, Mapping) else None
         if not isinstance(repository, Mapping):
+            error = "invalid graphql response"
             break
         candidates: list[Mapping[str, Any]] = []
         single = repository.get("pullRequest")
@@ -1388,6 +1606,7 @@ def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: s
                 chosen = candidate
                 break
         if chosen is None:
+            error = "graphql pull request not found"
             break
         values = (
             _path_list(chosen.get(resource))
@@ -1400,41 +1619,85 @@ def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: s
         resource_map = chosen.get(resource)
         page_info = resource_map.get("pageInfo") if isinstance(resource_map, Mapping) else None
         if not isinstance(page_info, Mapping) or not page_info.get("hasNextPage"):
+            complete = True
             break
         next_cursor = _string_value(page_info.get("endCursor"))
         if not next_cursor or next_cursor == cursor:
+            error = "graphql pagination cursor did not advance"
             break
         cursor = next_cursor
-    return collected
+    else:
+        error = "graphql pagination exceeded safety limit"
+    if not complete and not error:
+        error = "graphql pagination incomplete"
+    return collected, complete, error
 
 
-def _page_pr_item(runner: Runner, slug: str, number: int, item: dict[str, Any]) -> dict[str, Any]:
+def _expand_pr_resource(
+    runner: Runner,
+    slug: str,
+    number: int,
+    resource: str,
+    initial: list[str],
+    rest_cap: int,
+) -> tuple[list[str], bool, str]:
+    expanded = list(initial)
+    rest_values, rest_ok, rest_error = _fetch_rest_pr_values(runner, slug, number, resource)
+    if rest_ok:
+        for value in rest_values:
+            if value not in expanded:
+                expanded.append(value)
+        if len(rest_values) < rest_cap:
+            return expanded, True, ""
+        graphql_values, graphql_ok, graphql_error = _fetch_graphql_pr_values(
+            runner, slug, number, resource
+        )
+        for value in graphql_values:
+            if value not in expanded:
+                expanded.append(value)
+        if graphql_ok:
+            return expanded, True, ""
+        return expanded, False, graphql_error or rest_error
+    graphql_values, graphql_ok, graphql_error = _fetch_graphql_pr_values(
+        runner, slug, number, resource
+    )
+    for value in graphql_values:
+        if value not in expanded:
+            expanded.append(value)
+    if graphql_ok:
+        return expanded, True, ""
+    return expanded, False, graphql_error or rest_error
+
+
+def _page_pr_item(
+    runner: Runner, slug: str, number: int, item: dict[str, Any]
+) -> tuple[dict[str, Any], bool, str]:
     result = dict(item)
+    complete = True
+    errors: list[str] = []
     files = _path_list(_first_value(result, "files", "changed_files", "changedFiles"))
     if len(files) >= 100:
-        expanded = list(files)
-        for path in _fetch_rest_pr_values(runner, slug, number, "files"):
-            if path not in expanded:
-                expanded.append(path)
-        if len(expanded) == len(files):
-            for path in _fetch_graphql_pr_values(runner, slug, number, "files"):
-                if path not in expanded:
-                    expanded.append(path)
+        expanded, files_ok, files_error = _expand_pr_resource(
+            runner, slug, number, "files", files, 3000
+        )
         if len(expanded) != len(files):
             result["files"] = [{"path": path} for path in expanded]
+        if not files_ok:
+            complete = False
+            if files_error:
+                errors.append(files_error)
     commits = _sha_list(_first_value(result, "commits", "commit_shas", "commitShas"))
     if len(commits) >= 100:
-        expanded_commits = list(commits)
-        for sha in _fetch_rest_pr_values(runner, slug, number, "commits"):
-            if sha not in expanded_commits:
-                expanded_commits.append(sha)
-        if len(expanded_commits) == len(commits):
-            for sha in _fetch_graphql_pr_values(runner, slug, number, "commits"):
-                if sha not in expanded_commits:
-                    expanded_commits.append(sha)
+        expanded_commits, commits_ok, commits_error = _expand_pr_resource(
+            runner, slug, number, "commits", commits, 250
+        )
         if len(expanded_commits) != len(commits):
-            result["commits"] = [{"oid": sha} for sha in expanded_commits]
-    return result
+            result["commits"] = [{"commit": {"oid": sha}} for sha in expanded_commits]
+        if not commits_ok:
+            complete = False
+            if commits_error:
+                errors.append(commits_error)
+    return result, complete, "; ".join(errors)
 
 
 def _enrich_pr_item(
@@ -1443,7 +1706,7 @@ def _enrich_pr_item(
     number: int,
     item: dict[str, Any],
     fields: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool, str]:
     groups = (
         ("files", "changed_files", "changedFiles"),
         ("commits", "commit_shas", "commitShas"),
@@ -1451,22 +1714,23 @@ def _enrich_pr_item(
         ("closingIssuesReferences", "closing_issues", "closingIssues"),
     )
     if all(any(key in item and item[key] is not None for key in group) for group in groups):
-        return item
+        return item, True, ""
     argv = ["gh", "pr", "view", str(number), "--repo", slug, "--json", fields]
     try:
         completed = _call_runner(runner, argv)
     except Exception:
-        return item
+        return item, True, ""
     if completed.returncode != 0:
-        return item
+        message = (completed.stderr or completed.stdout).strip()
+        return item, False, message or f"pr view exited {completed.returncode}"
     data = _loads_json(completed.stdout)
     if not isinstance(data, Mapping):
-        return item
+        return item, True, ""
     merged = dict(item)
     for key, value in data.items():
         if key not in merged or merged[key] in (None, ""):
             merged[str(key)] = value
-    return merged
+    return merged, True, ""
 
 
 def collect_github(
@@ -1540,11 +1804,22 @@ def collect_github(
             if isinstance(raw, Mapping)
         ]
         if len(pr_items) >= 1000:
-            extra_pr_items = _graphql_items(active_runner, slug, "pullRequests")
+            extra_pr_items, graphql_ok, graphql_error = _graphql_items(
+                active_runner, slug, "pullRequests", since_epoch
+            )
+            if not graphql_ok:
+                partial_failure = True
+                if graphql_error:
+                    last_error = graphql_error
             if len(extra_pr_items) <= len(pr_items):
-                extra_pr_items = extra_pr_items + _search_items(
+                search_items, search_ok, search_error = _search_items(
                     active_runner, slug, True, pr_fields, since_epoch
                 )
+                if not search_ok and not graphql_ok:
+                    partial_failure = True
+                    if search_error:
+                        last_error = search_error
+                extra_pr_items = extra_pr_items + search_items
             pr_items = _merge_gh_items(pr_items, extra_pr_items)
         for raw_item in pr_items:
             if not isinstance(raw_item, Mapping):
@@ -1557,8 +1832,29 @@ def collect_github(
             number = _int_value(_first_value(item, "number", "id"))
             if not number:
                 continue
-            item = _enrich_pr_item(active_runner, slug, number, item, pr_fields)
-            item = _page_pr_item(active_runner, slug, number, item)
+            item, enrich_ok, enrich_error = _enrich_pr_item(
+                active_runner, slug, number, item, pr_fields
+            )
+            item, page_ok, page_error = _page_pr_item(active_runner, slug, number, item)
+            if not enrich_ok or not page_ok:
+                partial_failure = True
+                failure_error = page_error or enrich_error
+                if failure_error:
+                    last_error = failure_error
+                existing_pr = conn.execute(
+                    "SELECT changed_files_json, commit_shas_json, closing_issues_json "
+                    "FROM gh_prs WHERE repo_key = ? AND number = ?",
+                    (slug, number),
+                ).fetchone()
+                if existing_pr is not None:
+                    item = dict(item)
+                    item["files"] = [
+                        {"path": path} for path in _path_list(_loads_json(existing_pr[0]))
+                    ]
+                    item["commits"] = [
+                        {"commit": {"oid": sha}} for sha in _sha_list(_loads_json(existing_pr[1]))
+                    ]
+                    item["closingIssuesReferences"] = _loads_json(existing_pr[2])
             reopened, label_events, events_ok, events_error = _fetch_gh_events(
                 active_runner, slug, number
             )
@@ -1627,11 +1923,22 @@ def collect_github(
             if isinstance(raw, Mapping)
         ]
         if len(issue_items) >= 1000:
-            extra_issue_items = _graphql_items(active_runner, slug, "issues")
+            extra_issue_items, graphql_ok, graphql_error = _graphql_items(
+                active_runner, slug, "issues", since_epoch
+            )
+            if not graphql_ok:
+                partial_failure = True
+                if graphql_error:
+                    last_error = graphql_error
             if len(extra_issue_items) <= len(issue_items):
-                extra_issue_items = extra_issue_items + _search_items(
+                search_items, search_ok, search_error = _search_items(
                     active_runner, slug, False, issue_fields, since_epoch
                 )
+                if not search_ok and not graphql_ok:
+                    partial_failure = True
+                    if search_error:
+                        last_error = search_error
+                extra_issue_items = extra_issue_items + search_items
             issue_items = _merge_gh_items(issue_items, extra_issue_items)
         for raw_item in issue_items:
             if not isinstance(raw_item, Mapping):
@@ -1727,7 +2034,9 @@ def _compute_keep_rate_internal(
     globs = _normalize_globs(excluded_globs)
     since_epoch = _parse_ts(since)
     until_epoch = _parse_ts(until)
-    commits = _fetch_git_commits(path, active_runner, None, None)
+    upper_candidates = [epoch for epoch in (until_epoch, as_of_epoch) if epoch is not None]
+    upper_epoch = max(upper_candidates) if upper_candidates else None
+    commits = _fetch_git_commits(path, active_runner, since_epoch, upper_epoch)
     by_sha: dict[str, _GitCommit] = {commit.sha: commit for commit in commits}
     excluded_cache: dict[str, bool] = {}
     filtered_by_sha: dict[str, dict[str, tuple[int, int]]] = {}
@@ -1992,8 +2301,6 @@ def _rework_label_timestamps(
         else:
             continue
         epoch = _parse_ts(_event_ts_text(event))
-        if not _epoch_in_window(epoch, since_epoch, until_epoch):
-            continue
         matching.append((epoch, _event_ts_text(event), event_name))
     matching.sort(key=lambda item: (item[0] is None, item[0] or 0.0, item[1], item[2]))
     episodes: list[tuple[float | None, str]] = []
@@ -2012,7 +2319,9 @@ def _rework_label_timestamps(
         elif not in_episode:
             episodes.append((epoch, ts_text))
             in_episode = True
-    return episodes
+    return [
+        episode for episode in episodes if _epoch_in_window(episode[0], since_epoch, until_epoch)
+    ]
 
 
 def _reopened_info(events_json: Any) -> tuple[bool, str]:
@@ -2033,21 +2342,36 @@ def _labels_indicate_rework(labels_json: Any) -> bool:
     return any(name.lower() == "rework" for name in _name_list(_loads_json(labels_json)))
 
 
-def _references_closing_issue(
-    subject: str, closing_numbers: Sequence[int], repo_key: str = ""
-) -> bool:
-    wanted = set(closing_numbers)
-    if not wanted:
+def _references_closing_issue(subject: str, closing_refs: Any, repo_key: str = "") -> bool:
+    if isinstance(closing_refs, (int, str)):
+        refs_input: Any = [closing_refs]
+    else:
+        refs_input = closing_refs
+    refs = _closing_ref_tuples(refs_input)
+    if not refs:
         return False
-    patterns = [r"(?:^|[^A-Za-z0-9_/-])#(\d+)\b"]
     normalized_repo = schema.normalize_repo_key(repo_key) or repo_key.strip()
-    if normalized_repo:
-        prefix = r"(?:^|[^A-Za-z0-9_-])" if "/" in normalized_repo else r"(?:^|[^A-Za-z0-9_/-])"
-        patterns.append(rf"(?i){prefix}{re.escape(normalized_repo)}#(\d+)\b")
-    for pattern in patterns:
-        for match in re.finditer(pattern, subject):
-            if int(match.group(1)) in wanted:
-                return True
+    normalized_key = normalized_repo.lower()
+    bare_pattern = r"(?:^|[^A-Za-z0-9_/-])#(\d+)\b"
+    for ref_repo, number in refs:
+        ref_key = (schema.normalize_repo_key(ref_repo) or ref_repo).lower() if ref_repo else ""
+        is_same_repo = not ref_repo or not normalized_key or ref_key == normalized_key
+        patterns: list[str] = []
+        if is_same_repo:
+            patterns.append(bare_pattern)
+            if normalized_repo:
+                prefix = (
+                    r"(?:^|[^A-Za-z0-9_-])" if "/" in normalized_repo else r"(?:^|[^A-Za-z0-9_/-])"
+                )
+                patterns.append(rf"(?i){prefix}{re.escape(normalized_repo)}#(\d+)\b")
+            if ref_repo:
+                patterns.append(rf"(?i)(?:^|[^A-Za-z0-9_-]){re.escape(ref_repo)}#(\d+)\b")
+        else:
+            patterns.append(rf"(?i)(?:^|[^A-Za-z0-9_-]){re.escape(ref_repo)}#(\d+)\b")
+        for pattern in patterns:
+            for match in re.finditer(pattern, subject):
+                if int(match.group(1)) == number:
+                    return True
     return False
 
 
@@ -2195,7 +2519,7 @@ def find_implicit_rework_candidates(
             continue
         if until_epoch is not None and merged_epoch >= until_epoch:
             continue
-        closing_numbers = _issue_numbers(_loads_json(row[6]))
+        closing_refs = _loads_json(row[6])
         normalized_pr_repo = schema.normalize_repo_key(repo_key) or repo_key
         commit_times = commit_times_by_repo.get(normalized_pr_repo, [])
         start_index = bisect.bisect_right(commit_times, merged_epoch)
@@ -2214,7 +2538,7 @@ def find_implicit_rework_candidates(
             if not pr_files.intersection(commit_files):
                 continue
             if _FIX_PATTERN.search(subject) or _references_closing_issue(
-                subject, closing_numbers, repo_key
+                subject, closing_refs, repo_key
             ):
                 summary = f"Post-merge fix commit for PR #{number}: {subject}"
                 add(

@@ -1027,3 +1027,453 @@ def test_find_candidates_200_prs_2000_commits_fast() -> None:
         assert elapsed < 0.2
     finally:
         conn.close()
+
+
+def test_overflow_graphql_uses_commit_oid_and_search_uses_lower_bound() -> None:
+    primary = [
+        {
+            "number": number,
+            "title": "Old",
+            "state": "CLOSED",
+            "files": [],
+            "commits": [],
+            "closingIssuesReferences": [],
+            "mergeCommit": {"oid": f"m{number}"},
+            "createdAt": iso_at(-30),
+            "updatedAt": iso_at(-30),
+        }
+        for number in range(1001, 1, -1)
+    ]
+    oldest = {
+        "number": 1,
+        "title": "Oldest in window",
+        "state": "CLOSED",
+        "files": [],
+        "commits": [],
+        "closingIssuesReferences": [],
+        "mergeCommit": {"oid": "m1"},
+        "createdAt": iso_at(-30),
+        "updatedAt": iso_at(1),
+    }
+    graphql_queries: list[str] = []
+    search_argv: list[str] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "graphql" in argv:
+            graphql_queries.append(joined)
+            return _completed("", returncode=1, stderr="graphql unavailable")
+        if "pr" in argv and "list" in argv and "--search" in argv:
+            search_argv.append(joined)
+            return _completed(json.dumps([oldest]))
+        if "pr" in argv and "list" in argv:
+            return _completed(json.dumps(primary))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        assert graphql_queries
+        assert all(
+            "commits(first: 100) { nodes { commit { oid } }" in query for query in graphql_queries
+        )
+        assert all(
+            "commits(first: 100) { nodes { oid } }" not in query for query in graphql_queries
+        )
+        assert search_argv
+        assert "updated:>=2024-01-01T00:00:00Z" in search_argv[0]
+        assert conn.execute("SELECT number FROM gh_prs WHERE number = 1").fetchone() is not None
+        source = conn.execute("SELECT status FROM sources WHERE source = 'github'").fetchone()
+        assert source is not None and source[0] == "offline"
+    finally:
+        conn.close()
+
+
+def test_rest_commit_cap_continues_via_graphql_pagination() -> None:
+    graphql_argv: list[list[str]] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "graphql" in argv:
+            graphql_argv.append(list(argv))
+            if "cursor=c250" in joined:
+                nodes = [{"commit": {"oid": "250"}}]
+                has_next = False
+                end_cursor = "c251"
+            else:
+                nodes = [{"commit": {"oid": str(i)}} for i in range(250)]
+                has_next = True
+                end_cursor = "c250"
+            return _completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "number": 5,
+                                    "commits": {
+                                        "nodes": nodes,
+                                        "pageInfo": {
+                                            "hasNextPage": has_next,
+                                            "endCursor": end_cursor,
+                                        },
+                                    },
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        if "pr" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 5,
+                            "title": "Feat",
+                            "state": "MERGED",
+                            "mergeCommit": {"oid": "m5"},
+                            "commits": [{"oid": str(i)} for i in range(100)],
+                            "files": [{"path": "src/app.py"}],
+                            "closingIssuesReferences": [],
+                            "createdAt": iso_at(0),
+                            "mergedAt": iso_at(1),
+                            "updatedAt": iso_at(1),
+                        }
+                    ]
+                )
+            )
+        if "/pulls/5/commits" in joined:
+            return _completed(json.dumps([{"sha": str(i)} for i in range(250)]))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        assert graphql_argv
+        assert all("nodes { commit { oid } }" in " ".join(argv) for argv in graphql_argv)
+        row = conn.execute("SELECT commit_shas_json FROM gh_prs WHERE number = 5").fetchone()
+        assert row is not None
+        stored = json.loads(row[0])
+        assert len(stored) == 251 and "250" in stored
+        source = conn.execute("SELECT status FROM sources WHERE source = 'github'").fetchone()
+        assert source is not None and source[0] == "ok"
+    finally:
+        conn.close()
+
+
+def test_graphql_overflow_paginates_past_100_pages() -> None:
+    pages: list[int] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "graphql" in argv:
+            count = len(pages) * 100
+            pages.append(count)
+            if count == 10000:
+                nodes = [{"number": 1, "createdAt": iso_at(0), "updatedAt": iso_at(1)}]
+            else:
+                nodes = [
+                    {"number": i, "createdAt": iso_at(10), "updatedAt": iso_at(10)}
+                    for i in range(10001 - count, 9901 - count, -1)
+                ]
+            return _completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "issues": {
+                                    "nodes": nodes,
+                                    "totalCount": 10001,
+                                    "pageInfo": {
+                                        "hasNextPage": count < 10000,
+                                        "endCursor": str(count + 100),
+                                    },
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        if "issue" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {"number": i, "createdAt": iso_at(10), "updatedAt": iso_at(10)}
+                        for i in range(10001, 9001, -1)
+                    ]
+                )
+            )
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        assert len(pages) == 101
+        rows = conn.execute("SELECT number FROM gh_issues").fetchall()
+        assert rows == [(1,)]
+        source = conn.execute("SELECT status FROM sources WHERE source = 'github'").fetchone()
+        assert source is not None and source[0] == "ok"
+    finally:
+        conn.close()
+
+
+def test_failed_nested_pagination_preserves_stored_pr_and_cursor() -> None:
+    state = {"phase": 1}
+    closing_ref = {
+        "number": 7,
+        "repository": {"name": "other", "owner": {"login": "org"}},
+        "url": "https://github.com/org/other/issues/7",
+    }
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "graphql" in argv:
+            if state["phase"] == 2:
+                return _completed("", returncode=1, stderr="graphql failed")
+            return _completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "number": 3,
+                                    "commits": {
+                                        "nodes": [{"commit": {"oid": str(i)}} for i in range(250)],
+                                        "pageInfo": {"hasNextPage": False, "endCursor": "x"},
+                                    },
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        if "pr" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 3,
+                            "title": "Feat",
+                            "state": "MERGED",
+                            "mergeCommit": {"oid": "m3"},
+                            "commits": [{"oid": str(i)} for i in range(100)],
+                            "files": [{"path": str(i)} for i in range(100)],
+                            "closingIssuesReferences": [closing_ref],
+                            "createdAt": iso_at(0),
+                            "mergedAt": iso_at(1),
+                            "updatedAt": iso_at(1),
+                        }
+                    ]
+                )
+            )
+        if "/pulls/3/files" in joined or "/pulls/3/commits" in joined:
+            if state["phase"] == 2:
+                return _completed("", returncode=1, stderr="rest failed")
+            if "/files" in joined:
+                return _completed(json.dumps([{"filename": str(i)} for i in range(101)]))
+            return _completed(json.dumps([{"sha": str(i)} for i in range(250)]))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        row = conn.execute(
+            "SELECT json_array_length(changed_files_json), "
+            "json_array_length(commit_shas_json), closing_issues_json FROM gh_prs"
+        ).fetchone()
+        source = conn.execute(
+            "SELECT status, cursor, last_synced_at FROM sources WHERE source = 'github'"
+        ).fetchone()
+        assert row == (101, 250, '["org/other#7"]')
+        assert source == ("ok", iso_at(3), iso_at(3))
+        state["phase"] = 2
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(4), runner=fake)
+        row_after = conn.execute(
+            "SELECT json_array_length(changed_files_json), "
+            "json_array_length(commit_shas_json), closing_issues_json FROM gh_prs"
+        ).fetchone()
+        source_after = conn.execute(
+            "SELECT status, cursor, last_synced_at FROM sources WHERE source = 'github'"
+        ).fetchone()
+        assert row_after == row
+        assert source_after == ("offline", iso_at(3), iso_at(3))
+    finally:
+        conn.close()
+
+
+def test_clean_merge_branch_deletions_not_counted_twice(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "cleanmerge")
+    lines = [f"{i}\n" for i in range(10)]
+    _write(repo / "f", "".join(lines))
+    _commit(repo, "cohort", 0)
+    _run_git(repo, "branch", "other")
+    _write(repo / "f", "".join(lines[1:]))
+    _commit(repo, "main", 1)
+    _run_git(repo, "checkout", "other")
+    _write(repo / "f", "".join(lines[:-1]))
+    _commit(repo, "other", 1)
+    _run_git(repo, "checkout", "main")
+    _run_git(repo, "merge", "--no-ff", "--no-edit", "other", day=2)
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(3), as_of=iso_at(20))
+        merge_row = conn.execute(
+            "SELECT deleted_lines FROM git_commits WHERE subject LIKE 'Merge%'"
+        ).fetchone()
+        assert merge_row is not None and merge_row[0] == 0
+        result = git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1), as_of=iso_at(20))
+        assert result["keep_rate_7d_pct"] == pytest.approx(80.0)
+    finally:
+        conn.close()
+
+
+def test_non_utf8_historical_filename_keeps_cohort(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "nonutf8")
+    _write(repo / os.fsdecode(b"old-\xff"), "a\n")
+    _commit(repo, "old", -50)
+    _write(repo / "valid", "abc\n")
+    _commit(repo, "cohort", 0)
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(3), as_of=iso_at(20))
+        assert conn.execute("SELECT COUNT(*) FROM git_commits").fetchone()[0] == 1
+        result = git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1), as_of=iso_at(20))
+        assert result["mature_7d_added"] == 1
+        assert result["keep_rate_7d_pct"] == pytest.approx(100.0)
+    finally:
+        conn.close()
+
+
+def test_out_of_window_merges_spawn_no_extra_git_processes() -> None:
+    calls: list[list[str]] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "log" in argv:
+            return _completed(
+                "".join(
+                    f"\x1e{i}\x1f{i - 1} {i - 2}\x1f{1604067200 + i}\x1fmerge\n" for i in range(500)
+                )
+            )
+        return _completed("")
+
+    result = git_gh.compute_keep_rate(".", iso_at(0), iso_at(1), as_of=iso_at(16), runner=fake)
+    assert result["mature_7d_added"] == 0
+    assert len(calls) <= 2
+
+
+def test_username_less_scp_non_github_remote_never_invokes_gh() -> None:
+    calls: list[list[str]] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return _completed("")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(
+            conn,
+            ["gitlab.example.invalid:team/private.git"],
+            iso_at(0),
+            iso_at(3),
+            runner=fake,
+        )
+        assert calls == []
+        assert conn.execute("SELECT COUNT(*) FROM gh_prs").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_cross_repo_closing_issue_matches_only_qualified_reference() -> None:
+    closing_ref = {
+        "number": 7,
+        "repository": {"name": "other", "owner": {"login": "org"}},
+        "url": "https://github.com/org/other/issues/7",
+    }
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 3,
+                            "title": "Feat",
+                            "state": "MERGED",
+                            "mergeCommit": {"oid": "m3"},
+                            "commits": [{"oid": "c3"}],
+                            "files": [{"path": "f"}],
+                            "closingIssuesReferences": [closing_ref],
+                            "createdAt": iso_at(0),
+                            "mergedAt": iso_at(1),
+                            "updatedAt": iso_at(1),
+                        }
+                    ]
+                )
+            )
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        stored = conn.execute("SELECT closing_issues_json FROM gh_prs WHERE number = 3").fetchone()
+        assert stored is not None and json.loads(stored[0]) == ["org/other#7"]
+        for sha, subject in (("a", "feat: #7"), ("b", "feat: org/other#7")):
+            conn.execute(
+                "INSERT INTO git_commits (repo_key, sha, ts, subject, changed_files_json) "
+                "VALUES ('org/repo', ?, ?, ?, ?)",
+                (sha, iso_at(2), subject, json.dumps(["f"])),
+            )
+        conn.commit()
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(6))
+        summaries = [str(item["summary"]) for item in candidates]
+        assert any("feat: org/other#7" in summary for summary in summaries)
+        assert not any(
+            "feat: #7" in summary and "org/other#7" not in summary for summary in summaries
+        )
+    finally:
+        conn.close()
+
+
+def test_rework_episode_not_duplicated_across_window_boundary() -> None:
+    conn = _db()
+    try:
+        conn.execute(
+            "INSERT INTO gh_issues (repo_key, number, rework_label_events_json) VALUES (?, ?, ?)",
+            (
+                "org/repo",
+                1,
+                json.dumps(
+                    [
+                        {"event": "labeled", "label": "rework", "created_at": iso_at(1)},
+                        {"event": "unlabeled", "label": "rework", "created_at": iso_at(3)},
+                    ]
+                ),
+            ),
+        )
+        conn.commit()
+
+        def episode_ts(start_day: int, end_day: int) -> list[str]:
+            return [
+                str(item["ts"])
+                for item in git_gh.find_implicit_rework_candidates(
+                    conn, iso_at(start_day), iso_at(end_day)
+                )
+                if item["kind"] == "rework_label_episode"
+            ]
+
+        assert episode_ts(0, 2) == [iso_at(1)]
+        assert episode_ts(2, 5) == []
+        assert episode_ts(0, 5) == [iso_at(1)]
+    finally:
+        conn.close()
