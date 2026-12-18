@@ -489,6 +489,7 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                         auto_retries=ready_turn.auto_retries,
                     )
             state.archive_ask_attempt(name, transport)
+            state.drain_pending_wait_timeouts(name, run_dir)
             journal.journal_ask(
                 name,
                 None,

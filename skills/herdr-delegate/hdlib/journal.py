@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import config, gitops, locks, verify
+from . import config, gitops, locks, state, verify
 from . import env as hd_env
 from .errors import HdError
 from .reply import sanitize_provider_error
@@ -306,6 +306,7 @@ def journal_ask(
     autofix = _read(directory, name, "autofix")
     moment = datetime.now().astimezone() if now is None else now
     status_text = status_override if status_override is not None else _status(reply)
+    state.drain_pending_wait_timeouts(name, directory)
     telemetry = _telemetry(directory, name)
     event: dict[str, Any] = {
         "event": "ask",

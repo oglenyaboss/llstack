@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -413,9 +414,43 @@ def read_wait_timeouts(name: str) -> int:
 def increment_wait_timeouts(name: str, expected_ask_id: str | None = None) -> int:
     if exists(name, "ask-end"):
         return _counter(name, "wait-timeouts")
-    if expected_ask_id is not None and read_ask_id(name) != expected_ask_id:
+    if expected_ask_id and read_ask_id(name) != expected_ask_id:
         return _counter(name, "wait-timeouts")
     return add_counter(name, "wait-timeouts", 1)
+
+
+def write_pending_wait_timeout(name: str, ask_id: str) -> None:
+    path(name, f"pending-timeout.{ask_id}.{uuid.uuid4().hex}").touch()
+
+
+def drain_pending_wait_timeouts(name: str, run_dir: str | Path | None = None) -> int:
+    directory = Path(run_dir) if run_dir is not None else environment.run_dir()
+    prefix = f"{name}.pending-timeout."
+    try:
+        current = (directory / f"{name}.ask-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        current = ""
+    ended = (directory / f"{name}.ask-end").is_file()
+    count = 0
+    for marker in sorted(directory.glob(f"{prefix}*")):
+        if not marker.is_file():
+            continue
+        marker_ask_id = marker.name[len(prefix) :].split(".", 1)[0]
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            continue
+        if current and marker_ask_id == current and not ended:
+            count += 1
+    if count:
+        counter_path = directory / f"{name}.wait-timeouts"
+        try:
+            existing = counter_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing = ""
+        value = int(existing) if existing.isdigit() else 0
+        counter_path.write_text(f"{value + count}\n", encoding="utf-8")
+    return count
 
 
 def read_blocked_ui_count(name: str) -> int:
@@ -494,7 +529,7 @@ def read_gate_timings(name: str) -> dict[str, int | None]:
 def set_gate_timing(name: str, key: str, seconds: int) -> None:
     timings = read_gate_timings(name)
     value = max(0, seconds)
-    if key == "check_s" and exists(name, "check-timed-out"):
+    if key == "check_s" and exists(name, "check-timeout-pending"):
         value += timings[key] or 0
     timings[key] = value
     write_raw(name, "gate-timings", json.dumps(timings, separators=(",", ":")) + "\n")
@@ -522,6 +557,10 @@ def check_timed_out(name: str) -> bool:
 
 def write_check_timed_out(name: str) -> None:
     path(name, "check-timed-out").touch()
+
+
+def write_check_timeout_pending(name: str) -> None:
+    path(name, "check-timeout-pending").touch()
 
 
 def read_red_skip_reason(name: str) -> str | None:
@@ -568,6 +607,7 @@ TELEMETRY_SUFFIXES = (
     "autofix-history",
     "gate-timings",
     "check-timed-out",
+    "check-timeout-pending",
     "red-skip-reason",
     "attempts",
     "attempt-keys",
@@ -577,6 +617,8 @@ TELEMETRY_SUFFIXES = (
 def clear_ask_telemetry(name: str) -> None:
     for suffix in TELEMETRY_SUFFIXES:
         remove(name, suffix)
+    for marker in environment.run_dir().glob(f"{name}.pending-timeout.*"):
+        marker.unlink(missing_ok=True)
 
 
 def write_provider_errors(name: str, errors: Iterable[str]) -> list[str]:

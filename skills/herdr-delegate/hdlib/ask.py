@@ -238,6 +238,8 @@ def record_wait_timeout(name: str, expected_ask_id: str | None) -> None:
         with settle_lock(environment.run_dir(), name, timeout_s=0.0):
             record()
     except HdError:
+        if expected_ask_id and not state.exists(name, "ask-end"):
+            state.write_pending_wait_timeout(name, expected_ask_id)
         return
 
 
@@ -426,6 +428,7 @@ def dispatch_pending_prompt(
         state.touch_ask_retried(name)
         _close_turn_model_time(name, int(data.get("failed_at") or time.time()))
     elif kind == "autofix":
+        state.remove(name, "check-timeout-pending")
         state.write_autofix(name, int(data.get("rounds") or 0))
         reasons = data.get("reasons")
         new_reasons = [str(item) for item in reasons] if isinstance(reasons, list) else []
@@ -1242,8 +1245,9 @@ def settle_ask(
 ) -> Settlement:
     effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     outermost = _SETTLE_DEPTH.get() == 0
-    captured_ask_id = state.read_ask_id(name) if expected_ask_id is None else expected_ask_id
-    if expected_ask_id is not None and captured_ask_id != state.read_ask_id(name):
+    current_ask_id = state.read_ask_id(name)
+    captured_ask_id = expected_ask_id if expected_ask_id else current_ask_id
+    if expected_ask_id and captured_ask_id != current_ask_id:
         return Settlement(still_working(name, "has not finished", transport=transport), False)
     depth_token = _SETTLE_DEPTH.set(_SETTLE_DEPTH.get() + 1)
     try:
@@ -1590,8 +1594,8 @@ def _settle_ask_inner(
     if check and role != "ui-critic":
         _report_phase(name, "check", transport, deadline=deadline)
         check_started = int(time.time())
-        check_mono = time.monotonic()
         check_budget_s = _gate_timeout(deadline)
+        verify._LAST_CHECK_TIMED_OUT.value = None
         check_rc_value, check_out = verify.run_check(
             check,
             cwd=cwd,
@@ -1600,9 +1604,16 @@ def _settle_ask_inner(
             env=check_env,
             timeout_s=check_budget_s,
         )
-        state.set_gate_timing(name, "check_s", int(time.time()) - check_started)
-        if check_rc_value == 124 and time.monotonic() - check_mono >= check_budget_s - 0.05:
+        timed_out_flag = getattr(verify._LAST_CHECK_TIMED_OUT, "value", None)
+        check_timed_out = timed_out_flag is True or (
+            timed_out_flag is None and check_rc_value == 124
+        )
+        if check_timed_out:
             state.write_check_timed_out(name)
+            state.write_check_timeout_pending(name)
+        state.set_gate_timing(name, "check_s", int(time.time()) - check_started)
+        if not check_timed_out:
+            state.remove(name, "check-timeout-pending")
         _check_deadline(deadline)
         block_lines = [f"--- check: {check}", f"exit={check_rc_value}"]
         tail = "\n".join(check_out.rstrip("\n").splitlines()[-20:])
@@ -2114,6 +2125,7 @@ def finish(
     verify.raise_if_cancelled()
     effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     if in_finish:
+        state.drain_pending_wait_timeouts(name, directory)
         return settle_ask(
             name,
             timeout,
@@ -2124,6 +2136,7 @@ def finish(
         ).output
     with settle_lock(directory, name):
         verify.raise_if_cancelled()
+        state.drain_pending_wait_timeouts(name, directory)
         if state.exists(name, "ask-end"):
             return inspect.print_result(name, transport=transport)
         held_token = _SETTLE_HELD.set(True)

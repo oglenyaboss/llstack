@@ -242,6 +242,8 @@ def wait_one(
         verify.raise_if_cancelled()
         if stop["code"]:
             raise SystemExit(stop["code"])
+        if not expected_ask_id:
+            expected_ask_id = state.read_ask_id(name)
         if name not in ready:
             if state.exists(name, "ask-end"):
                 return finish(

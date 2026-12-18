@@ -3746,3 +3746,109 @@ def test_rv_w1a_manual_exit_124_is_not_check_timeout(paths: Paths, fake: FakeHer
     assert "exit=124" in output
     event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
     assert event["check_timed_out"] is False
+
+
+def test_rv_w1a_02_early_wait_binds_to_first_ask_id(paths: Paths, fake: FakeHerdr) -> None:
+    setup_agent(paths, fake)
+    assert state.read_ask_id("w1") == ""
+
+    def publish() -> None:
+        time.sleep(0.06)
+        make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    try:
+        output = wait.cmd_wait(["w1", "--timeout", "2000"], client_of(fake))
+    finally:
+        publisher.join(timeout=5)
+    assert "STATUS: done" in output
+    assert state.exists("w1", "ask-end")
+
+
+def test_rv_w1a_02_concurrent_wait_timeout_under_settle_lock_counts_both(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = setup_agent(paths, fake)
+
+    def handler(*args: Any) -> TurnResult:
+        if len(fake.prompts) == 1:
+            return TurnResult(1, 1, "provider_error", "", "err", "", None, str(session))
+        return TurnResult(2, 1, "done", "STATUS: done", None, "", None, str(session))
+
+    fake.prompt_handler = handler
+    make_ask_call(paths, fake, "w1", "Q", "--no-wait")
+    turn = fake.pending[("w1", 1)]
+    started = threading.Event()
+    original_wait_handle = fake.wait_handle
+
+    def get_handle(directory: Path, name: str, turn_id: int) -> Any:
+        handle = original_wait_handle(directory, name, turn_id)
+        if threading.current_thread() is not threading.main_thread() and turn_id == 2:
+            fake.ready_at[("w1", 2)] = time.monotonic() + 10
+            started.set()
+        return handle
+
+    monkeypatch.setattr(fake, "wait_handle", get_handle)
+    first_output: list[str] = []
+
+    def settle() -> None:
+        first_output.append(ask.finish("w1", 400, transport=client_of(fake), turn=turn))
+
+    settler = threading.Thread(target=settle)
+    settler.start()
+    try:
+        assert started.wait(2)
+        started_at = time.monotonic()
+        second = wait.cmd_wait(["w1", "--timeout", "50"], client_of(fake))
+        second_elapsed = time.monotonic() - started_at
+    finally:
+        settler.join(timeout=5)
+    assert second.startswith("STATUS: still_working")
+    assert second_elapsed < 0.2
+    assert first_output and first_output[0].startswith("STATUS: still_working")
+    fake.ready_at[("w1", 2)] = 0
+    last = wait.cmd_wait(["w1", "--timeout", "1000"], client_of(fake))
+    assert "STATUS: done" in last
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["wait_timeouts"] == 2
+
+
+def test_rv_w1a_02_check_s_not_carried_across_autofix_after_timeout(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    cmd = (
+        "if ! test -e flag; then touch flag; sleep 2; "
+        "elif ! test -e flag2; then touch flag2; sleep 1.1; exit 1; fi"
+    )
+    first = make_ask_call(paths, fake, "w1", f"Q\nCheck: `{cmd}`", "--timeout", "1200")
+    assert first.startswith("STATUS: still_working")
+    waited = wait.cmd_wait(["w1", "--timeout", "5000"], client_of(fake))
+    assert "STATUS: done" in waited
+    event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+    assert event["check_timed_out"] is True
+    assert event["autofix"] == 1
+    assert event["gate_timings"]["check_s"] == 0
+
+
+def test_rv_w1a_02_manual_exit_124_under_tiny_budget_is_not_timeout(
+    paths: Paths, fake: FakeHerdr
+) -> None:
+    setup_agent(paths, fake)
+    rc, _ = verify.run_check("sleep 2", cwd=paths.repo, timeout_s=0.05)
+    assert rc == 124
+    assert verify.last_check_timed_out() is True
+    rc, _ = verify.run_check("exit 124", cwd=paths.repo, timeout_s=0.05)
+    assert rc == 124
+    assert verify.last_check_timed_out() is False
+    event: dict[str, Any] = {}
+    for _ in range(3):
+        make_ask_call(paths, fake, "w1", "Q\nCheck: `exit 124`", "--no-wait")
+        wait.cmd_wait(["w1", "--timeout", "50"], client_of(fake))
+        if not state.exists("w1", "ask-end"):
+            wait.cmd_wait(["w1", "--timeout", "2000"], client_of(fake))
+        event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
+        if event["check_timed_out"] is False:
+            break
+    assert event["check_timed_out"] is False
