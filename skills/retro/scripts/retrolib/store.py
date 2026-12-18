@@ -316,8 +316,44 @@ INT_COLUMNS = frozenset(
 )
 FLOAT_COLUMNS = frozenset({"cost_usd"})
 BOUND_COLUMNS = frozenset({"text", "excerpt", "subject", "title", "error", "note", "friction"})
+TIMESTAMP_COLUMNS = frozenset(
+    {
+        "ts",
+        "date",
+        "started_at",
+        "ended_at",
+        "last_synced_at",
+        "created_at",
+        "updated_at",
+        "merged_at",
+        "closed_at",
+        "since_ts",
+        "until_ts",
+    }
+)
+_EXCERPT_KEYS = frozenset(
+    {
+        "text",
+        "excerpt",
+        "note",
+        "friction",
+        "message",
+        "content",
+        "subject",
+        "title",
+        "error",
+        "prompt",
+        "input_text",
+        "output_text",
+    }
+)
 _TZ_NO_COLON = re.compile(r"([+-]\d{2})(\d{2})$")
 _LEADING_INT = re.compile(r"^-?\d+")
+_FALLBACK_SECRET = re.compile(
+    r"(?i)\b(private[_-]?key|password|passwd|client[_-]?secret|secret|"
+    r"access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token)"
+    r"(\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\]\n]+)"
+)
 
 
 def default_host() -> str:
@@ -331,8 +367,12 @@ def default_db_path(env: Mapping[str, str] | None = None) -> Path:
     return base / "llstack" / "retro.db"
 
 
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return format_ts(datetime.now(timezone.utc))
 
 
 def parse_ts(value: Any) -> datetime | None:
@@ -378,13 +418,23 @@ def parse_ts(value: Any) -> datetime | None:
     return moment.astimezone(timezone.utc)
 
 
+def _format_utc(moment: datetime) -> str:
+    utc = moment.astimezone(timezone.utc)
+    base = utc.strftime("%Y-%m-%dT%H:%M:%S")
+    if utc.microsecond:
+        base += "." + f"{utc.microsecond:06d}".rstrip("0")
+    return base + "Z"
+
+
 def format_ts(value: Any) -> str:
     if value is None or value == "":
         return ""
+    moment = parse_ts(value)
+    if moment is not None:
+        return _format_utc(moment)
     if isinstance(value, str):
         return value
-    moment = parse_ts(value)
-    return moment.isoformat() if moment is not None else str(value)
+    return str(value)
 
 
 def coerce_since(value: Any) -> datetime | None:
@@ -491,6 +541,21 @@ def _as_float(value: Any) -> float | None:
     return None
 
 
+def bound_excerpt_obj(value: Any, key: str | None = None) -> Any:
+    if isinstance(value, str):
+        return schema.bound_excerpt(value) if key in _EXCERPT_KEYS else value
+    if isinstance(value, Mapping):
+        return {
+            item_key: bound_excerpt_obj(item, item_key if isinstance(item_key, str) else None)
+            for item_key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [bound_excerpt_obj(item, key) for item in value]
+    if isinstance(value, tuple):
+        return tuple(bound_excerpt_obj(item, key) for item in value)
+    return value
+
+
 def _json_text(value: Any, default: str) -> str:
     if value is None:
         return default
@@ -498,13 +563,93 @@ def _json_text(value: Any, default: str) -> str:
         if not value:
             return default
         try:
-            parsed: Any = json.loads(value)
+            parsed: Any = json.loads(value, parse_constant=_reject_constant)
         except (ValueError, TypeError):
-            return schema.redact_text(value)
-        redacted = schema.redact_obj(parsed)
+            stripped = value.strip()
+            if stripped.startswith(("{", "[")):
+                return default
+            redacted_text = _FALLBACK_SECRET.sub(r"\1\2[REDACTED]", schema.redact_text(value))
+            return schema.bound_excerpt(redacted_text)
+        redacted = bound_excerpt_obj(schema.redact_obj(parsed))
         return json.dumps(redacted, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    redacted = schema.redact_obj(value)
-    return json.dumps(redacted, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    redacted_any = bound_excerpt_obj(schema.redact_obj(value))
+    return json.dumps(redacted_any, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _repo_segments(value: str) -> list[str]:
+    text = value.strip().replace("\\", "/")
+    if "://" in text:
+        text = text.split("://", 1)[1]
+        text = text.split("/", 1)[1] if "/" in text else text
+    elif "@" in text and ":" in text:
+        text = text.split(":", 1)[1]
+    if text.endswith(".git") and len(text) > 4:
+        text = text[:-4]
+    return [part for part in text.strip("/").split("/") if part and part != "."]
+
+
+def best_repo_key(values: Iterable[Any]) -> str:
+    best = ""
+    best_score = -1
+    flat: list[Any] = []
+    for value in values:
+        if isinstance(value, (list, tuple)):
+            flat.extend(value)
+        elif isinstance(value, Mapping):
+            for nested_key in ("path", "uri", "url", "cwd", "repo_key", "repository", "repo"):
+                if nested_key in value:
+                    flat.append(value[nested_key])
+        else:
+            flat.append(value)
+    for value in flat:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        normalized = schema.normalize_repo_key(value) or value.strip()
+        segments = _repo_segments(value)
+        candidates: list[tuple[int, str]] = [
+            (3, normalized if "/" in normalized else ""),
+            (2, "/".join(segments[-2:]) if len(segments) >= 2 else ""),
+            (1, normalized),
+        ]
+        for score, candidate in candidates:
+            if candidate and score > best_score:
+                best = candidate
+                best_score = score
+    return best
+
+
+_REPO_VALUE_KEYS = (
+    "repo_key",
+    "repoKey",
+    "repository",
+    "repo",
+    "repo_root",
+    "repoRoot",
+    "project",
+    "root",
+    "cwd",
+    "directory",
+    "workspace",
+    "worktree",
+)
+
+
+def repo_values_from_row(row: Mapping[str, Any]) -> list[Any]:
+    values: list[Any] = []
+    for key in _REPO_VALUE_KEYS:
+        if key in row and row[key] not in (None, ""):
+            values.append(row[key])
+    for nested_key in ("raw", "raw_json"):
+        nested = row.get(nested_key)
+        if isinstance(nested, Mapping):
+            for key in _REPO_VALUE_KEYS:
+                if key in nested and nested[key] not in (None, ""):
+                    values.append(nested[key])
+    return values
+
+
+def best_repo_key_from_row(row: Mapping[str, Any]) -> str:
+    return best_repo_key(repo_values_from_row(row))
 
 
 def _merged_view(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -621,10 +766,11 @@ def _finalize_value(table: str, column: str, value: Any) -> Any:
         return _as_int(value)
     if column in FLOAT_COLUMNS:
         return _as_float(value)
-    if column == "ts" and table == "hd_reviews":
+    if column in TIMESTAMP_COLUMNS:
         if value is None or value == "":
-            return None
-        return schema.redact_text(str(value))
+            return None if table == "hd_reviews" and column == "ts" else ""
+        raw_text = _text_value(value) if isinstance(value, (Mapping, list, tuple)) else str(value)
+        return format_ts(schema.redact_text(raw_text))
     if value is None:
         return None if column == "cost_usd" else ""
     if isinstance(value, (Mapping, list, tuple)):
@@ -755,6 +901,32 @@ class RetroStore:
         finally:
             self._tx_depth = 0
 
+    def _lookup_session_row(
+        self, host: str, session_id: str, harness: str = ""
+    ) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        columns = ("host", "harness", "session_id", "role", "repo_key", "project", "cwd")
+        try:
+            row: Any = None
+            if harness:
+                row = self.conn.execute(
+                    "SELECT host, harness, session_id, role, repo_key, project, cwd "
+                    "FROM lead_sessions WHERE host=? AND session_id=? AND harness=?",
+                    (host, session_id, harness),
+                ).fetchone()
+            if row is None:
+                row = self.conn.execute(
+                    "SELECT host, harness, session_id, role, repo_key, project, cwd "
+                    "FROM lead_sessions WHERE host=? AND session_id=?",
+                    (host, session_id),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        return dict(zip(columns, row))
+
     def _allowed_for_row(
         self, table: str, raw: Mapping[str, Any], normalized: Mapping[str, Any]
     ) -> bool:
@@ -762,10 +934,39 @@ class RetroStore:
             return True
         if "repo_key" not in TABLE_COLUMNS[table]:
             return True
+        if table in ("lead_turns", "usage_entries"):
+            session_row = self._lookup_session_row(
+                str(normalized.get("host") or self.host or ""),
+                str(normalized.get("session_id") or ""),
+                str(normalized.get("harness") or ""),
+            )
+            if session_row is not None:
+                session_values = repo_values_from_row(session_row)
+                expanded_session: list[str] = []
+                for candidate in session_values:
+                    if isinstance(candidate, str) and candidate:
+                        expanded_session.extend(repo_candidates(candidate))
+                if expanded_session:
+                    if self.exclude_repos and any(
+                        not schema.repo_allowed(c, None, self.exclude_repos)
+                        for c in expanded_session
+                    ):
+                        return False
+                    if self.include_repos:
+                        return any(
+                            schema.repo_allowed(c, self.include_repos, None)
+                            for c in expanded_session
+                        )
         candidates: list[Any] = []
-        for key in ("repo_key", "repo", "repo_root", "project", "root", "cwd", "workspace"):
+        for key in _REPO_VALUE_KEYS:
             if key in raw:
                 candidates.append(raw[key])
+        for nested_key in ("raw", "raw_json"):
+            nested = raw.get(nested_key)
+            if isinstance(nested, Mapping):
+                for key in _REPO_VALUE_KEYS:
+                    if key in nested:
+                        candidates.append(nested[key])
         if normalized.get("repo_key"):
             candidates.append(normalized["repo_key"])
         expanded: list[str] = []
@@ -803,6 +1004,31 @@ class RetroStore:
                 f"ON CONFLICT({', '.join(pk)}) DO UPDATE SET {set_sql} "
                 f"WHERE ({excluded_prec}) >= ({existing_prec})"
             )
+        elif table == "lead_sessions":
+            special: dict[str, str] = {
+                "role": (
+                    "CASE WHEN excluded.role='hd_worker' OR lead_sessions.role='hd_worker' "
+                    "THEN 'hd_worker' ELSE excluded.role END"
+                ),
+                "started_at": (
+                    "CASE WHEN excluded.started_at='' THEN lead_sessions.started_at "
+                    "WHEN lead_sessions.started_at='' THEN excluded.started_at "
+                    "WHEN excluded.started_at < lead_sessions.started_at THEN excluded.started_at "
+                    "ELSE lead_sessions.started_at END"
+                ),
+                "ended_at": (
+                    "CASE WHEN excluded.ended_at='' THEN lead_sessions.ended_at "
+                    "WHEN lead_sessions.ended_at='' THEN excluded.ended_at "
+                    "WHEN excluded.ended_at > lead_sessions.ended_at THEN excluded.ended_at "
+                    "ELSE lead_sessions.ended_at END"
+                ),
+            }
+            update_cols_s = [c for c in columns if c not in pk]
+            set_sql_s = ", ".join(f"{c}={special.get(c, 'excluded.' + c)}" for c in update_cols_s)
+            sql = (
+                f"INSERT INTO {table} ({column_sql}) VALUES ({placeholders}) "
+                f"ON CONFLICT({', '.join(pk)}) DO UPDATE SET {set_sql_s}"
+            )
         else:
             update_cols = [c for c in columns if c not in pk]
             if update_cols:
@@ -818,8 +1044,18 @@ class RetroStore:
             if not isinstance(raw, Mapping):
                 continue
             normalized = normalize_row(table, raw, default_host_value=self.host)
-            if table != "repo_checkouts" and "repo_key" in columns:
-                pass
+            if table in ("lead_turns", "usage_entries"):
+                session_row = self._lookup_session_row(
+                    str(normalized.get("host") or self.host or ""),
+                    str(normalized.get("session_id") or ""),
+                    str(normalized.get("harness") or ""),
+                )
+                if session_row is not None:
+                    best = best_repo_key_from_row(session_row)
+                    if best and "/" in best:
+                        normalized["repo_key"] = best
+                    if table == "usage_entries" and session_row.get("role") == "hd_worker":
+                        normalized["role"] = "hd_worker"
             if not self._allowed_for_row(table, raw, normalized):
                 continue
             skip = False

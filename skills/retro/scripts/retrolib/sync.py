@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import math
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -14,11 +16,15 @@ from typing import Any, TextIO
 
 from . import adapters, schema
 from .store import (
+    PRIMARY_KEYS,
     RetroStore,
+    best_repo_key_from_row,
+    bound_excerpt_obj,
     coerce_since,
     default_db_path,
     default_host,
     format_ts,
+    normalize_row,
     parse_ts,
     repo_candidates,
     repo_is_allowed,
@@ -78,6 +84,68 @@ def _str_list(value: Any) -> list[str]:
     return []
 
 
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _parse_float_strict(text: str) -> float:
+    value = float(text)
+    if math.isinf(value) or math.isnan(value):
+        raise ValueError("non-finite JSON number")
+    return value
+
+
+def _json_loads_strict(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float_strict)
+
+
+def _transform_json_string_fields(value: Any, strict: bool) -> Any:
+    if isinstance(value, Mapping):
+        transformed: dict[Any, Any] = {}
+        for key, item in value.items():
+            if (
+                isinstance(key, str)
+                and isinstance(item, str)
+                and item.strip()
+                and (key in ("raw_json", "raw") or key.endswith("_json"))
+            ):
+                stripped = item.strip()
+                try:
+                    transformed[key] = _json_loads_strict(item)
+                except ValueError:
+                    if strict and (key == "raw_json" or stripped.startswith(("{", "["))):
+                        raise
+                    if not strict and stripped.startswith(("{", "[")):
+                        transformed[key] = {}
+                    else:
+                        transformed[key] = item
+                continue
+            transformed[key] = _transform_json_string_fields(item, strict)
+        return transformed
+    if isinstance(value, list):
+        return [_transform_json_string_fields(item, strict) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_transform_json_string_fields(item, strict) for item in value)
+    return value
+
+
+def _default_config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "llstack" / "retro.json"
+
+
+def _read_config_file(path: Path, data: dict[str, Any]) -> None:
+    try:
+        parsed: Any = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError("invalid config json") from error
+    if isinstance(parsed, Mapping):
+        data.update({str(k): v for k, v in parsed.items()})
+    elif parsed is not None:
+        raise ValueError("invalid config json")
+
+
 def _normalize_remote(raw: Any) -> dict[str, Any]:
     if isinstance(raw, Mapping):
         name = raw.get("name") or raw.get("host") or raw.get("id") or ""
@@ -118,14 +186,11 @@ def load_config(
     elif config_path is not None:
         path = Path(str(config_path))
         if path.is_file():
-            try:
-                parsed: Any = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as error:
-                raise ValueError("invalid config json") from error
-            if isinstance(parsed, Mapping):
-                data.update({str(k): v for k, v in parsed.items()})
-            elif parsed is not None:
-                raise ValueError("invalid config json")
+            _read_config_file(path, data)
+    else:
+        default_path = _default_config_path()
+        if default_path.is_file():
+            _read_config_file(default_path, data)
     merged: dict[str, Any] = dict(data)
     if isinstance(overrides, Mapping):
         merged.update({str(k): v for k, v in overrides.items()})
@@ -303,13 +368,14 @@ def sync_local(
     synced_at = _now_iso()
 
     adapter_calls: list[tuple[str, Any]] = [
+        ("hd", adapters.parse_hd),
         ("pi", adapters.parse_pi),
         ("agy", adapters.parse_agy),
         ("codex", adapters.parse_codex),
         ("opencode", adapters.parse_opencode),
-        ("hd", adapters.parse_hd),
     ]
     results: dict[str, dict[str, Any]] = {}
+    hd_known_ids: set[str] = set()
     for name, func in adapter_calls:
         path_key = {
             "pi": "pi_sessions",
@@ -329,6 +395,15 @@ def sync_local(
                     lookback_since=lookback_since,
                     retro_log=_retro_log_paths(cfg),
                 )
+            elif name == "pi":
+                outcome = func(
+                    paths.get(path_key),
+                    host=host,
+                    include_repos=include,
+                    exclude_repos=exclude,
+                    since=effective,
+                    hd_session_ids=hd_known_ids,
+                )
             else:
                 outcome = func(
                     paths.get(path_key),
@@ -338,6 +413,10 @@ def sync_local(
                     since=effective,
                 )
             results[name] = outcome if isinstance(outcome, dict) else {}
+            if name == "hd":
+                for session_entry in results[name].get("lead_sessions") or []:
+                    if isinstance(session_entry, Mapping) and session_entry.get("session_id"):
+                        hd_known_ids.add(str(session_entry["session_id"]))
         except Exception as error:  # noqa: BLE001 - one bad source must not abort others
             results[name] = {
                 "status": "missing",
@@ -370,6 +449,34 @@ def sync_local(
         retro_entries = _filter_dated(retro_entries, coerce_since(lookback_since))
     lead_turns_all = _filter_dated(rows_for(adapter_order, "lead_turns"), effective)
     usage_all = _filter_dated(rows_for(adapter_order, "usage_entries"), effective)
+    all_session_rows = rows_for(adapter_order, "lead_sessions")
+    session_decision: dict[str, tuple[bool, str]] = {}
+    session_decision_by_harness: dict[tuple[str, str], tuple[bool, str]] = {}
+    for session_row in all_session_rows:
+        sid_value = str(session_row.get("session_id") or "")
+        if not sid_value:
+            continue
+        decision = (
+            _repo_filter_ok(session_row, include, exclude),
+            best_repo_key_from_row(session_row),
+        )
+        session_decision[sid_value] = decision
+        session_decision_by_harness[(str(session_row.get("harness") or ""), sid_value)] = decision
+
+    def _apply_session_decision(row: dict[str, Any]) -> bool:
+        key = (str(row.get("harness") or ""), str(row.get("session_id") or ""))
+        decision = session_decision_by_harness.get(key) or session_decision.get(key[1])
+        if decision is None:
+            return True
+        allowed, best = decision
+        if not allowed:
+            return False
+        if best and "/" in best:
+            row["repo_key"] = best
+        return True
+
+    lead_turns_all = [row for row in lead_turns_all if _apply_session_decision(row)]
+    usage_all = [row for row in usage_all if _apply_session_decision(row)]
     lead_turns_all = _repo_filter_rows(lead_turns_all, include, exclude)
     usage_all = _repo_filter_rows(usage_all, include, exclude)
     hd_events = _repo_filter_rows(hd_events, include, exclude)
@@ -479,28 +586,63 @@ def _retro_log_paths(cfg: Mapping[str, Any]) -> list[Path]:
     return defaults
 
 
+_REPO_FILTER_KEYS = (
+    "repo_key",
+    "repoKey",
+    "repository",
+    "repo",
+    "repo_root",
+    "repoRoot",
+    "project",
+    "root",
+    "cwd",
+    "directory",
+    "workspace",
+    "worktree",
+)
+
+
 def _repo_filter_ok(row: Mapping[str, Any], include: list[str], exclude: list[str]) -> bool:
     values: list[Any] = []
-    for key in (
-        "repo_key",
-        "repo",
-        "repo_root",
-        "project",
-        "root",
-        "cwd",
-        "directory",
-        "workspace",
-    ):
-        if key in row and row[key] not in (None, ""):
-            values.append(row[key])
+
+    def collect(mapping: Mapping[str, Any], depth: int) -> None:
+        for key in _REPO_FILTER_KEYS:
+            if key in mapping and mapping[key] not in (None, ""):
+                values.append(mapping[key])
+        if depth <= 0:
+            return
+        for nested_key in ("raw", "raw_json"):
+            nested = mapping.get(nested_key)
+            if isinstance(nested, Mapping):
+                collect(nested, depth - 1)
+
+    collect(row, 1)
     if not values:
         return repo_is_allowed("", include, exclude)
     expanded: list[str] = []
     for value in values:
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             for item in value:
                 if isinstance(item, str):
                     expanded.extend(repo_candidates(item))
+                elif isinstance(item, Mapping):
+                    for nested_key in (
+                        "path",
+                        "uri",
+                        "url",
+                        "cwd",
+                        "repo_key",
+                        "repository",
+                        "repo",
+                    ):
+                        nested_value = item.get(nested_key)
+                        if isinstance(nested_value, str) and nested_value:
+                            expanded.extend(repo_candidates(nested_value))
+        elif isinstance(value, Mapping):
+            for nested_key in ("path", "uri", "url", "cwd", "repo_key", "repository", "repo"):
+                nested_value = value.get(nested_key)
+                if isinstance(nested_value, str) and nested_value:
+                    expanded.extend(repo_candidates(nested_value))
         elif isinstance(value, str):
             expanded.extend(repo_candidates(value))
     if exclude and any(not schema.repo_allowed(c, None, exclude) for c in expanded):
@@ -527,7 +669,7 @@ def _record_from_row(table: str, row: Mapping[str, Any], host: str) -> dict[str,
             parsed_raw: Any = value
             if isinstance(value, str) and value:
                 try:
-                    parsed_raw = json.loads(value)
+                    parsed_raw = _json_loads_strict(value)
                 except ValueError:
                     parsed_raw = value
             record["raw"] = parsed_raw
@@ -536,7 +678,7 @@ def _record_from_row(table: str, row: Mapping[str, Any], host: str) -> dict[str,
             parsed_val: Any = value
             if isinstance(value, str) and value:
                 try:
-                    parsed_val = json.loads(value)
+                    parsed_val = _json_loads_strict(value)
                 except ValueError:
                     parsed_val = value
             record[column] = parsed_val
@@ -550,10 +692,14 @@ def _prepare_record(
 ) -> dict[str, Any] | None:
     if not _repo_filter_ok(record, include, exclude):
         return None
-    redacted_any = schema.redact_obj(record)
+    prepared_any = _transform_json_string_fields(dict(record), strict=False)
+    redacted_any = schema.redact_obj(prepared_any)
     if not isinstance(redacted_any, dict):
         return None
-    redacted: dict[str, Any] = {str(k): v for k, v in redacted_any.items()}
+    bounded_any = bound_excerpt_obj(redacted_any)
+    if not isinstance(bounded_any, dict):
+        return None
+    redacted: dict[str, Any] = {str(k): v for k, v in bounded_any.items()}
     for key in ("excerpt", "text", "title", "subject", "error"):
         val = redacted.get(key)
         if isinstance(val, str):
@@ -669,6 +815,36 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
         if prepared is not None:
             records.append(prepared)
 
+    session_rows = fetch("lead_sessions", "started_at, session_id")
+    export_session_decision: dict[str, tuple[bool, str]] = {}
+    export_session_decision_by_harness: dict[tuple[str, str], tuple[bool, str]] = {}
+    for session_row in session_rows:
+        sid_value = str(session_row.get("session_id") or "")
+        if not sid_value:
+            continue
+        decision = (
+            _repo_filter_ok(session_row, include, exclude),
+            best_repo_key_from_row(session_row),
+        )
+        export_session_decision[sid_value] = decision
+        export_session_decision_by_harness[(str(session_row.get("harness") or ""), sid_value)] = (
+            decision
+        )
+
+    def _export_child_record(table: str, row: dict[str, Any]) -> dict[str, Any] | None:
+        key = (str(row.get("harness") or ""), str(row.get("session_id") or ""))
+        decision = export_session_decision_by_harness.get(key) or export_session_decision.get(
+            key[1]
+        )
+        enriched = dict(row)
+        if decision is not None:
+            allowed, best = decision
+            if not allowed:
+                return None
+            if best and "/" in best:
+                enriched["repo_key"] = best
+        return _prepare_record(_record_from_row(table, enriched, host), include, exclude)
+
     turn_rows = fetch("lead_turns", "ts, session_id, turn_id")
     kept_turns: list[dict[str, Any]] = []
     for row in turn_rows:
@@ -676,7 +852,7 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
             moment = parse_ts(row.get("ts"))
             if moment is not None and moment < effective:
                 continue
-        prepared = _prepare_record(_record_from_row("lead_turns", row, host), include, exclude)
+        prepared = _export_child_record("lead_turns", row)
         if prepared is not None:
             kept_turns.append(prepared)
 
@@ -687,7 +863,7 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
             moment = parse_ts(row.get("ts"))
             if moment is not None and moment < effective:
                 continue
-        prepared = _prepare_record(_record_from_row("usage_entries", row, host), include, exclude)
+        prepared = _export_child_record("usage_entries", row)
         if prepared is not None:
             kept_usages.append(prepared)
 
@@ -697,7 +873,6 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
     for rec in kept_usages:
         kept_session_keys.add((str(rec.get("harness") or ""), str(rec.get("session_id") or "")))
 
-    session_rows = fetch("lead_sessions", "started_at, session_id")
     kept_sessions: list[dict[str, Any]] = []
     for row in session_rows:
         if effective is not None:
@@ -723,6 +898,9 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
         "host": host,
         "record_count": len(records),
     }
+    trailer_redacted_any = schema.redact_obj(trailer)
+    if isinstance(trailer_redacted_any, dict):
+        trailer = {str(k): v for k, v in trailer_redacted_any.items()}
     emitted = list(records) + [trailer]
     lines = [
         json.dumps(item, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -1071,14 +1249,14 @@ def sync_remote(
     if returncode != 0:
         return fail(f"ssh exited {returncode}")
 
-    lines = [line for line in stdout_text.splitlines() if line.strip()]
+    lines = [line for line in stdout_text.split("\n") if line.strip()]
     if not lines:
         return fail("bundle_end trailer missing")
     parsed_records: list[dict[str, Any]] = []
     for index, line in enumerate(lines, 1):
         try:
-            parsed_any: Any = json.loads(line)
-        except ValueError:
+            parsed_any: Any = _json_loads_strict(line)
+        except (ValueError, OverflowError):
             return fail(f"corrupt bundle at line {index}")
         if not isinstance(parsed_any, dict):
             return fail(f"corrupt bundle at line {index}")
@@ -1089,14 +1267,8 @@ def sync_remote(
         return fail("bundle_end trailer missing")
     declared_raw = trailer.get("record_count")
     declared: int | None = None
-    if isinstance(declared_raw, bool):
-        declared = None
-    elif isinstance(declared_raw, int):
+    if isinstance(declared_raw, int) and not isinstance(declared_raw, bool):
         declared = declared_raw
-    elif isinstance(declared_raw, float):
-        declared = int(declared_raw)
-    elif isinstance(declared_raw, str) and declared_raw.strip().lstrip("-").isdigit():
-        declared = int(declared_raw.strip())
     actual = len(parsed_records) - 1
     if declared is None or declared != actual:
         shown = declared if declared is not None else "missing"
@@ -1107,21 +1279,87 @@ def sync_remote(
         if mid_type == "bundle_end":
             return fail("bundle_end trailer missing")
 
+    allowed_remote_tables = {
+        "hd_events",
+        "hd_reviews",
+        "retro_log_entries",
+        "lead_sessions",
+        "lead_turns",
+        "usage_entries",
+    }
+    remote_session_decision: dict[str, tuple[bool, str]] = {}
+    remote_session_decision_by_harness: dict[tuple[str, str], tuple[bool, str]] = {}
+    try:
+        for record_in in data_records:
+            table_name = _record_table(record_in)
+            if table_name is None or table_name not in allowed_remote_tables:
+                return fail("remote bundle invalid record type")
+            if table_name != "lead_sessions":
+                continue
+            converted_session = _record_row(record_in, table_name, remote_name)
+            session_allowed = _repo_filter_ok(
+                converted_session, include, exclude
+            ) and _repo_filter_ok(record_in, include, exclude)
+            merged_session: dict[str, Any] = dict(record_in)
+            merged_session.update(converted_session)
+            session_best = best_repo_key_from_row(merged_session)
+            normalized_session = normalize_row(table_name, converted_session, remote_name)
+            sid_value = str(normalized_session.get("session_id") or "")
+            if sid_value:
+                decision = (session_allowed, session_best)
+                remote_session_decision[sid_value] = decision
+                remote_session_decision_by_harness[
+                    (str(normalized_session.get("harness") or ""), sid_value)
+                ] = decision
+    except Exception:  # noqa: BLE001 - malformed payload must abort before writes
+        return fail("remote bundle conversion failed")
+
     grouped: dict[str, list[dict[str, Any]]] = {}
     try:
         for record_in in data_records:
             table_name = _record_table(record_in)
-            if table_name is None:
-                continue
+            if table_name is None or table_name not in allowed_remote_tables:
+                return fail("remote bundle invalid record type")
             converted = _record_row(record_in, table_name, remote_name)
             if not _repo_filter_ok(converted, include, exclude):
                 continue
             if not _repo_filter_ok(record_in, include, exclude):
                 continue
+            if table_name in ("lead_turns", "usage_entries"):
+                child_session_id = ""
+                for alias_key in ("session_id", "sessionId", "session_uuid", "session"):
+                    alias_value = converted.get(alias_key) or record_in.get(alias_key)
+                    if isinstance(alias_value, str) and alias_value:
+                        child_session_id = alias_value
+                        break
+                child_key = (str(converted.get("harness") or ""), child_session_id)
+                child_decision = remote_session_decision_by_harness.get(
+                    child_key
+                ) or remote_session_decision.get(child_session_id)
+                if child_decision is not None:
+                    child_allowed, child_best = child_decision
+                    if not child_allowed:
+                        continue
+                    if child_best and "/" in child_best:
+                        converted["repo_key"] = child_best
+            parsed_converted_any: Any = _transform_json_string_fields(converted, strict=True)
+            if not isinstance(parsed_converted_any, dict):
+                return fail("remote bundle conversion failed")
+            converted = {str(k): v for k, v in parsed_converted_any.items()}
             redacted_any = schema.redact_obj(converted)
             if isinstance(redacted_any, dict):
                 converted = {str(k): v for k, v in redacted_any.items()}
+            bounded_any = bound_excerpt_obj(converted)
+            if isinstance(bounded_any, dict):
+                converted = {str(k): v for k, v in bounded_any.items()}
             converted["host"] = remote_name
+            normalized_row = normalize_row(table_name, converted, remote_name)
+            for pk_column in PRIMARY_KEYS[table_name]:
+                if pk_column == "host":
+                    continue
+                pk_value = normalized_row.get(pk_column)
+                if pk_value is None or pk_value == "":
+                    return fail("remote bundle invalid record")
             grouped.setdefault(table_name, []).append(converted)
     except Exception:  # noqa: BLE001 - malformed payload must abort before writes
         return fail("remote bundle conversion failed")
@@ -1133,12 +1371,6 @@ def sync_remote(
         "lead_sessions": store_obj.upsert_lead_sessions,
         "lead_turns": store_obj.upsert_lead_turns,
         "usage_entries": store_obj.upsert_usage_entries,
-        "repo_checkouts": store_obj.upsert_repo_checkouts,
-        "git_commits": store_obj.upsert_git_commits,
-        "gh_prs": store_obj.upsert_gh_prs,
-        "gh_issues": store_obj.upsert_gh_issues,
-        "retro_runs": store_obj.upsert_retro_runs,
-        "sources": store_obj.upsert_sources,
     }
     order_tables = [
         "hd_events",
@@ -1147,12 +1379,6 @@ def sync_remote(
         "lead_sessions",
         "lead_turns",
         "usage_entries",
-        "repo_checkouts",
-        "git_commits",
-        "gh_prs",
-        "gh_issues",
-        "retro_runs",
-        "sources",
     ]
     counts: dict[str, int] = {}
     cursor = effective_iso
@@ -1187,6 +1413,8 @@ def sync_remote(
         {
             "status": "ok",
             "host": remote_name,
+            "error": "",
+            "warning": "",
             "record_count": actual,
             "counts": counts,
             "cursor": cursor,

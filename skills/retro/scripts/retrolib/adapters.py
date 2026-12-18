@@ -274,6 +274,8 @@ def _since_ok(ts_value: Any, since: datetime | None) -> bool:
 def _walk_jsonl(root: Path) -> tuple[list[Path], int]:
     files: list[Path] = []
     skipped = 0
+    if root.is_symlink():
+        return [], 1
     if root.is_file():
         if root.is_symlink():
             return [], 1
@@ -310,7 +312,7 @@ def _read_jsonl(path: Path, result: dict[str, Any]) -> list[dict[str, Any]]:
     except OSError:
         _bump(result, "corrupt_lines")
         return records
-    for line in text.splitlines():
+    for line in text.split("\n"):
         if not line.strip():
             continue
         try:
@@ -424,6 +426,17 @@ def _session_id_from_filename(path: Path) -> str:
     return stem
 
 
+def _known_hd_session_ids(kwargs: Mapping[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    for key in ("hd_session_ids", "known_hd_session_ids", "hd_worker_session_ids"):
+        value = kwargs.get(key)
+        if isinstance(value, (list, tuple, set, frozenset)):
+            ids.update(str(item) for item in value if item)
+        elif isinstance(value, str) and value:
+            ids.add(value)
+    return ids
+
+
 def _parse_pi_file(
     path: Path,
     *,
@@ -434,6 +447,7 @@ def _parse_pi_file(
     source_override: str | None,
     forced_role: str | None,
     result: dict[str, Any],
+    known_hd_session_ids: set[str] | None = None,
 ) -> None:
     records = _read_jsonl(path, result)
     session_id = ""
@@ -571,18 +585,22 @@ def _parse_pi_file(
     if forced_role:
         role = forced_role
     elif (
-        _is_hd_pi_path(path)
-        or first_user_text is not None
-        and (
-            ("Goal:" in first_user_text and "Context:" in first_user_text)
-            or "OUTPUT_FILE:" in first_user_text
-        )
-        or cwd
-        and (
-            "/.cache/herdr-delegate/" in cwd.replace("\\", "/")
-            or "/worktrees/" in cwd.replace("\\", "/")
-            or "/-wt-" in cwd.replace("\\", "/")
-            or cwd.replace("\\", "/").rstrip("/").endswith("/worktrees")
+        known_hd_session_ids
+        and session_id in known_hd_session_ids
+        or (
+            _is_hd_pi_path(path)
+            or first_user_text is not None
+            and (
+                ("Goal:" in first_user_text and "Context:" in first_user_text)
+                or "OUTPUT_FILE:" in first_user_text
+            )
+            or cwd
+            and (
+                "/.cache/herdr-delegate/" in cwd.replace("\\", "/")
+                or "/worktrees/" in cwd.replace("\\", "/")
+                or "/-wt-" in cwd.replace("\\", "/")
+                or cwd.replace("\\", "/").rstrip("/").endswith("/worktrees")
+            )
         )
     ):
         role = "hd_worker"
@@ -679,6 +697,7 @@ def parse_pi(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         return result
     files, skipped = _walk_jsonl(root)
     result["counters"]["skipped_symlinks"] += skipped
+    known_ids = _known_hd_session_ids(kwargs)
     for path in files:
         _parse_pi_file(
             path,
@@ -689,6 +708,7 @@ def parse_pi(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
             source_override=None,
             forced_role=None,
             result=result,
+            known_hd_session_ids=known_ids or None,
         )
     return result
 
@@ -720,7 +740,11 @@ def _usage_rows_from_attempts(
     rec_session = _first_str(record, ("session_uuid", "session_id", "sessionId", "session"))
 
     def emit(
-        entry: Mapping[str, Any], attempt_idx: int, sub_idx: int, attempt: Mapping[str, Any]
+        entry: Mapping[str, Any],
+        attempt_idx: int,
+        sub_idx: int,
+        attempt: Mapping[str, Any],
+        use_attempt_fallback: bool = True,
     ) -> None:
         session_id = _first_str(entry, ("session_id", "sessionId", "session_uuid", "session"))
         if not session_id:
@@ -739,10 +763,10 @@ def _usage_rows_from_attempts(
             ts_text = format_ts(_first_present(attempt, ("ts", "timestamp", "time"))) or record_ts
         model = _model_of(entry) or _model_of(attempt) or record_model
         toks = _tokens(entry)
-        if not any(toks.values()):
+        if use_attempt_fallback and not any(toks.values()):
             toks = _tokens(attempt)
         cost_value = _cost(entry)
-        if cost_value is None:
+        if use_attempt_fallback and cost_value is None:
             cost_value = _cost(attempt)
         rows.append(
             {
@@ -778,7 +802,7 @@ def _usage_rows_from_attempts(
         if subs is not None:
             for sub_idx, sub in enumerate(subs):
                 if isinstance(sub, Mapping):
-                    emit(sub, attempt_idx, sub_idx, attempt)
+                    emit(sub, attempt_idx, sub_idx, attempt, use_attempt_fallback=False)
         elif attempt is record or any(
             key in attempt for key in ("entry_id", "id", "model", "usage", "input_tokens", "input")
         ):
@@ -805,18 +829,19 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
     host, include, exclude, since_raw, lookback_raw = _resolve_filters(kwargs, cfg)
     since = coerce_since(lookback_raw if lookback_raw is not None else since_raw)
     result = _result()
-    if root is None or not root.exists():
-        result["status"] = "missing"
-        result["error"] = "hd cache missing"
-        return result
-    journal_path = (
-        Path(kwargs["journal_path"]) if "journal_path" in kwargs else root / "journal.jsonl"
-    )
-    if root.is_file():
-        journal_path = root
+    root_missing = root is None or not root.exists()
+    journal_path: Path | None = None
+    if root is not None:
+        journal_path = (
+            Path(kwargs["journal_path"]) if "journal_path" in kwargs else root / "journal.jsonl"
+        )
+        if root.is_file():
+            journal_path = root
+    elif "journal_path" in kwargs:
+        journal_path = Path(kwargs["journal_path"])
     found_any = False
 
-    if journal_path.is_file() and not journal_path.is_symlink():
+    if journal_path is not None and journal_path.is_file() and not journal_path.is_symlink():
         found_any = True
         occurrences: dict[str, int] = {}
         records_with_lines: list[tuple[str, dict[str, Any]]] = []
@@ -826,7 +851,7 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         except OSError:
             journal_text = ""
             _bump(result, "corrupt_lines")
-        for line in journal_text.splitlines():
+        for line in journal_text.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -901,10 +926,12 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
                     if _since_ok(usage_row.get("ts"), since):
                         result["usage_entries"].append(usage_row)
 
-    reviews_path = (
-        Path(kwargs["reviews_path"]) if "reviews_path" in kwargs else root / "reviews.jsonl"
+    reviews_path: Path | None = (
+        Path(kwargs["reviews_path"])
+        if "reviews_path" in kwargs
+        else (root / "reviews.jsonl" if root is not None else None)
     )
-    if reviews_path.is_file() and not reviews_path.is_symlink():
+    if reviews_path is not None and reviews_path.is_file() and not reviews_path.is_symlink():
         found_any = True
         occurrences_r: dict[str, int] = {}
         _bump(result, "files_read")
@@ -913,7 +940,7 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         except OSError:
             reviews_text = ""
             _bump(result, "corrupt_lines")
-        for line in reviews_text.splitlines():
+        for line in reviews_text.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -992,7 +1019,7 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         except OSError:
             _bump(result, "corrupt_lines")
             continue
-        for line in retro_text.splitlines():
+        for line in retro_text.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -1041,12 +1068,12 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
                 }
             )
 
-    sessions_root = root / "sessions" if root.is_dir() else None
+    sessions_root = root / "sessions" if root is not None and root.is_dir() else None
     pi_session_files: list[Path] = []
     search_roots: list[Path] = []
     if sessions_root is not None and sessions_root.is_dir():
         search_roots.append(sessions_root)
-    direct_pi = root / "pi-sessions" if root.is_dir() else None
+    direct_pi = root / "pi-sessions" if root is not None and root.is_dir() else None
     if direct_pi is not None and direct_pi.is_dir():
         search_roots.append(direct_pi)
     for search_root in search_roots:
@@ -1070,7 +1097,7 @@ def parse_hd(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
 
     if not found_any:
         result["status"] = "missing"
-        result["error"] = "hd artifacts missing"
+        result["error"] = "hd cache missing" if root_missing else "hd artifacts missing"
     return result
 
 
@@ -1162,7 +1189,7 @@ def parse_agy(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         agy_dir = agy_dir.parent
     if not db_path.is_file():
         walked_db: list[Path] = []
-        if agy_dir.is_dir():
+        if agy_dir.is_dir() and not agy_dir.is_symlink():
             for dirpath, dirnames, filenames in os.walk(agy_dir, followlinks=False):
                 dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
                 for filename in filenames:
@@ -1253,6 +1280,8 @@ def parse_agy(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         )
 
     for transcript in transcript_files:
+        if (db_error or db_missing) and (include or exclude):
+            continue
         cid_from_path = ""
         parts = transcript.parts
         if "brain" in parts:
@@ -1383,6 +1412,8 @@ def parse_agy(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
                     "is_gate_feedback": turn_s.get("is_gate_feedback", 0),
                 }
             )
+        for usage_s in usages_s:
+            usage_s["repo_key"] = repo_key_s
         result["usage_entries"].extend(usages_s)
 
     if db_error:
@@ -1692,7 +1723,7 @@ def parse_codex(arg: Any = None, **kwargs: Any) -> dict[str, Any]:
         return result
     files, skipped = _walk_jsonl(root)
     result["counters"]["skipped_symlinks"] += skipped
-    rollout_files = [f for f in files if f.name.startswith("rollout-")] or files
+    rollout_files = [f for f in files if f.name.startswith("rollout-")]
     for path in rollout_files:
         _parse_codex_file(
             path,

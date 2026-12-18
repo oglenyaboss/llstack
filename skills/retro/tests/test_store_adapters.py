@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import subprocess
@@ -658,7 +659,7 @@ def test_r2g_and_r3_excluded_repo_undated_and_retro_log(tmp_path: Path) -> None:
         reviews = _query(store_obj, "SELECT review_id, ts FROM hd_reviews")
         assert reviews == [("r1", None)]
         retro_rows = _query(store_obj, "SELECT ts, date FROM retro_log_entries")
-        assert retro_rows == [("2025-12-31T00:00:00+00:00", "2025-12-31T00:00:00+00:00")]
+        assert retro_rows == [("2025-12-31T00:00:00Z", "2025-12-31T00:00:00Z")]
         assert _query(store_obj, "SELECT COUNT(*) FROM hd_events WHERE text LIKE '%private%'") == [
             (0,)
         ]
@@ -969,7 +970,7 @@ def test_retro_log_both_locations(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     try:
         sync.sync_local(store_obj, cfg, "2025-01-01T00:00:00+00:00")
         rows = _query(store_obj, "SELECT date FROM retro_log_entries ORDER BY date")
-        assert rows == [("2026-01-01T00:00:00+00:00",), ("2026-01-02T00:00:00+00:00",)]
+        assert rows == [("2026-01-01T00:00:00Z",), ("2026-01-02T00:00:00Z",)]
     finally:
         store_obj.close()
 
@@ -1010,3 +1011,536 @@ def test_traps_symlink_skip_and_corrupt_opencode(tmp_path: Path) -> None:
     finally:
         store_obj.close()
     assert schema.SCHEMA_VERSION == 1
+
+
+def _bundle_text(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+def _send_remote(dest: store_mod.RetroStore, bundle: str, **config_over: Any) -> dict[str, Any]:
+    remote = {"name": "peer", "ssh": "peer@example.invalid", "collector_cmd": "collect"}
+    config: dict[str, Any] = {"host": "local"}
+    config.update(config_over)
+
+    def runner(cmd: list[str], timeout: float = 30.0) -> str:
+        return bundle
+
+    result = sync.sync_remote(dest, remote, "2026-01-01T00:00:00Z", config=config, runner=runner)
+    return dict(result)
+
+
+def _trailer(count: Any) -> str:
+    return json.dumps({"record_type": "bundle_end", "host": "peer", "record_count": count})
+
+
+def test_f1_f7_f8_f9_remote_invalid_bundles_abort_atomically(tmp_path: Path) -> None:
+    dest = _open_store(tmp_path, "remote-invalid.db")
+    ts = "2026-01-01T00:00:00Z"
+    try:
+        dest.upsert_repo_checkouts({"repo_key": "org/project", "repo_path": "/local"})
+        dest.upsert_retro_runs({"host": "local", "run_id": "r", "status": "ok"})
+        dest.upsert_hd_events(
+            {"host": "local", "event_id": "a", "event": "note", "ts": ts, "text": "old"}
+        )
+        dest.record_source(
+            "peer", "remote_ssh", "ok", last_synced_at=ts, cursor="cursor-1", error=""
+        )
+
+        def snapshot() -> tuple[Any, ...]:
+            return (
+                _query(dest, "SELECT repo_path FROM repo_checkouts"),
+                _query(dest, "SELECT host, status FROM retro_runs"),
+                _query(dest, "SELECT text FROM hd_events WHERE host='local'"),
+                _query(dest, "SELECT COUNT(*) FROM hd_events WHERE host='peer'"),
+                _query(
+                    dest,
+                    "SELECT last_synced_at, cursor FROM sources "
+                    "WHERE host='peer' AND source='remote_ssh'",
+                ),
+            )
+
+        before = snapshot()
+        edited = json.dumps(
+            {"record_type": "hd_events", "event": "note", "event_id": "a", "text": "edited"}
+        )
+        bundles = [
+            _bundle_text(
+                edited,
+                json.dumps(
+                    {
+                        "record_type": "repo_checkouts",
+                        "repo_key": "org/project",
+                        "repo_path": "/peer",
+                    }
+                ),
+                json.dumps({"record_type": "retro_runs", "run_id": "r", "status": "new"}),
+                _trailer(3),
+            ),
+            _bundle_text(edited, json.dumps({"record_type": "xxxx"}), _trailer(2)),
+            _bundle_text(
+                edited,
+                json.dumps({"record_type": "lead_turns", "excerpt": "x"}),
+                _trailer(2),
+            ),
+            _bundle_text(edited, '{"record_type":"bundle_end","record_count":1.5}'),
+            _bundle_text(edited, '{"record_type":"bundle_end","record_count":1e309}'),
+            _bundle_text(
+                edited,
+                '{"record_type":"hd_events","event_id":"b","text":NaN}',
+                _trailer(2),
+            ),
+            _bundle_text(
+                edited,
+                '{"record_type":"hd_events","event_id":"b","text":Infinity}',
+                _trailer(2),
+            ),
+            _bundle_text(
+                edited,
+                json.dumps({"record_type": "git_commits", "repo_key": "org/project", "sha": "abc"}),
+                _trailer(2),
+            ),
+            _bundle_text(
+                edited,
+                json.dumps(
+                    {
+                        "record_type": "hd_events",
+                        "event": "note",
+                        "event_id": "b",
+                        "raw_json": "{not json",
+                    }
+                ),
+                _trailer(2),
+            ),
+        ]
+        for bundle in bundles:
+            outcome = _send_remote(dest, bundle)
+            assert outcome["status"] == "offline"
+            assert snapshot() == before
+    finally:
+        dest.close()
+
+
+def test_f2_f14_remote_string_raw_json_redacted_and_bound(tmp_path: Path) -> None:
+    dest = _open_store(tmp_path, "remote-raw.db")
+    try:
+        raw = json.dumps(
+            {
+                "password": "synthetic",
+                "private_key": "canaryForeign",
+                "text": "y" * 500 + "beyond-bound",
+            }
+        )
+        record = json.dumps(
+            {
+                "record_type": "hd_events",
+                "event": "note",
+                "event_id": "a",
+                "ts": "2026-01-01T00:00:00Z",
+                "text": "x" * 500 + "beyond-bound",
+                "raw_json": raw,
+            }
+        )
+        outcome = _send_remote(dest, _bundle_text(record, _trailer(1)))
+        assert outcome["status"] == "ok"
+        rows = _query(dest, "SELECT text, raw_json FROM hd_events")
+        assert len(rows) == 1
+        text_value, raw_value = rows[0]
+        assert len(str(text_value)) <= 500
+        assert "beyond-bound" not in str(text_value)
+        assert "canaryForeign" not in str(raw_value)
+        parsed_raw = json.loads(str(raw_value))
+        assert len(str(parsed_raw["text"])) <= 500
+        assert "beyond-bound" not in str(raw_value)
+        wal_path = Path(str(tmp_path / "remote-raw.db") + "-wal")
+        if wal_path.is_file():
+            assert b"canaryForeign" not in wal_path.read_bytes()
+    finally:
+        dest.close()
+
+
+def test_f14_local_raw_excerpt_bound_in_db_and_export(tmp_path: Path) -> None:
+    hd_cache = tmp_path / "hd-cache"
+    _write_jsonl(
+        hd_cache / "journal.jsonl",
+        [{"event": "note", "text": "x" * 500 + "beyond-bound", "ts": "2026-01-01T00:00:00Z"}],
+    )
+    store_obj = _open_store(tmp_path)
+    try:
+        cfg = _cfg(tmp_path)
+        sync.sync_local(store_obj, cfg, "2025-12-01T00:00:00Z")
+        rows = _query(
+            store_obj,
+            "SELECT length(text), length(json_extract(raw_json, '$.text')) FROM hd_events",
+        )
+        assert rows == [(500, 500)]
+        stream = io.StringIO()
+        sync.export_bundle(cfg, "2025-12-01T00:00:00Z", "test-host", store=store_obj, stream=stream)
+        assert "beyond-bound" not in stream.getvalue()
+    finally:
+        store_obj.close()
+
+
+def test_f3_f5_cached_session_and_alias_repo_filters(tmp_path: Path) -> None:
+    ts = "2026-01-01T00:00:00Z"
+    _write_jsonl(
+        tmp_path / "pi-sessions" / "a.jsonl",
+        _pi_session_rows(
+            "sid",
+            "/work/org/priv",
+            ts,
+            [
+                _pi_message("u", ts, "user", "private ordinary words"),
+                _pi_message("e1", ts, "assistant", "a"),
+            ],
+        ),
+    )
+    cfg = _cfg(tmp_path)
+    source = _open_store(tmp_path, "cached-source.db")
+    try:
+        sync.sync_local(source, cfg, ts)
+
+        def exported(**over: Any) -> str:
+            stream = io.StringIO()
+            sync.export_bundle({**cfg, **over}, ts, "test-host", store=source, stream=stream)
+            return stream.getvalue()
+
+        excluded_text = exported(exclude_repos=["org/priv"])
+        excluded_records = [json.loads(line) for line in excluded_text.split("\n") if line.strip()]
+        assert [r["record_type"] for r in excluded_records] == ["bundle_end"]
+        assert "private ordinary words" not in excluded_text
+        included_text = exported(include_repos=["org/priv"])
+        included_types = [
+            str(json.loads(line).get("record_type"))
+            for line in included_text.split("\n")
+            if line.strip()
+        ]
+        assert "lead_turns" in included_types
+        assert "usage_entries" in included_types
+        full_bundle = exported()
+    finally:
+        source.close()
+
+    dest = _open_store(tmp_path, "cached-dest.db")
+    try:
+        outcome = _send_remote(dest, full_bundle, exclude_repos=["org/priv"])
+        assert outcome["status"] == "ok"
+        assert _query(dest, "SELECT COUNT(*) FROM lead_sessions") == [(0,)]
+        assert _query(dest, "SELECT COUNT(*) FROM lead_turns") == [(0,)]
+        assert _query(dest, "SELECT COUNT(*) FROM usage_entries") == [(0,)]
+    finally:
+        dest.close()
+
+    alias_dest = _open_store(tmp_path, "alias-dest.db")
+    try:
+        alias_record = json.dumps(
+            {
+                "record_type": "hd_events",
+                "event": "note",
+                "event_id": "a",
+                "repository": "org/priv",
+                "text": "private ordinary words",
+            }
+        )
+        outcome = _send_remote(
+            alias_dest, _bundle_text(alias_record, _trailer(1)), exclude_repos=["org/priv"]
+        )
+        assert outcome["status"] == "ok"
+        assert _query(alias_dest, "SELECT COUNT(*) FROM hd_events") == [(0,)]
+    finally:
+        alias_dest.close()
+
+
+def test_f6_default_config_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config_path = tmp_path / "config" / "llstack" / "retro.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps({"host": "test-host", "exclude_repos": ["org/priv"]}))
+    _write_jsonl(
+        tmp_path / "hd-cache" / "journal.jsonl",
+        [
+            {
+                "event": "note",
+                "project": "org/priv",
+                "text": "private ordinary words",
+                "ts": "2026-01-01T00:00:00Z",
+            }
+        ],
+    )
+    loaded = sync.load_config()
+    assert loaded["exclude_repos"] == ["org/priv"]
+    cfg = _cfg(tmp_path)
+    assert cfg["exclude_repos"] == ["org/priv"]
+    store_obj = _open_store(tmp_path)
+    try:
+        result = sync.sync_local(store_obj, cfg, "2026-01-01T00:00:00Z")
+        assert result["counts"]["hd_events"] == 0
+        assert _query(store_obj, "SELECT COUNT(*) FROM hd_events") == [(0,)]
+    finally:
+        store_obj.close()
+
+
+def test_f4_f13_agy_corrupt_db_and_usage_repo_key(tmp_path: Path) -> None:
+    ts = "2026-01-01T00:00:00Z"
+    agy_dir = tmp_path / "agy"
+    _write_jsonl(
+        agy_dir / "brain" / "s1" / ".system_generated" / "logs" / "transcript_full.jsonl",
+        [
+            {"type": "USER_INPUT", "content": "ordinary private text", "ts": ts},
+            {"type": "PLANNER_RESPONSE", "usage": {"input": 100}, "ts": ts},
+        ],
+    )
+    db_path = agy_dir / "conversation_summaries.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE conversation_summaries(conversation_id, nesting_depth, workspace_uris)"
+    )
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES ('s1', 0, ?)",
+        (json.dumps(["file:///work/org/priv"]),),
+    )
+    conn.commit()
+    conn.close()
+    cfg = _cfg(tmp_path)
+    first = _open_store(tmp_path, "agy-allowed.db")
+    try:
+        allowed = sync.sync_local(first, {**cfg, "include_repos": ["priv"]}, ts)
+        assert allowed["counts"]["usage_entries"] == 1
+        assert _query(first, "SELECT repo_key FROM usage_entries") == [("org/priv",)]
+    finally:
+        first.close()
+    second = _open_store(tmp_path, "agy-excluded.db")
+    try:
+        excluded = sync.sync_local(second, {**cfg, "exclude_repos": ["org/priv"]}, ts)
+        assert excluded["counts"]["lead_turns"] == 0
+        db_path.write_bytes(b"bad sqlite file xxxxxx")
+        corrupt = sync.sync_local(second, {**cfg, "exclude_repos": ["org/priv"]}, ts)
+        assert corrupt["sources"]["agy"] == "missing"
+        assert _query(second, "SELECT COUNT(*) FROM lead_turns") == [(0,)]
+        stream = io.StringIO()
+        sync.export_bundle(
+            {**cfg, "exclude_repos": ["org/priv"]},
+            ts,
+            "test-host",
+            store=second,
+            stream=stream,
+        )
+        assert "ordinary private text" not in stream.getvalue()
+    finally:
+        second.close()
+
+
+def test_f10_retro_log_without_hd_cache(tmp_path: Path) -> None:
+    _write_jsonl(
+        tmp_path / "llstack" / "retro-log.jsonl",
+        [{"date": "2026-01-01T00:00:00Z", "repo": "org/pub", "applied": ["a"]}],
+    )
+    cfg = _cfg(tmp_path)
+    store_obj = _open_store(tmp_path)
+    try:
+        result = sync.sync_local(store_obj, cfg, "2025-12-01T00:00:00Z")
+        assert result["counts"]["retro_log_entries"] == 1
+        (tmp_path / "hd-cache").mkdir(parents=True, exist_ok=True)
+        sync.sync_local(store_obj, cfg, "2025-12-01T00:00:00Z")
+        assert _query(store_obj, "SELECT COUNT(*) FROM retro_log_entries") == [(1,)]
+    finally:
+        store_obj.close()
+
+
+def test_f11_overlapping_pi_session_role_and_span(tmp_path: Path) -> None:
+    repo = "/work/org/repo"
+    base_rows = _pi_session_rows(
+        "sid",
+        repo,
+        "2026-01-01T00:00:00Z",
+        [
+            _pi_message("u", "2026-01-01T00:00:00Z", "user", "private ordinary words"),
+            _pi_message("e1", "2026-01-01T00:00:00Z", "assistant", "a", usage={"input": 10}),
+        ],
+    )
+    _write_jsonl(tmp_path / "hd-cache" / "sessions" / "s" / "pi-sessions" / "a.jsonl", base_rows)
+    tail_row = dict(base_rows[-1], id="e2", timestamp="2026-01-02T00:00:00Z")
+    _write_jsonl(tmp_path / "pi-sessions" / "a.jsonl", [*base_rows, tail_row])
+    cfg = _cfg(tmp_path)
+    store_obj = _open_store(tmp_path)
+    try:
+        sync.sync_local(store_obj, cfg, "2026-01-01T00:00:00Z")
+        rows = _query(
+            store_obj,
+            "SELECT s.role, u.entry_id, u.source, u.role, s.started_at, s.ended_at "
+            "FROM lead_sessions s JOIN usage_entries u USING(session_id) ORDER BY entry_id",
+        )
+        assert rows == [
+            (
+                "hd_worker",
+                "e1",
+                "hd_pi_session",
+                "hd_worker",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+            ),
+            (
+                "hd_worker",
+                "e2",
+                "pi_session",
+                "hd_worker",
+                "2026-01-01T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+            ),
+        ]
+    finally:
+        store_obj.close()
+
+
+def test_f12_attempt_totals_not_copied_to_usage_entries(tmp_path: Path) -> None:
+    ts = "2026-01-01T00:00:00Z"
+    _write_jsonl(
+        tmp_path / "hd-cache" / "journal.jsonl",
+        [
+            {
+                "event": "ask",
+                "v": 2,
+                "ts": ts,
+                "attempts": [
+                    {
+                        "session_uuid": "s",
+                        "cost_usd": 0.25,
+                        "usage": {"input": 10},
+                        "usage_entries": [
+                            {"entry_id": "a", "ts": ts, "usage": {"input": 10}},
+                            {"entry_id": "b", "ts": ts, "usage": {"input": 0}},
+                        ],
+                    }
+                ],
+            }
+        ],
+    )
+    store_obj = _open_store(tmp_path)
+    try:
+        sync.sync_local(store_obj, _cfg(tmp_path), ts)
+        rows = _query(
+            store_obj,
+            "SELECT entry_id, input_tokens, cost_usd, priced FROM usage_entries ORDER BY entry_id",
+        )
+        assert rows == [("a", 10, None, 0), ("b", 0, None, 0)]
+        totals = _query(store_obj, "SELECT sum(input_tokens), sum(cost_usd) FROM usage_entries")
+        assert totals == [(10, None)]
+    finally:
+        store_obj.close()
+
+
+def test_f15_timestamps_normalized_sql_and_export_agree(tmp_path: Path) -> None:
+    ts = "2026-01-01T00:00:00Z"
+    rows = _pi_session_rows(
+        "sid",
+        "/work/org/repo",
+        ts,
+        [
+            _pi_message("u", ts, "user", "hello"),
+            _pi_message("e1", ts, "assistant", "a"),
+            _pi_message("e2", "2026-01-01T04:30:00+05:00", "assistant", "a"),
+            _pi_message("e3", "2025-12-31T23:30:00-03:00", "assistant", "a"),
+        ],
+    )
+    _write_jsonl(tmp_path / "pi-sessions" / "one.jsonl", rows)
+    cfg = _cfg(tmp_path)
+    store_obj = _open_store(tmp_path)
+    try:
+        sync.sync_local(store_obj, cfg, "2025-12-31T00:00:00Z")
+        stored = dict(_query(store_obj, "SELECT entry_id, ts FROM usage_entries"))
+        assert stored["e2"] == "2025-12-31T23:30:00Z"
+        assert stored["e3"] == "2026-01-01T02:30:00Z"
+        sql_ids = [
+            row[0]
+            for row in _query(
+                store_obj,
+                "SELECT entry_id FROM usage_entries "
+                "WHERE ts >= '2026-01-01T00:00:00Z' ORDER BY entry_id",
+            )
+        ]
+        assert sql_ids == ["e1", "e3"]
+        stream = io.StringIO()
+        sync.export_bundle(cfg, ts, "test-host", store=store_obj, stream=stream)
+        exported_ids = [
+            str(json.loads(line)["entry_id"])
+            for line in stream.getvalue().split("\n")
+            if line.strip() and json.loads(line).get("record_type") == "usage_entries"
+        ]
+        assert exported_ids == ["e1", "e3"]
+    finally:
+        store_obj.close()
+
+
+def test_f16_f17_symlinked_root_and_codex_rollout_only(tmp_path: Path) -> None:
+    ts = "2026-01-01T00:00:00Z"
+    outside = tmp_path / "outside"
+    _write_jsonl(
+        outside / "a.jsonl",
+        _pi_session_rows(
+            "sid",
+            "/work/org/repo",
+            ts,
+            [_pi_message("u", ts, "user", "private ordinary words")],
+        ),
+    )
+    pi_root = tmp_path / "pi-sessions"
+    pi_root.symlink_to(outside, target_is_directory=True)
+    parsed_pi = adapters.parse_pi(pi_root, host="test-host")
+    assert int(parsed_pi["counters"]["skipped_symlinks"]) >= 1
+    assert parsed_pi["lead_turns"] == []
+    _write_jsonl(
+        tmp_path / "codex" / "extra.jsonl",
+        [
+            {
+                "type": "session_meta",
+                "timestamp": ts,
+                "payload": {"id": "not-rollout", "cwd": "/work/org/pub"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": ts,
+                "payload": {"type": "user_message", "message": "ordinary text"},
+            },
+        ],
+    )
+    parsed_codex = adapters.parse_codex(tmp_path / "codex", host="test-host")
+    assert parsed_codex["lead_turns"] == []
+    cfg = _cfg(tmp_path)
+    store_obj = _open_store(tmp_path)
+    try:
+        result = sync.sync_local(store_obj, cfg, ts)
+        assert result["counts"]["lead_turns"] == 0
+        assert _query(store_obj, "SELECT COUNT(*) FROM lead_turns") == [(0,)]
+    finally:
+        store_obj.close()
+
+
+def test_f18_f19_unicode_line_separator_and_trailer_redaction(tmp_path: Path) -> None:
+    ts = "2026-01-01T00:00:00Z"
+    _write_jsonl(
+        tmp_path / "hd-cache" / "journal.jsonl",
+        [{"event": "note", "text": "ok\u2028next", "ts": ts}],
+    )
+    cfg = _cfg(tmp_path)
+    source = _open_store(tmp_path, "uni-source.db")
+    try:
+        sync.sync_local(source, cfg, ts)
+        stream = io.StringIO()
+        sync.export_bundle(cfg, ts, "test-host", store=source, stream=stream)
+        bundle = stream.getvalue()
+        trailer_stream = io.StringIO()
+        sync.export_bundle(cfg, ts, "token=canaryTrailerValue", store=source, stream=trailer_stream)
+        assert "canaryTrailerValue" not in trailer_stream.getvalue()
+    finally:
+        source.close()
+    dest = _open_store(tmp_path, "uni-dest.db")
+    try:
+        outcome = _send_remote(dest, bundle)
+        assert outcome["status"] == "ok"
+        assert outcome["warning"] == ""
+        rows = _query(dest, "SELECT text FROM hd_events")
+        assert rows == [("ok\u2028next",)]
+    finally:
+        dest.close()
