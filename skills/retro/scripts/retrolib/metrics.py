@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
+import os
 import re
 import sqlite3
 from collections import Counter
@@ -157,6 +159,11 @@ _COLUMNS: dict[str, tuple[str, ...]] = {
         "rework_label_events_json",
         "url",
         "raw_json",
+    ),
+    "repo_checkouts": (
+        "repo_key",
+        "repo_path",
+        "updated_at",
     ),
     "git_commits": (
         "repo_key",
@@ -985,8 +992,18 @@ def _compute_window(
                 "asks": 0,
                 "autofix_asks": 0,
                 "autofix_rate": None,
+                "autofix_cause_breakdown": {
+                    name: 0 for name in ("check", "scope", "claims", "red", "unknown")
+                },
                 "check_timed_out": 0,
+                "check_timed_out_count": 0,
+                "check_timed_out_rate": None,
                 "provider_errors": 0,
+                "red_skip_reasons": {},
+                "_red_skip_counts": Counter(),
+                "_model_s_values": [],
+                "_gates_s_values": [],
+                "_per_gate_values": {name: [] for name in _GATES},
             },
         )
 
@@ -1040,18 +1057,66 @@ def _compute_window(
 
         role_key = str(row.get("role") or raw.get("role") or "unknown") or "unknown"
         model_key = str(row.get("model") or raw.get("model") or "unknown") or "unknown"
+        red_skip_key = ""
+        if isinstance(red_skip, str) and red_skip.strip():
+            red_skip_key = red_skip.strip()
+        elif red_skip is not None and str(red_skip).strip().lower() not in ("", "none", "null"):
+            red_skip_key = str(red_skip).strip()
         for store_map, key in ((gate_by_role, role_key), (gate_by_model, model_key)):
             bucket = gate_bucket(store_map, key)
             bucket["asks"] = int(bucket["asks"]) + 1
             if is_autofix:
                 bucket["autofix_asks"] = int(bucket["autofix_asks"]) + 1
+                breakdown = bucket["autofix_cause_breakdown"]
+                if isinstance(breakdown, dict):
+                    for cause in causes:
+                        cause_key = cause if cause in _CAUSES else "unknown"
+                        breakdown[cause_key] = int(breakdown.get(cause_key, 0)) + 1
             if timed_out:
                 bucket["check_timed_out"] = int(bucket["check_timed_out"]) + 1
+                bucket["check_timed_out_count"] = int(bucket["check_timed_out_count"]) + 1
+            if red_skip_key:
+                red_counts = bucket["_red_skip_counts"]
+                if isinstance(red_counts, Counter):
+                    red_counts[red_skip_key] += 1
+            if model_s is not None:
+                bucket["_model_s_values"].append(model_s)
+            if gates_s is not None:
+                bucket["_gates_s_values"].append(gates_s)
+            timings_bucket = raw.get("gate_timings")
+            if isinstance(timings_bucket, dict):
+                per_gate = bucket["_per_gate_values"]
+                if isinstance(per_gate, dict):
+                    for gate_name in _GATES:
+                        gate_value = _as_float(timings_bucket.get(gate_name))
+                        if gate_value is not None and isinstance(per_gate.get(gate_name), list):
+                            per_gate[gate_name].append(gate_value)
             if outcome == "provider_error":
                 bucket["provider_errors"] = int(bucket["provider_errors"]) + 1
     for store_map in (gate_by_role, gate_by_model):
         for bucket in store_map.values():
             bucket["autofix_rate"] = _rate(float(bucket["autofix_asks"]), float(bucket["asks"]))
+            bucket["check_timed_out_rate"] = _rate(
+                float(bucket["check_timed_out_count"]), float(bucket["asks"])
+            )
+            breakdown = bucket.get("autofix_cause_breakdown")
+            if isinstance(breakdown, dict):
+                bucket["autofix_by_cause"] = dict(breakdown)
+            red_counts = bucket.pop("_red_skip_counts", Counter())
+            bucket["red_skip_reasons"] = (
+                _sorted_counts(red_counts) if isinstance(red_counts, Counter) else {}
+            )
+            bucket["model_s"] = _timing_stats(bucket.pop("_model_s_values", []))
+            bucket["gates_s"] = _timing_stats(bucket.pop("_gates_s_values", []))
+            per_gate_values = bucket.pop("_per_gate_values", {})
+            per_gate_stats = {
+                name: _timing_stats(
+                    per_gate_values.get(name, []) if isinstance(per_gate_values, dict) else []
+                )
+                for name in _GATES
+            }
+            bucket["per_gate_timings"] = per_gate_stats
+            bucket["gate_timings"] = dict(per_gate_stats)
 
     rejected_by_kind: Counter[str] = Counter()
     for row in rejected_events:
@@ -1091,23 +1156,34 @@ def _compute_window(
     for gate_name in _GATES:
         gates_block[gate_name] = _timing_stats(gate_values[gate_name])
 
-    usage_ask_ids: set[str] = set()
-    usage_session_id_set: set[str] = set()
+    worker_usage_by_host_ask: set[tuple[str, str]] = set()
+    worker_usage_ask_ids: set[str] = set()
+    worker_usage_by_host_session_empty_ask: set[tuple[str, str]] = set()
     for entry in usages:
+        if _session_role(entry, by_key, by_id) != "hd_worker":
+            continue
+        entry_host = str(entry.get("host") or "")
         ask_id_value = str(entry.get("ask_id") or "").strip()
-        if ask_id_value:
-            usage_ask_ids.add(ask_id_value)
         session_value = str(entry.get("session_id") or "").strip()
-        if session_value:
-            usage_session_id_set.add(session_value)
+        if ask_id_value:
+            worker_usage_by_host_ask.add((entry_host, ask_id_value))
+            worker_usage_ask_ids.add(ask_id_value)
+        elif session_value:
+            worker_usage_by_host_session_empty_ask.add((entry_host, session_value))
 
     unpriced_missing = 0
     for row, raw, outcome in zip(asks, ask_raws, ask_outcomes):
         if outcome == "provider_error":
             continue
-        ask_ids, session_ids, linkage = _ask_linkage(row, raw)
-        matched = bool(ask_ids & usage_ask_ids) or bool(session_ids & usage_session_id_set)
-        if not matched and (linkage or not _has_final_outcome(row, raw)):
+        ask_host = str(row.get("host") or "")
+        ask_ids, session_ids, _linkage = _ask_linkage(row, raw)
+        matched = any((ask_host, ask_id) in worker_usage_by_host_ask for ask_id in ask_ids)
+        if not matched and not (ask_ids & worker_usage_ask_ids):
+            matched = any(
+                (ask_host, session_id) in worker_usage_by_host_session_empty_ask
+                for session_id in session_ids
+            )
+        if not matched:
             unpriced_missing += 1
 
     lead_entries: list[dict[str, Any]] = []
@@ -1241,7 +1317,6 @@ def _prev_coverage(
         for row in tables["gh_prs"]
         if _in_window(row.get("merged_at"), prev_since, prev_until)
         or _in_window(row.get("closed_at"), prev_since, prev_until)
-        or _in_window(row.get("created_at"), prev_since, prev_until)
     )
     total += sum(
         1
@@ -1254,12 +1329,19 @@ def _prev_coverage(
     )
     if total <= 0:
         return "missing"
-    cursors: list[datetime] = []
+    any_incomplete = False
     for row in tables["sources"]:
         cursor_dt = parse_ts(row.get("cursor"))
-        if cursor_dt is not None:
-            cursors.append(cursor_dt)
-    if cursors and min(cursors) > prev_since:
+        if cursor_dt is None:
+            continue
+        source_name = str(row.get("source") or "").strip().lower()
+        host_name = str(row.get("host") or "").strip().lower()
+        if source_name == "github" or host_name == "github.com":
+            if cursor_dt < prev_until:
+                any_incomplete = True
+        elif cursor_dt > prev_since:
+            any_incomplete = True
+    if any_incomplete:
         return "partial"
     return "complete"
 
@@ -1350,11 +1432,11 @@ def compute_report(
         coverage = _prev_coverage(tables, prev_since, prev_until)
         prev_report: dict[str, Any] | None = None
         deltas: dict[str, float | None] = {}
+        prior_applied = _prior_retro_applied(tables, prev_since, since_dt)
         if coverage == "missing":
             prev_report = _compute_window(conn, tables, prev_since, prev_until, as_of_dt)
             for name, _path in _DELTA_PATHS:
                 deltas[name] = None
-            prior_applied: list[Any] = []
         else:
             prev_report = _compute_window(conn, tables, prev_since, prev_until, as_of_dt)
             for name, path in _DELTA_PATHS:
@@ -1362,7 +1444,6 @@ def compute_report(
                     _get_path(report, path),
                     _get_path(prev_report, path) if prev_report is not None else None,
                 )
-            prior_applied = _prior_retro_applied(tables, prev_since, since_dt)
         comparison = {
             "prev_window_coverage": coverage,
             "coverage": coverage,
@@ -1462,6 +1543,33 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- gates_s median/p90: {_fmt_num(gates_s.get('median_s'))}/"
         f"{_fmt_num(gates_s.get('p90_s'))}"
     )
+    for label, key in (("role", "by_role"), ("model", "by_model")):
+        buckets: dict[str, Any] = _as_dict(gates.get(key))
+        if not buckets:
+            continue
+        lines.append(f"- gate ROI by {label}:")
+        for bucket_key in sorted(buckets):
+            bucket: dict[str, Any] = _as_dict(buckets.get(bucket_key))
+            causes: dict[str, Any] = _as_dict(bucket.get("autofix_cause_breakdown"))
+            cause_text = ",".join(
+                f"{cause_name}={_fmt_num(causes.get(cause_name))}"
+                for cause_name in ("check", "scope", "claims", "red", "unknown")
+            )
+            bucket_model_s: dict[str, Any] = _as_dict(bucket.get("model_s"))
+            bucket_gates_s: dict[str, Any] = _as_dict(bucket.get("gates_s"))
+            red_reasons: dict[str, Any] = _as_dict(bucket.get("red_skip_reasons"))
+            red_text = ",".join(
+                f"{reason}={_fmt_num(red_reasons.get(reason))}" for reason in sorted(red_reasons)
+            )
+            lines.append(
+                f"  - {bucket_key}: asks {_fmt_num(bucket.get('asks'))}, "
+                f"autofix rate {_fmt_num(bucket.get('autofix_rate'))}, "
+                f"check timed out rate {_fmt_num(bucket.get('check_timed_out_rate'))}, "
+                f"causes {cause_text}, "
+                f"model_s median {_fmt_num(bucket_model_s.get('median_s'))}, "
+                f"gates_s median {_fmt_num(bucket_gates_s.get('median_s'))}"
+                + (f", red_skip {red_text}" if red_text else "")
+            )
     lines.append("")
     lines.append("## Economics & Health")
     lines.append("")
@@ -1558,6 +1666,63 @@ def _pr_id(repo_key: str, number: Any) -> str:
     return f"{repo_key}#{number}"
 
 
+def _fs_realpath(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return os.path.realpath(os.path.expanduser(text))
+
+
+def _worktree_main_path(candidate_path: str) -> str:
+    git_entry = Path(candidate_path) / ".git"
+    try:
+        if not git_entry.is_file():
+            return ""
+        text = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text.startswith("gitdir:"):
+        return ""
+    target = Path(text[len("gitdir:") :].strip())
+    if not target.is_absolute():
+        target = Path(candidate_path) / target
+    gitdir = Path(os.path.realpath(str(target)))
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+        return str(gitdir.parent.parent.parent)
+    return ""
+
+
+def _checkout_maps(
+    tables: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, str], list[str]]:
+    by_path: dict[str, str] = {}
+    for row in tables.get("repo_checkouts") or []:
+        repo_key = (
+            schema.normalize_repo_key(str(row.get("repo_key") or ""))
+            or str(row.get("repo_key") or "").strip()
+        )
+        path = _fs_realpath(row.get("repo_path"))
+        if repo_key and path:
+            by_path[path] = repo_key
+    paths = sorted(by_path, key=len, reverse=True)
+    return by_path, paths
+
+
+def _resolve_checkout_key(value: Any, by_path: dict[str, str], paths: list[str]) -> str:
+    candidate = _fs_realpath(value)
+    if not candidate:
+        return ""
+    if candidate in by_path:
+        return by_path[candidate]
+    main_path = _worktree_main_path(candidate)
+    if main_path and main_path in by_path:
+        return by_path[main_path]
+    for checkout_path in paths:
+        if candidate == checkout_path or candidate.startswith(checkout_path + os.sep):
+            return by_path[checkout_path]
+    return ""
+
+
 def _build_tasks(
     conn: sqlite3.Connection,
     tables: dict[str, list[dict[str, Any]]],
@@ -1583,9 +1748,13 @@ def _build_tasks(
     lead_sessions = [
         row
         for row in tables["lead_sessions"]
-        if _in_window(row.get("started_at"), since_dt, until_dt)
-        or _in_window(row.get("ended_at"), since_dt, until_dt)
+        if str(row.get("role") or "").strip() == "lead"
+        and (
+            _in_window(row.get("started_at"), since_dt, until_dt)
+            or _in_window(row.get("ended_at"), since_dt, until_dt)
+        )
     ]
+    checkout_by_path, checkout_paths = _checkout_maps(tables)
 
     def linked_for(repo_key: str, head_ref: str = "") -> tuple[list[str], list[str], int]:
         normalized = schema.normalize_repo_key(repo_key) or repo_key
@@ -1594,10 +1763,24 @@ def _build_tasks(
             row_repo = schema.normalize_repo_key(str(row.get("repo_key") or "")) or str(
                 row.get("repo_key") or ""
             )
-            row_root = schema.normalize_repo_key(str(row.get("repo_root") or "")) or ""
-            if normalized and normalized not in (row_repo, row_root):
+            if normalized and row_repo == normalized:
+                matched_rows.append(row)
                 continue
-            matched_rows.append(row)
+            row_raw = _raw_of(row)
+            resolved = ""
+            for candidate in (
+                row.get("repo_root"),
+                row_raw.get("repo_root"),
+                row_raw.get("project"),
+                row_raw.get("cwd"),
+                row.get("repo_key"),
+            ):
+                if isinstance(candidate, str) and candidate.strip():
+                    resolved = _resolve_checkout_key(candidate, checkout_by_path, checkout_paths)
+                    if resolved:
+                        break
+            if normalized and resolved == normalized:
+                matched_rows.append(row)
         if head_ref:
             branch_rows = [row for row in matched_rows if str(row.get("branch") or "") == head_ref]
             if branch_rows:
@@ -1615,16 +1798,32 @@ def _build_tasks(
                 lead_ids.append(lead_session)
         if not lead_ids:
             for row in lead_sessions:
+                if str(row.get("role") or "").strip() != "lead":
+                    continue
                 row_repo = schema.normalize_repo_key(str(row.get("repo_key") or "")) or str(
                     row.get("repo_key") or ""
                 )
                 if normalized and row_repo != normalized:
-                    continue
+                    resolved = ""
+                    for candidate in (row.get("cwd"), row.get("project"), row.get("repo_key")):
+                        if isinstance(candidate, str) and candidate.strip():
+                            resolved = _resolve_checkout_key(
+                                candidate, checkout_by_path, checkout_paths
+                            )
+                            if resolved:
+                                break
+                    if resolved != normalized:
+                        continue
                 session_id = str(row.get("session_id") or "")
                 if session_id and session_id not in lead_ids and len(lead_ids) < 20:
                     lead_ids.append(session_id)
         return hd_ids, lead_ids, matched_count
 
+    prs_by_key: dict[str, dict[str, Any]] = {}
+    for pr_row_all in tables["gh_prs"]:
+        prs_by_key[
+            _pr_id(str(pr_row_all.get("repo_key") or ""), _as_int(pr_row_all.get("number")))
+        ] = pr_row_all
     tasks: list[dict[str, Any]] = []
     seen_pr_numbers: set[tuple[str, str]] = set()
     pr_rows = sorted(
@@ -1720,16 +1919,38 @@ def _build_tasks(
         if dedupe_key in seen_pr_numbers:
             continue
         seen_pr_numbers.add(dedupe_key)
+        pr_row = prs_by_key.get(linked_pr) if linked_pr else None
+        cand_issue_ids = list(issue_ids)
+        cand_files: list[str] = []
+        cand_sha = ""
+        cand_title = _bounded_text(candidate.get("summary"))
+        cand_state = ""
+        cand_merged_at = ""
+        cand_closed_at = ""
+        cand_created_at = ""
+        if pr_row is not None:
+            cand_sha = str(pr_row.get("merge_commit_sha") or "")
+            cand_files = _changed_files(pr_row.get("changed_files_json"))
+            for issue_id in _issue_ids(pr_row.get("closing_issues_json")):
+                if issue_id not in cand_issue_ids:
+                    cand_issue_ids.append(issue_id)
+            pr_title = _bounded_text(pr_row.get("title"))
+            if pr_title:
+                cand_title = pr_title
+            cand_state = str(pr_row.get("state") or "").strip().lower()
+            cand_merged_at = str(pr_row.get("merged_at") or "")
+            cand_closed_at = str(pr_row.get("closed_at") or "")
+            cand_created_at = str(pr_row.get("created_at") or "")
         hd_ids, lead_ids, hd_matched = linked_for(repo_part)
         tasks.append(
             {
                 "repo_key": repo_part,
-                "issue_ids": issue_ids,
+                "issue_ids": cand_issue_ids,
                 "pr_id": task_id,
                 "pr_number": number_value,
                 "number": number_value,
-                "merge_commit_sha": "",
-                "changed_files": [],
+                "merge_commit_sha": cand_sha,
+                "changed_files": cand_files,
                 "commit_shas": commit_shas,
                 "hd_event_ids": hd_ids if hd_ids else ["unknown"],
                 "hd_event_id": hd_ids[0] if hd_ids else "unknown",
@@ -1737,11 +1958,11 @@ def _build_tasks(
                 "lead_session_ids": lead_ids if lead_ids else ["unknown"],
                 "lead_session_id": lead_ids[0] if lead_ids else "unknown",
                 "outcome": "implicit_rework",
-                "state": "",
-                "title": _bounded_text(candidate.get("summary")),
-                "merged_at": "",
-                "closed_at": "",
-                "created_at": "",
+                "state": cand_state,
+                "title": cand_title,
+                "merged_at": cand_merged_at,
+                "closed_at": cand_closed_at,
+                "created_at": cand_created_at,
                 "ts": str(candidate.get("ts") or ""),
                 "kind": str(candidate.get("kind") or ""),
             }
@@ -1758,6 +1979,64 @@ def _build_tasks(
 
 def _packet_size(packet: dict[str, Any]) -> int:
     return len(json.dumps(packet).encode("utf-8"))
+
+
+def _compact_packet_size(packet: dict[str, Any]) -> int:
+    return len(
+        json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
+            "utf-8"
+        )
+    )
+
+
+def _dedupe_packet_report(report_copy: Any) -> None:
+    if not isinstance(report_copy, dict):
+        return
+    comparison = report_copy.get("comparison")
+    if isinstance(comparison, dict):
+        comparison.pop("prev_report", None)
+        comparison.pop("prev_retro_applied", None)
+        comparison.pop("retired_applied", None)
+    report_copy.pop("prior_retro_applied", None)
+    report_copy.pop("prev_retro_applied", None)
+
+
+def _strip_optional_detail(block: Any) -> None:
+    if not isinstance(block, dict):
+        return
+    block["sources"] = []
+    block["stale_hosts"] = []
+    gates = block.get("gates")
+    if isinstance(gates, dict):
+        gates["by_role"] = {}
+        gates["by_model"] = {}
+    human = block.get("human_attention")
+    if isinstance(human, dict):
+        human["autonomy_by_host"] = {}
+        human["autonomy_by_harness"] = {}
+        human["lead_sessions_by_host"] = {}
+        human["lead_sessions_by_harness"] = {}
+        human["human_turns_by_host"] = {}
+        human["human_turns_by_harness"] = {}
+    economics = block.get("economics")
+    if isinstance(economics, dict):
+        for bucket in economics.values():
+            if isinstance(bucket, dict):
+                for key in ("by_host", "by_harness", "by_model"):
+                    if key in bucket:
+                        bucket[key] = {}
+    for top_key in ("leads", "hd_workers"):
+        bucket = block.get(top_key)
+        if isinstance(bucket, dict):
+            for key in ("by_host", "by_harness", "by_model"):
+                if key in bucket:
+                    bucket[key] = {}
+    comparison = block.get("comparison")
+    if isinstance(comparison, dict):
+        comparison.pop("prev_report", None)
+    prev_report = block.get("prev_report")
+    if isinstance(prev_report, dict):
+        _strip_optional_detail(prev_report)
 
 
 def build_packet(
@@ -1942,11 +2221,13 @@ def build_packet(
     )
     anomalies.extend(high_compaction)
 
+    report_copy = copy.deepcopy(report)
+    _dedupe_packet_report(report_copy)
     packet: dict[str, Any] = {
         "since": format_ts(since_dt),
         "until": format_ts(until_dt),
         "as_of": str(report.get("as_of") or format_ts(_as_of_dt)),
-        "report": report,
+        "report": report_copy,
         "tasks": tasks,
         "implicit_rework_candidates": candidates,
         "human_turn_excerpts": excerpts,
@@ -1956,33 +2237,63 @@ def build_packet(
         "truncated_counts": {},
     }
     truncated: dict[str, int] = {name: 0 for name in _PACKED_CATEGORIES}
-    if max_bytes and max_bytes > 0:
-        while _packet_size(packet) > max_bytes:
+
+    def _sync_truncated() -> None:
+        packet["truncated_counts"] = {
+            name: truncated[name] for name in _PACKED_CATEGORIES if truncated[name] > 0
+        }
+
+    def _over_budget() -> bool:
+        return _packet_size(packet) > max_bytes
+
+    packet["truncated_counts"] = {}
+    if max_bytes and max_bytes > 0 and _over_budget():
+        for category in reversed(_PACKED_CATEGORIES):
+            if not _over_budget():
+                break
+            items = packet.get(category)
+            if not isinstance(items, list) or not items:
+                continue
+            orig_items = list(items)
+            orig_len = len(orig_items)
+            packet[category] = []
+            truncated[category] = orig_len
+            _sync_truncated()
+            if _over_budget():
+                continue
+            lo = 0
+            hi = orig_len
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                packet[category] = orig_items[:mid]
+                truncated[category] = orig_len - mid
+                _sync_truncated()
+                if _over_budget():
+                    hi = mid
+                else:
+                    lo = mid
+            packet[category] = orig_items[:lo]
+            truncated[category] = orig_len - lo
+            _sync_truncated()
+        while _over_budget():
             dropped = False
             for category in reversed(_PACKED_CATEGORIES):
-                items = packet.get(category)
-                if isinstance(items, list) and items:
-                    items.pop()
+                remaining = packet.get(category)
+                if isinstance(remaining, list) and remaining:
+                    remaining.pop()
                     truncated[category] += 1
+                    _sync_truncated()
                     dropped = True
                     break
             if not dropped:
                 break
-    packet["truncated_counts"] = {
-        name: truncated[name] for name in _PACKED_CATEGORIES if truncated[name] > 0
-    }
-    if max_bytes and max_bytes > 0:
-        while _packet_size(packet) > max_bytes:
-            dropped = False
-            for category in reversed(_PACKED_CATEGORIES):
-                items = packet.get(category)
-                if isinstance(items, list) and items:
-                    items.pop()
-                    current = packet["truncated_counts"]
-                    if isinstance(current, dict):
-                        current[category] = int(current.get(category, 0)) + 1
-                    dropped = True
-                    break
-            if not dropped:
-                break
+        if _over_budget():
+            _strip_optional_detail(report_copy)
+            _sync_truncated()
+        if _over_budget() and _compact_packet_size(packet) > max_bytes:
+            raise ValueError(
+                f"packet size {_packet_size(packet)} exceeds max_bytes={max_bytes} "
+                "after truncating variable lists and stripping optional detail"
+            )
+    _sync_truncated()
     return packet

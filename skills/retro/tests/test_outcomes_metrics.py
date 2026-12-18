@@ -949,3 +949,547 @@ def test_r4_copied_skill_standalone_report(tmp_path: Path) -> None:
     assert report["price_coverage_pct"] is None
     assert report["leads"]["price_coverage_pct"] is None
     assert report["hd_workers"]["price_coverage_pct"] is None
+
+
+def test_rf1_gitlab_checkout_and_specs_not_passed_to_github(tmp_path: Path) -> None:
+    import collect as collect_mod
+
+    gitlab_repo = _init_repo(tmp_path / "gitlab-repo")
+    _run_git(
+        gitlab_repo,
+        "remote",
+        "set-url",
+        "origin",
+        "https://gitlab.example.invalid/team/private.git",
+    )
+    github_repo = _init_repo(tmp_path / "github-repo")
+    _run_git(github_repo, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+    store = RetroStore(tmp_path / "retro.db")
+    try:
+        store.upsert_repo_checkouts(
+            [
+                {"repo_key": "team/private", "repo_path": str(gitlab_repo)},
+                {"repo_key": "org/repo", "repo_path": str(github_repo)},
+            ]
+        )
+        slugs = collect_mod._github_slugs({}, store)
+        assert "team/private" not in slugs
+        assert "org/repo" in slugs
+        cfg_slugs = collect_mod._github_slugs(
+            {
+                "github_repos": [
+                    "https://gitlab.example.invalid/team/private.git",
+                    "https://github.com/org/ok.git",
+                    "org/plain",
+                ]
+            },
+            store,
+        )
+        assert "team/private" not in cfg_slugs
+        assert "org/ok" in cfg_slugs
+        assert "org/plain" in cfg_slugs
+    finally:
+        store.close()
+
+
+def test_rf2_packet_budget_empty_compare_and_tiny(tmp_path: Path) -> None:
+    packet_path = tmp_path / "pkt.json"
+    run = _run_collect(
+        "report",
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--db",
+        ":memory:",
+        "--compare-prev",
+        "--packet-out",
+        str(packet_path),
+        "--max-packet-bytes",
+        "16384",
+    )
+    assert run.returncode == 0, run.stderr + run.stdout
+    assert packet_path.is_file()
+    assert packet_path.stat().st_size <= 16384
+
+    tiny_path = tmp_path / "pkt-tiny.json"
+    tiny = _run_collect(
+        "report",
+        "--since",
+        SINCE,
+        "--until",
+        UNTIL,
+        "--db",
+        ":memory:",
+        "--packet-out",
+        str(tiny_path),
+        "--max-packet-bytes",
+        "1024",
+    )
+    assert tiny.returncode != 0
+    assert not tiny_path.exists() or tiny_path.stat().st_size <= 1024
+
+    store = RetroStore(":memory:")
+    try:
+        report = metrics.compute_report(store, SINCE, UNTIL, compare_prev=True)
+        with pytest.raises(ValueError):
+            metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=1024)
+    finally:
+        store.close()
+
+
+def test_rf3_checkout_path_join_canonical_repo(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repos" / "repo"
+    store = RetroStore(tmp_path / "retro.db")
+    try:
+        store.upsert_repo_checkouts({"repo_key": "org/repo", "repo_path": str(repo_dir)})
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 1,
+                    "title": "Feature",
+                    "state": "merged",
+                    "merge_commit_sha": "abc",
+                    "changed_files": ["a.py"],
+                    "closing_issues": [],
+                    "head_ref": "feature",
+                    "created_at": "2026-12-11T09:00:00+05:00",
+                    "merged_at": "2026-12-12T09:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/other",
+                    "number": 2,
+                    "title": "Other",
+                    "state": "merged",
+                    "merge_commit_sha": "def",
+                    "changed_files": ["b.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-11T09:00:00+05:00",
+                    "merged_at": "2026-12-12T09:00:00+05:00",
+                },
+            ]
+        )
+        event = _ask(
+            "ask-path-event",
+            "2026-12-12T10:00:00+05:00",
+            final_outcome="ok",
+            ask_id="ask-path",
+            repo_key="repo",
+            raw={
+                "project": str(repo_dir),
+                "repo_root": str(repo_dir),
+                "attempts": [{"session_id": "worker-path"}],
+            },
+        )
+        event = dict(event, repo_root=str(repo_dir), branch="feature", lead_session="L")
+        store.upsert_hd_events([event])
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=262144)
+        by_pr = {str(task.get("pr_id")): task for task in packet["tasks"]}
+        assert by_pr["org/repo#1"]["hd_event_ids"] == ["ask-path-event"]
+        assert by_pr["org/repo#1"]["lead_session_ids"] == ["L"]
+        assert by_pr["org/other#2"]["hd_event_ids"] == ["unknown"]
+    finally:
+        store.close()
+
+
+def test_rf4_usage_matching_same_session_and_settled_ask() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_hd_events(
+            [
+                _ask(
+                    "a",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id="a",
+                    raw={"attempts": [{"session_id": "s"}]},
+                ),
+                _ask(
+                    "b",
+                    "2026-12-12T11:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id="b",
+                    raw={"attempts": [{"session_id": "s"}]},
+                ),
+            ]
+        )
+        store.upsert_usage_entries(
+            _usage("s", "e1", "2026-12-12T11:00:00+05:00", role="hd_worker", cost=1.0, ask_id="b")
+        )
+        workers = metrics.compute_report(store, SINCE, UNTIL)["hd_workers"]
+        assert workers["unpriced_or_missing_usage_asks"] == 1
+        assert workers["price_coverage_pct"] == pytest.approx(50.0)
+    finally:
+        store.close()
+
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_hd_events(
+            [
+                _ask(
+                    "x",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id="x",
+                    raw={"attempts": []},
+                ),
+                _ask(
+                    "y",
+                    "2026-12-12T11:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id="y",
+                    raw={"attempts": [{"session_id": "sy"}]},
+                ),
+            ]
+        )
+        store.upsert_usage_entries(
+            _usage("sy", "e1", "2026-12-12T11:00:00+05:00", role="hd_worker", cost=0.5, ask_id="y")
+        )
+        workers = metrics.compute_report(store, SINCE, UNTIL)["hd_workers"]
+        assert workers["unpriced_or_missing_usage_asks"] == 1
+    finally:
+        store.close()
+
+
+def test_rf5_export_include_exclude_and_sync_remote(tmp_path: Path) -> None:
+    db_path = tmp_path / "main.db"
+    store = RetroStore(db_path)
+    try:
+        store.upsert_hd_events(
+            [
+                _ask(
+                    f"ev-{name}",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"ask-{name}",
+                    repo_key=name,
+                )
+                for name in ("org/repo", "org/other", "org/secret")
+            ]
+        )
+    finally:
+        store.close()
+
+    cfg = _cfg_dict(
+        tmp_path,
+        "local",
+        "test-host",
+        include_repos=["org/repo", "org/other"],
+        exclude_repos=["org/secret"],
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def export_events(*extra: str) -> list[str]:
+        run = _run_collect(
+            "export",
+            "--config",
+            str(config_path),
+            "--db",
+            str(db_path),
+            "--since",
+            SINCE,
+            *extra,
+        )
+        assert run.returncode == 0, run.stderr + run.stdout
+        records = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+        assert records[-1]["record_type"] == "bundle_end"
+        return [str(r.get("event_id") or "") for r in records[:-1]]
+
+    assert export_events("--include-repo", "org/repo", "--exclude-repo", "org/secret") == [
+        "ev-org/repo"
+    ]
+
+    plain_cfg = _cfg_dict(tmp_path, "local", "test-host")
+    plain_path = tmp_path / "plain.json"
+    plain_path.write_text(json.dumps(plain_cfg), encoding="utf-8")
+    config_path = plain_path
+    assert export_events("--include-repo", "org/other") == ["ev-org/other"]
+
+    remote_store = RetroStore(":memory:")
+    try:
+
+        def runner(cmd: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+            idx = cmd.index("export")
+            return _run_collect(
+                "export", "--config", str(plain_path), "--db", str(db_path), *cmd[idx + 1 :]
+            )
+
+        result = sync.sync_remote(
+            remote_store,
+            {"name": "h", "ssh": "x", "collector_cmd": "python3 collect.py"},
+            SINCE,
+            config={
+                "host": "test-host",
+                "include_repos": ["org/repo"],
+                "exclude_repos": ["org/secret"],
+            },
+            runner=runner,
+        )
+        assert result["status"] == "ok"
+        assert result["record_count"] >= 1
+    finally:
+        remote_store.close()
+
+
+def test_rf6_export_fresh_remote_ingests_journal(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    _write_jsonl(
+        tmp_path / "local" / "hd-cache" / "journal.jsonl",
+        [_journal_ask("fresh-ask", "2026-12-12T10:00:00+05:00", "w1", "e1", 0.5, repo_dir)],
+    )
+    cfg = _cfg_dict(tmp_path, "local", "test-host")
+    db_path = tmp_path / "fresh.db"
+    cfg["db_path"] = str(db_path)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    run = _run_collect("export", "--config", str(config_path), "--since", SINCE)
+    assert run.returncode == 0, run.stderr + run.stdout
+    records = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+    assert records[-1]["record_type"] == "bundle_end"
+    assert records[-1]["record_count"] >= 1
+    assert "fresh-ask" in {str(r.get("event_id") or "") for r in records}
+
+
+def test_rf7_partial_remote_and_current_only_created_pr() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_hd_events(
+            _ask("x", "2026-12-05T10:00:00+05:00", final_outcome="ok", ask_id="x")
+        )
+        store.record_source("test-host", "hd", "ok", cursor="2026-12-03T00:00:00+05:00")
+        store.record_source("other", "remote_ssh", "ok", cursor=SINCE)
+        report = metrics.compute_report(store, SINCE, UNTIL, compare_prev=True)
+        assert report["prev_window_coverage"] == "partial"
+    finally:
+        store.close()
+
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            {
+                "repo_key": "org/repo",
+                "number": 1,
+                "state": "merged",
+                "merged_at": "2026-12-12T09:00:00+05:00",
+                "created_at": "2026-12-09T09:00:00+05:00",
+                "merge_commit_sha": "abc",
+                "changed_files": ["a.py"],
+                "closing_issues": [],
+            }
+        )
+        store.record_source("test-host", "hd", "ok", cursor=SINCE)
+        store.record_source("github.com", "github", "ok", cursor=UNTIL)
+        report = metrics.compute_report(store, SINCE, UNTIL, compare_prev=True)
+        assert report["prev_window_coverage"] == "missing"
+        assert report["comparison"]["deltas"]["merged_prs"] is None
+    finally:
+        store.close()
+
+
+def test_rf8_export_requires_valid_since(tmp_path: Path) -> None:
+    cfg = _cfg_dict(tmp_path, "local", "test-host")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(cfg), encoding="utf-8")
+    db_path = tmp_path / "main.db"
+    missing = _run_collect("export", "--config", str(config_path), "--db", str(db_path))
+    assert missing.returncode != 0
+    assert "bundle_end" not in missing.stdout
+    invalid = _run_collect(
+        "export", "--config", str(config_path), "--db", str(db_path), "--since", "invalid-ts"
+    )
+    assert invalid.returncode != 0
+    assert "bundle_end" not in invalid.stdout
+    bad_lookback = _run_collect(
+        "export",
+        "--config",
+        str(config_path),
+        "--db",
+        str(db_path),
+        "--since",
+        SINCE,
+        "--lookback-since",
+        "bogus",
+    )
+    assert bad_lookback.returncode != 0
+    assert "bundle_end" not in bad_lookback.stdout
+
+
+def test_rf9_prior_retro_applied_when_coverage_missing() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_retro_log_entries(
+            {
+                "host": "test-host",
+                "entry_key": "r1",
+                "ts": "2026-12-09T10:00:00+05:00",
+                "date": "2026-12-09T10:00:00+05:00",
+                "applied": ["prior change"],
+            }
+        )
+        store.upsert_hd_events(
+            {
+                "host": "test-host",
+                "event_id": "note-1",
+                "event": "note",
+                "ts": "2026-12-09T11:00:00+05:00",
+                "text": "hi",
+                "raw": {"event_id": "note-1", "text": "hi"},
+            }
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, compare_prev=True)
+        assert report["prev_window_coverage"] == "missing"
+        assert report["comparison"]["deltas"]["merged_prs"] is None
+        assert report["comparison"]["prior_retro_applied"] == ["prior change"]
+    finally:
+        store.close()
+
+
+def test_rf10_worker_session_not_emitted_as_lead() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            {
+                "repo_key": "org/repo",
+                "number": 1,
+                "state": "merged",
+                "merged_at": "2026-12-12T09:00:00+05:00",
+                "merge_commit_sha": "abc",
+                "changed_files": ["a.py"],
+                "closing_issues": [],
+            }
+        )
+        store.upsert_lead_sessions(
+            {
+                "host": "test-host",
+                "harness": "pi",
+                "session_id": "worker",
+                "role": "hd_worker",
+                "repo_key": "org/repo",
+                "started_at": "2026-12-12T09:00:00+05:00",
+            }
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL)
+        task = packet["tasks"][0]
+        assert task["lead_session_ids"] == ["unknown"]
+    finally:
+        store.close()
+
+
+def test_rf11_cross_window_pr_metadata_preserved() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            {
+                "repo_key": "org/repo",
+                "number": 1,
+                "title": "Original fix",
+                "state": "merged",
+                "merged_at": "2026-12-10T09:00:00+05:00",
+                "merge_commit_sha": "abc",
+                "changed_files": ["a.py"],
+                "closing_issues": [42],
+            }
+        )
+        store.upsert_git_commits(
+            {
+                "repo_key": "org/repo",
+                "sha": "def",
+                "ts": "2026-12-12T09:00:00+05:00",
+                "subject": "fix: bug",
+                "changed_files": ["a.py"],
+            }
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL)
+        task = next(t for t in packet["tasks"] if t.get("pr_id") == "org/repo#1")
+        assert task["outcome"] == "implicit_rework"
+        assert task["merge_commit_sha"] == "abc"
+        assert task["changed_files"] == ["a.py"]
+        assert task["issue_ids"] == [42]
+        assert task["title"] == "Original fix"
+        assert task["state"] == "merged"
+    finally:
+        store.close()
+
+
+def test_rf12_gate_roi_by_role_model_and_markdown() -> None:
+    store = RetroStore(":memory:")
+    try:
+        event = _ask(
+            "gate-ask",
+            "2026-12-12T10:00:00+05:00",
+            final_outcome="ok",
+            ask_id="gate-ask",
+            raw={
+                "autofix": 1,
+                "autofix_history": [{"causes": ["check"]}],
+                "gate_timings": {"check_s": 9},
+                "model_s": 20,
+                "gates_s": 11,
+                "red_skip_reason": "skipped",
+                "check_timed_out": True,
+                "check_exit": "0",
+                "attempts": [{"session_id": "w-gate"}],
+            },
+        )
+        event = dict(event, model="my-model", role="worker")
+        store.upsert_hd_events([event])
+        report = metrics.compute_report(store, SINCE, UNTIL)
+        for bucket in (
+            report["gates"]["by_model"]["my-model"],
+            report["gates"]["by_role"]["worker"],
+        ):
+            assert bucket["autofix_cause_breakdown"]["check"] == 1
+            assert bucket["check_timed_out_rate"] == pytest.approx(1.0)
+            assert bucket["red_skip_reasons"] == {"skipped": 1}
+            assert bucket["per_gate_timings"]["check_s"]["total_s"] == pytest.approx(9.0)
+            assert bucket["model_s"]["total_s"] == pytest.approx(20.0)
+            assert bucket["gates_s"]["total_s"] == pytest.approx(11.0)
+        markdown = metrics.render_markdown(report)
+        assert "my-model" in markdown
+        assert "gate ROI by model" in markdown
+        assert "gate ROI by role" in markdown
+    finally:
+        store.close()
+
+
+def test_rf13_build_packet_binary_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_hd_events(
+            [
+                _ask(
+                    f"anom-{index:04d}",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"anom-{index:04d}",
+                    raw={"autofix": 1},
+                )
+                for index in range(1000)
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL)
+        calls: list[int] = []
+        original = metrics._packet_size
+
+        def counting(packet: dict[str, Any]) -> int:
+            calls.append(1)
+            return original(packet)
+
+        monkeypatch.setattr(metrics, "_packet_size", counting)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=16384)
+        monkeypatch.setattr(metrics, "_packet_size", original)
+        compact = len(
+            json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
+                "utf-8"
+            )
+        )
+        assert compact <= 16384
+        assert packet["truncated_counts"]["anomalies"] > 0
+        assert len(calls) < 50
+    finally:
+        store.close()

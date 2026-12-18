@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import re
 import shlex
 import sys
 from datetime import datetime, timedelta, timezone
@@ -101,23 +102,70 @@ def _remotes_for_sync(cfg: dict[str, Any], cli_remotes: list[str]) -> list[dict[
     return remotes
 
 
+def _origin_url_from_git_config(repo_path: str) -> str:
+    base = Path(repo_path).expanduser()
+    git_entry = base / ".git"
+    config_path: Path | None = None
+    try:
+        if git_entry.is_file():
+            text = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+            if text.startswith("gitdir:"):
+                target = Path(text[len("gitdir:") :].strip())
+                if not target.is_absolute():
+                    target = base / target
+                config_path = target / "config"
+        elif git_entry.is_dir():
+            config_path = git_entry / "config"
+    except OSError:
+        return ""
+    if config_path is None or not config_path.is_file():
+        return ""
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_origin = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_origin = bool(re.match(r'\[remote\s+"origin"\]', stripped))
+            continue
+        if in_origin:
+            match = re.match(r"url\s*=\s*(\S+)", stripped)
+            if match:
+                return match.group(1).strip()
+    return ""
+
+
 def _github_slugs(cfg: dict[str, Any], store: RetroStore) -> list[str]:
     raw = _load_raw_config(None)
     slugs: list[str] = []
     for key in ("github_repos", "repos", "repo_specs", "github", "slugs"):
         for item in _str_list(cfg.get(key) or raw.get(key)):
-            if item not in slugs:
-                slugs.append(item)
+            slug = git_gh._slug_from_spec(item)
+            if slug and slug not in slugs:
+                slugs.append(slug)
     try:
         rows = store.conn.execute(
-            "SELECT repo_key FROM repo_checkouts ORDER BY repo_key"
+            "SELECT repo_key, repo_path FROM repo_checkouts ORDER BY repo_key"
         ).fetchall()
     except Exception:  # noqa: BLE001 - slugs are best-effort
         rows = []
     for row in rows:
-        key = str(row[0])
-        if key.count("/") == 1 and key not in slugs:
-            slugs.append(key)
+        repo_path = str(row[1] or "")
+        if not repo_path:
+            continue
+        try:
+            origin = git_gh._origin_url(Path(repo_path), git_gh._default_runner)
+        except Exception:  # noqa: BLE001 - unverifiable checkout is skipped
+            origin = ""
+        if not origin:
+            origin = _origin_url_from_git_config(repo_path)
+        if not origin:
+            continue
+        slug = git_gh._slug_from_spec(origin)
+        if slug and slug not in slugs:
+            slugs.append(slug)
     return slugs
 
 
@@ -210,13 +258,17 @@ def _cmd_report(args: argparse.Namespace) -> int:
         )
         if args.packet_out:
             max_bytes = int(args.max_packet_bytes or 262144)
-            packet = metrics.build_packet(
-                store,
-                report,
-                format_ts(since_dt),
-                format_ts(until_dt),
-                max_bytes=max_bytes,
-            )
+            try:
+                packet = metrics.build_packet(
+                    store,
+                    report,
+                    format_ts(since_dt),
+                    format_ts(until_dt),
+                    max_bytes=max_bytes,
+                )
+            except ValueError as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 1
             packet_path = Path(args.packet_out).expanduser()
             packet_path.parent.mkdir(parents=True, exist_ok=True)
             packet_path.write_text(
@@ -233,22 +285,51 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    since_dt = parse_ts(args.since) if getattr(args, "since", None) else None
+    if since_dt is None:
+        print("error: --since is required and must be a valid timestamp", file=sys.stderr)
+        return 2
+    lookback_dt: datetime | None = None
+    if getattr(args, "lookback_since", None):
+        lookback_dt = parse_ts(args.lookback_since)
+        if lookback_dt is None:
+            print("error: --lookback-since must be a valid timestamp", file=sys.stderr)
+            return 2
     cfg = sync.load_config(args.config) if args.config else sync.load_config(None)
     if args.db:
         cfg = dict(cfg)
         cfg["db_path"] = str(Path(args.db).expanduser())
     host = args.host or str(cfg.get("host") or "")
-    since_dt = parse_ts(args.since) if args.since else None
-    lookback_dt = parse_ts(args.lookback_since) if args.lookback_since else None
+    caller_include = _str_list(getattr(args, "include_repo", None))
+    caller_exclude = _str_list(getattr(args, "exclude_repo", None))
+    exporter_include = _str_list(cfg.get("include_repos"))
+    exporter_exclude = _str_list(cfg.get("exclude_repos"))
+    if exporter_include and caller_include:
+        merged_include = [repo for repo in exporter_include if repo in caller_include]
+    elif caller_include:
+        merged_include = list(caller_include)
+    else:
+        merged_include = list(exporter_include)
+    merged_exclude = list(exporter_exclude)
+    for repo in caller_exclude:
+        if repo not in merged_exclude:
+            merged_exclude.append(repo)
+    export_cfg = dict(cfg)
+    export_cfg["include_repos"] = merged_include
+    export_cfg["exclude_repos"] = merged_exclude
     store = RetroStore(cfg.get("db_path"))
     try:
+        with contextlib.suppress(Exception):
+            sync.sync_local(store, cfg, since_dt, lookback_since=lookback_dt)
         sync.export_bundle(
             store,
-            cfg,
+            export_cfg,
             since=since_dt,
             lookback_since=lookback_dt,
             host=host or None,
             stream=sys.stdout,
+            include_repos=merged_include,
+            exclude_repos=merged_exclude,
         )
         return 0
     finally:
@@ -282,8 +363,10 @@ def _build_parser() -> argparse.ArgumentParser:
     report_parser.set_defaults(func=_cmd_report)
 
     export_parser = subparsers.add_parser("export")
-    export_parser.add_argument("--since", default=None)
+    export_parser.add_argument("--since", required=True)
     export_parser.add_argument("--lookback-since", default=None)
+    export_parser.add_argument("--include-repo", action="append", default=[])
+    export_parser.add_argument("--exclude-repo", action="append", default=[])
     export_parser.add_argument("--host", default=None)
     export_parser.add_argument("--config", default=None)
     export_parser.add_argument("--db", default=None)
