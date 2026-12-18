@@ -234,8 +234,11 @@ def record_wait_timeout(name: str, expected_ask_id: str | None) -> None:
     if _SETTLE_HELD.get():
         record()
         return
-    with settle_lock(environment.run_dir(), name):
-        record()
+    try:
+        with settle_lock(environment.run_dir(), name, timeout_s=0.0):
+            record()
+    except HdError:
+        return
 
 
 def _accumulate_turn_counters(name: str, turn: TurnResult) -> None:
@@ -417,6 +420,7 @@ def dispatch_pending_prompt(
             pending = advanced
             kind = str(pending["kind"])
             data = pending["data"]
+        _check_deadline(deadline)
     if kind == "retry":
         state.touch_retried(name)
         state.touch_ask_retried(name)
@@ -523,6 +527,7 @@ def resume_pending(
     *,
     transport: WorkerTransport,
     deadline: float,
+    expected_ask_id: str | None = None,
 ) -> Settlement | None:
     pending = state.read_pending(name)
     if pending is None:
@@ -560,7 +565,14 @@ def resume_pending(
     if turn is None:
         parts = [part for part in (prefix, still_working(name, note, transport=transport)) if part]
         return Settlement("\n".join(parts), False)
-    settled = settle_ask(name, timeout, transport=transport, deadline=deadline, turn=turn)
+    settled = settle_ask(
+        name,
+        timeout,
+        transport=transport,
+        deadline=deadline,
+        turn=turn,
+        expected_ask_id=expected_ask_id,
+    )
     parts = [part for part in (prefix, settled.output) if part]
     return Settlement("\n".join(parts), settled.settled)
 
@@ -845,7 +857,6 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
         else:
             state.remove(name, "review-id")
         state.write_ask_start(name, int(time.time()))
-        state.remove(name, "ask-end")
         state.remove(name, "submit-ts")
         state.remove(name, "turn-start")
         state.remove(name, "reply-ts")
@@ -853,8 +864,10 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
         state.remove(name, "gates-s")
         state.remove(name, "provider-errors")
         state.remove(name, "archived-provider-errors")
-        state.clear_ask_telemetry(name)
-        state.write_ask_id(name, uuid.uuid4().hex)
+        with settle_lock(directory, name):
+            state.write_ask_id(name, uuid.uuid4().hex)
+            state.clear_ask_telemetry(name)
+            state.remove(name, "ask-end")
         state.remove(name, "check-exit")
         state.remove(name, "check-out")
         state.remove(name, "changed")
@@ -870,6 +883,7 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
             _clear_red_artifacts(name)
         state.touch_brief_validated(name)
 
+    expected_ask_id = state.read_ask_id(name)
     out = directory / f"{name}-{seq:02d}.md"
     session = state.agent_session(name, transport)
     state.remove(name, "retried")
@@ -913,10 +927,20 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
         return "\n".join([*prefix, f"asked {name}"])
     turn = _wait_turn(name, deadline, transport)
     if turn is None:
-        record_wait_timeout(name, state.read_ask_id(name))
+        record_wait_timeout(name, expected_ask_id)
         return "\n".join([*prefix, still_working(name, "has not finished", transport=transport)])
     return "\n".join(
-        [*prefix, finish(name, timeout, transport=transport, deadline=deadline, turn=turn)]
+        [
+            *prefix,
+            finish(
+                name,
+                timeout,
+                transport=transport,
+                deadline=deadline,
+                turn=turn,
+                expected_ask_id=expected_ask_id,
+            ),
+        ]
     )
 
 
@@ -1214,22 +1238,30 @@ def settle_ask(
     transport: WorkerTransport,
     deadline: float | None = None,
     turn: TurnResult | None = None,
+    expected_ask_id: str | None = None,
 ) -> Settlement:
     effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     outermost = _SETTLE_DEPTH.get() == 0
-    expected_ask_id = state.read_ask_id(name)
+    captured_ask_id = state.read_ask_id(name) if expected_ask_id is None else expected_ask_id
+    if expected_ask_id is not None and captured_ask_id != state.read_ask_id(name):
+        return Settlement(still_working(name, "has not finished", transport=transport), False)
     depth_token = _SETTLE_DEPTH.set(_SETTLE_DEPTH.get() + 1)
     try:
         try:
             result = _settle_ask_inner(
-                name, timeout, transport=transport, deadline=effective_deadline, turn=turn
+                name,
+                timeout,
+                transport=transport,
+                deadline=effective_deadline,
+                turn=turn,
+                expected_ask_id=captured_ask_id,
             )
         except _DeadlineExceeded:
             if outermost:
-                record_wait_timeout(name, expected_ask_id)
+                record_wait_timeout(name, captured_ask_id)
             return Settlement(still_working(name, "has not finished", transport=transport), False)
         if outermost and not result.settled and "STATUS: still_working" in result.output:
-            record_wait_timeout(name, expected_ask_id)
+            record_wait_timeout(name, captured_ask_id)
     finally:
         _SETTLE_DEPTH.reset(depth_token)
     prefix = state.read(name, "pending-prefix")
@@ -1247,9 +1279,12 @@ def _settle_ask_inner(
     transport: WorkerTransport,
     deadline: float,
     turn: TurnResult | None,
+    expected_ask_id: str | None = None,
 ) -> Settlement:
     verify.raise_if_cancelled()
-    resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+    resumed = resume_pending(
+        name, timeout, transport=transport, deadline=deadline, expected_ask_id=expected_ask_id
+    )
     if resumed is not None:
         return resumed
     directory = environment.run_dir()
@@ -1365,7 +1400,13 @@ def _settle_ask_inner(
                     )
                     _check_deadline(deadline)
                     _ack_turn(name, turn, transport)
-                    resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+                    resumed = resume_pending(
+                        name,
+                        timeout,
+                        transport=transport,
+                        deadline=deadline,
+                        expected_ask_id=expected_ask_id,
+                    )
                     if resumed is not None:
                         return resumed
             lines = [
@@ -1399,6 +1440,7 @@ def _settle_ask_inner(
                 critic_changed: list[str] = []
                 fingerprint_cur_p: str | None = None
                 fingerprint_start = state.read_critic_state(name)
+                critic_scope_started = int(time.time())
                 if not critic_base:
                     critic_kind_p = "inconclusive"
                     critic_reason_p = "missing base snapshot"
@@ -1444,6 +1486,7 @@ def _settle_ask_inner(
                             if fingerprint_start is None:
                                 critic_kind_p = "inconclusive"
                                 critic_reason_p = "missing critic state snapshot"
+                    state.set_gate_timing(name, "scope_s", int(time.time()) - critic_scope_started)
                 if critic_kind_p is None and critic_changed:
                     critic_kind_p = "invalid"
                     critic_reason_p = f"{len(critic_changed)} file(s) changed during ui-critic ask"
@@ -1505,7 +1548,6 @@ def _settle_ask_inner(
             " report envelope."
         )
         _check_deadline(deadline)
-        state.touch_ask_retried(name)
         state.write_pending(
             name,
             "retry",
@@ -1514,7 +1556,9 @@ def _settle_ask_inner(
         )
         _check_deadline(deadline)
         _ack_turn(name, turn, transport)
-        resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+        resumed = resume_pending(
+            name, timeout, transport=transport, deadline=deadline, expected_ask_id=expected_ask_id
+        )
         if resumed is not None:
             return resumed
         return Settlement(still_working(name, "has not finished", transport=transport), False)
@@ -1546,16 +1590,18 @@ def _settle_ask_inner(
     if check and role != "ui-critic":
         _report_phase(name, "check", transport, deadline=deadline)
         check_started = int(time.time())
+        check_mono = time.monotonic()
+        check_budget_s = _gate_timeout(deadline)
         check_rc_value, check_out = verify.run_check(
             check,
             cwd=cwd,
             run_dir=directory,
             name=name,
             env=check_env,
-            timeout_s=_gate_timeout(deadline),
+            timeout_s=check_budget_s,
         )
         state.set_gate_timing(name, "check_s", int(time.time()) - check_started)
-        if check_rc_value == 124:
+        if check_rc_value == 124 and time.monotonic() - check_mono >= check_budget_s - 0.05:
             state.write_check_timed_out(name)
         _check_deadline(deadline)
         block_lines = [f"--- check: {check}", f"exit={check_rc_value}"]
@@ -1567,6 +1613,7 @@ def _settle_ask_inner(
         state.remove(name, "check-exit")
 
     scope_started = int(time.time())
+    scope_ran = False
     changed = state.read_lines(name, "changed")
     outside: list[str] = []
     scope_block = ""
@@ -1592,6 +1639,7 @@ def _settle_ask_inner(
                     payload_ok = False
         diff_error: str | None = None
         if base:
+            scope_ran = True
             try:
                 changed = verify.diff_changed_strict(cwd, base)
             except HdError as error:
@@ -1657,6 +1705,7 @@ def _settle_ask_inner(
                 scope_block = f"--- scope: unverifiable ({critic_reason})"
     elif base and role == "designer":
         designer_scope = state.read_scope(name)
+        scope_ran = True
         try:
             changed = verify.diff_changed_strict(cwd, base)
         except HdError as error:
@@ -1704,6 +1753,7 @@ def _settle_ask_inner(
                 " with clean tree; skipping read-only scope check"
             )
         elif role in READONLY_ROLES and start_head and cur_head and start_head != cur_head:
+            scope_ran = True
             outside = verify.run_scope(
                 run_dir=directory, name=name, role=role, base=f"{cur_head}^{{tree}}"
             )
@@ -1718,6 +1768,7 @@ def _settle_ask_inner(
                 " skipping outside-Scope autofix"
             )
         else:
+            scope_ran = True
             outside = verify.run_scope(run_dir=directory, name=name, role=role)
             changed = state.read_lines(name, "changed")
             scope = state.read_scope(name)
@@ -1741,7 +1792,7 @@ def _settle_ask_inner(
             designer_unverifiable_reason = "missing base snapshot"
             scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
 
-    if base:
+    if scope_ran:
         state.set_gate_timing(name, "scope_s", int(time.time()) - scope_started)
     others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(transport))
     concurrent_block = ""
@@ -1925,7 +1976,9 @@ def _settle_ask_inner(
         )
         _check_deadline(deadline)
         _ack_turn(name, turn, transport)
-        resumed = resume_pending(name, timeout, transport=transport, deadline=deadline)
+        resumed = resume_pending(
+            name, timeout, transport=transport, deadline=deadline, expected_ask_id=expected_ask_id
+        )
         if resumed is not None:
             return resumed
         return Settlement(still_working(name, "has not finished", transport=transport), False)
@@ -2055,13 +2108,19 @@ def finish(
     deadline: float | None = None,
     turn: TurnResult | None = None,
     in_finish: bool = False,
+    expected_ask_id: str | None = None,
 ) -> str:
     directory = environment.run_dir()
     verify.raise_if_cancelled()
     effective_deadline = time.monotonic() + timeout / 1000.0 if deadline is None else deadline
     if in_finish:
         return settle_ask(
-            name, timeout, transport=transport, deadline=effective_deadline, turn=turn
+            name,
+            timeout,
+            transport=transport,
+            deadline=effective_deadline,
+            turn=turn,
+            expected_ask_id=expected_ask_id,
         ).output
     with settle_lock(directory, name):
         verify.raise_if_cancelled()
@@ -2070,7 +2129,12 @@ def finish(
         held_token = _SETTLE_HELD.set(True)
         try:
             result = settle_ask(
-                name, timeout, transport=transport, deadline=effective_deadline, turn=turn
+                name,
+                timeout,
+                transport=transport,
+                deadline=effective_deadline,
+                turn=turn,
+                expected_ask_id=expected_ask_id,
             )
         finally:
             _SETTLE_HELD.reset(held_token)

@@ -244,11 +244,24 @@ def wait_one(
             raise SystemExit(stop["code"])
         if name not in ready:
             if state.exists(name, "ask-end"):
-                return finish(name, timeout, transport=transport, deadline=deadline)
+                return finish(
+                    name,
+                    timeout,
+                    transport=transport,
+                    deadline=deadline,
+                    expected_ask_id=expected_ask_id,
+                )
             record_wait_timeout(name, expected_ask_id)
             return still_working(name, "", transport=transport)
         turn = ready[name]
-        return finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+        return finish(
+            name,
+            timeout,
+            transport=transport,
+            deadline=deadline,
+            turn=turn,
+            expected_ask_id=expected_ask_id,
+        )
     finally:
         verify.end_cancellation()
         _restore_handlers(previous)
@@ -275,7 +288,14 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
         verify.raise_if_cancelled()
         settled_names.append(name)
         try:
-            settled = finish(name, timeout, transport=transport, deadline=deadline, turn=turn)
+            settled = finish(
+                name,
+                timeout,
+                transport=transport,
+                deadline=deadline,
+                turn=turn,
+                expected_ask_id=expected_ask_ids[name],
+            )
         except HdError as error:
             errors[name] = str(error)
             return
@@ -311,7 +331,13 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
                 pending.remove(name)
                 settled_names.append(name)
                 try:
-                    outputs[name] = finish(name, timeout, transport=transport, deadline=deadline)
+                    outputs[name] = finish(
+                        name,
+                        timeout,
+                        transport=transport,
+                        deadline=deadline,
+                        expected_ask_id=expected_ask_ids[name],
+                    )
                 except Exception as error:
                     errors[name] = str(error)
                 continue
@@ -348,7 +374,13 @@ def cmd_wait(arguments: Sequence[str], transport: WorkerTransport) -> str:
             if state.exists(name, "ask-end"):
                 settled_names.append(name)
                 try:
-                    outputs[name] = finish(name, timeout, transport=transport, deadline=deadline)
+                    outputs[name] = finish(
+                        name,
+                        timeout,
+                        transport=transport,
+                        deadline=deadline,
+                        expected_ask_id=expected_ask_ids[name],
+                    )
                 except Exception as error:
                     errors[name] = str(error)
                 continue

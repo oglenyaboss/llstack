@@ -263,11 +263,15 @@ def read_claims(name: str) -> str:
 
 
 def read_mark(name: str) -> tuple[str, int] | None:
-    lines = read_lines(name, "mark")
-    if len(lines) != 2:
+    mark = reply.read_mark_file(path(name, "mark"))
+    if mark is None:
         return None
-    offset = _int(lines[1])
-    return (lines[0], offset) if offset is not None else None
+    lines = read_lines(name, "mark")
+    if len(lines) == 2 and _int(lines[1]) is not None:
+        return mark
+    if len(lines) == 1 and reply.LEGACY_MARK.fullmatch(lines[0]):
+        return mark
+    return None
 
 
 def brief_validated(name: str) -> bool:
@@ -425,6 +429,19 @@ def increment_blocked_ui_count(name: str, turn_key: str) -> int:
     return add_counter(name, "blocked-ui-count", 1)
 
 
+def _counted_turns(name: str) -> list[str]:
+    try:
+        parsed: Any = json.loads(read(name, "counted-turns") or "[]")
+    except json.JSONDecodeError:
+        parsed = []
+    if isinstance(parsed, list):
+        keys = [str(item) for item in parsed if isinstance(item, str)]
+        if keys:
+            return keys
+    legacy = read(name, "counted-turn").strip()
+    return [legacy] if legacy and exists(name, "counted-turn") else []
+
+
 def add_turn_counters(
     name: str,
     turn_key: str,
@@ -434,12 +451,15 @@ def add_turn_counters(
     compaction_errors: int = 0,
     auto_retries: int = 0,
 ) -> bool:
-    if read(name, "counted-turn").strip() == turn_key and exists(name, "counted-turn"):
+    counted = _counted_turns(name)
+    if turn_key in counted:
         return False
     add_counter(name, "compaction-starts", compaction_starts)
     add_counter(name, "compaction-ends", compaction_ends)
     add_counter(name, "compaction-errors", compaction_errors)
     add_counter(name, "auto-retries", auto_retries)
+    counted.append(turn_key)
+    write_raw(name, "counted-turns", json.dumps(counted, separators=(",", ":")) + "\n")
     write(name, "counted-turn", turn_key)
     return True
 
@@ -473,7 +493,10 @@ def read_gate_timings(name: str) -> dict[str, int | None]:
 
 def set_gate_timing(name: str, key: str, seconds: int) -> None:
     timings = read_gate_timings(name)
-    timings[key] = max(0, seconds)
+    value = max(0, seconds)
+    if key == "check_s" and exists(name, "check-timed-out"):
+        value += timings[key] or 0
+    timings[key] = value
     write_raw(name, "gate-timings", json.dumps(timings, separators=(",", ":")) + "\n")
 
 
@@ -540,6 +563,7 @@ TELEMETRY_SUFFIXES = (
     "compaction-errors",
     "auto-retries",
     "counted-turn",
+    "counted-turns",
     "ask-retried",
     "autofix-history",
     "gate-timings",
@@ -745,7 +769,7 @@ def _json_lines(target: Path) -> list[dict[str, Any]]:
         text = target.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return records
-    for line in text.splitlines():
+    for line in text.split("\n"):
         if not line.strip():
             continue
         try:
@@ -820,7 +844,8 @@ def _usage_cost(usage: dict[str, Any]) -> float | None:
 
 def _session_lines(session: str) -> list[str]:
     try:
-        return Path(session).read_text(encoding="utf-8", errors="replace").splitlines()
+        with Path(session).open(encoding="utf-8", errors="replace", newline="\n") as handle:
+            return [line.removesuffix("\n") for line in handle]
     except OSError:
         return []
 
@@ -897,17 +922,16 @@ def ask_session_usage(
                 1 for item in content if isinstance(item, dict) and item.get("type") == "toolCall"
             )
         tool_calls += calls
-        if not isinstance(usage, dict):
-            continue
+        usage_dict = usage if isinstance(usage, dict) else {}
         entry_model = message.get("model") or message.get("modelId") or model or ""
         if not first_model and entry_model:
             first_model = str(entry_model)
-        entry_input = _usage_int(usage, "input")
-        entry_output = _usage_int(usage, "output")
-        entry_cache_read = _usage_int(usage, "cacheRead")
-        entry_cache_write = _usage_int(usage, "cacheWrite")
+        entry_input = _usage_int(usage_dict, "input")
+        entry_output = _usage_int(usage_dict, "output")
+        entry_cache_read = _usage_int(usage_dict, "cacheRead")
+        entry_cache_write = _usage_int(usage_dict, "cacheWrite")
         tokens += entry_input + entry_output + entry_cache_read + entry_cache_write
-        entry_cost = _usage_cost(usage)
+        entry_cost = _usage_cost(usage_dict)
         if entry_cost is not None:
             cost_total = entry_cost if cost_total is None else cost_total + entry_cost
         entry_id = record.get("id") or message.get("id") or f"line-{mark_offset + index}"
