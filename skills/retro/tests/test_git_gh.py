@@ -1337,10 +1337,26 @@ def test_clean_merge_branch_deletions_not_counted_twice(tmp_path: Path) -> None:
 
 def test_non_utf8_historical_filename_keeps_cohort(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "nonutf8")
-    _write(repo / os.fsdecode(b"old-\xff"), "a\n")
-    _commit(repo, "old", -50)
-    _write(repo / "valid", "abc\n")
-    _commit(repo, "cohort", 0)
+    old_ts = int((BASE + timedelta(days=-50)).timestamp())
+    cohort_ts = int(BASE.timestamp())
+    stream = (
+        b"commit refs/heads/main\n"
+        + f"committer Test <test@example.invalid> {old_ts} +0000\n".encode()
+        + b"data 3\nold\n"
+        + b"M 100644 inline old-\xff\n"
+        + b"data 2\na\n\n"
+        + b"commit refs/heads/main\n"
+        + f"committer Test <test@example.invalid> {cohort_ts} +0000\n".encode()
+        + b"data 6\ncohort\n"
+        + b"M 100644 inline valid\n"
+        + b"data 4\nabc\n\n"
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "fast-import", "--quiet"],
+        input=stream,
+        check=True,
+        capture_output=True,
+    )
     conn = _db()
     try:
         git_gh.collect_git(conn, [repo], iso_at(0), iso_at(3), as_of=iso_at(20))
