@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import json
@@ -11,16 +12,19 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import hdlib.ask as hd_ask
 import hdlib.brief as brief
 import hdlib.config as hd_config
 import hdlib.env as hd_env
 import hdlib.gates as gates
+import hdlib.gitops as gitops
 import hdlib.journal as journal
+import hdlib.locks as locks
 import hdlib.reply as reply
 import hdlib.state as state
 import hdlib.verify as verify
@@ -1609,6 +1613,205 @@ def test_journal_rejected_empty_overrides_fall_back(
     )
     assert fallback["role"] == "worker"
     assert fallback["project"] == str(tmp_path)
+
+
+@contextlib.contextmanager
+def _held_journal_lock(run_root: Path) -> Iterator[None]:
+    run_root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(run_root / ".journal.flock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _repo_with_feat_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    repo = init_repo(tmp_path)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    commit(repo, "init")
+    worktree = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", "-b", "feat", str(worktree))
+    return repo, worktree
+
+
+def _clear_session_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable in ("HD_SESSION", "HC_TERMINAL_ID", "HERDR_PANE_ID"):
+        monkeypatch.delenv(variable, raising=False)
+
+
+def test_git_common_root_and_branch(tmp_path: Path) -> None:
+    repo, worktree = _repo_with_feat_worktree(tmp_path)
+    assert gitops.git_common_root(worktree) == repo
+    assert gitops.git_branch(worktree) == "feat"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert gitops.git_common_root(plain) is None
+    assert gitops.git_branch(plain) == ""
+    git(worktree, "checkout", "-q", "--detach", "HEAD")
+    assert gitops.git_branch(worktree) == ""
+
+
+def test_journal_rejected_never_opens_review_id(tmp_path: Path) -> None:
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "rv")
+    review_id_path = run_dir / "rv.review-id"
+    review_id_path.write_bytes(b"\xff")
+    opened: list[str] = []
+    active = [True]
+
+    def audit(event: str, args: tuple[Any, ...]) -> None:
+        if active[0] and event == "open" and args and "review-id" in str(args[0]):
+            opened.append(str(args[0]))
+
+    sys.addaudithook(audit)
+    try:
+        event = journal.journal_rejected(
+            "rv", "review_gate", ["bad brief"], run_dir=run_dir, run_root=run_root
+        )
+    finally:
+        active[0] = False
+    assert event["review_id"] == ""
+    assert opened == []
+    assert review_id_path.read_bytes() == b"\xff"
+
+
+def test_file_lock_cancel_after_flock_releases_lock(tmp_path: Path) -> None:
+    lock_file = tmp_path / ".journal.flock"
+    calls = 0
+
+    def check_cancel() -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise SystemExit(130)
+
+    lock = locks.FileLock(lock_file, "busy", 5.0)
+    with pytest.raises(SystemExit) as raised:
+        lock.acquire(check_cancel=check_cancel)
+    assert raised.value.code == 130
+    started = time.monotonic()
+    follow_up = locks.FileLock(lock_file, "busy", 1.0)
+    follow_up.acquire()
+    follow_up.release()
+    assert time.monotonic() - started < 0.5
+
+
+def test_journal_rejected_raises_timeout_under_held_journal_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(locks, "JOURNAL_TIMEOUT_S", 0.2)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    with _held_journal_lock(run_root), pytest.raises(TimeoutError) as raised:
+        journal.journal_rejected("w1", "worker_brief", ["bad"], run_dir=run_dir, run_root=run_root)
+    assert isinstance(raised.value, OSError)
+
+
+def test_log_rejected_preserves_refusal_under_held_journal_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(locks, "JOURNAL_TIMEOUT_S", 0.2)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    with _held_journal_lock(run_root):
+        hd_ask._log_rejected(
+            "w1",
+            "worker_brief",
+            ["bad"],
+            run_dir=run_dir,
+            run_root=run_root,
+            role="worker",
+        )
+    assert "hd: warning: failed to record rejection in journal:" in capsys.readouterr().err
+
+
+def test_journal_ask_warns_and_returns_under_held_journal_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(locks, "JOURNAL_TIMEOUT_S", 0.2)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    with _held_journal_lock(run_root):
+        event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert event["event"] == "ask"
+    assert event["v"] == 2
+    assert "hd: warning: failed to append ask to journal:" in capsys.readouterr().err
+    assert not (run_root / "journal.jsonl").exists()
+
+
+def test_journal_v2_envelope_all_builders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, worktree = _repo_with_feat_worktree(tmp_path)
+    monkeypatch.setenv("HD_HOST", "pc-test")
+    monkeypatch.delenv("HD_SESSION", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.setenv("HC_TERMINAL_ID", "test")
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "sessions" / "hc_test", "rv")
+    (run_dir / "rv.cwd").write_text(f"{worktree}\n", encoding="utf-8")
+    (run_dir / "rv.slot").write_text("worker\n", encoding="utf-8")
+    (run_dir / "rv.thinking").write_text("high\n", encoding="utf-8")
+    (run_dir / "rv.review-id").write_text("r1\n", encoding="utf-8")
+    events = [
+        journal.journal_ask("rv", None, run_dir=run_dir, run_root=run_root),
+        journal.journal_note("rv", "hello", run_dir=run_dir, run_root=run_root),
+        journal.journal_friction("slow gate", run_root=run_root, cwd=worktree),
+        journal.journal_rejected("rv", "worker_brief", ["bad"], run_dir=run_dir, run_root=run_root),
+    ]
+    assert len({event["event_id"] for event in events}) == 4
+    for event in events:
+        assert event["v"] == 2
+        assert len(event["event_id"]) == 32
+        assert all(char in "0123456789abcdef" for char in event["event_id"])
+        assert event["host"] == "pc-test"
+        assert event["lead_session"] == "hc_test"
+        assert event["repo_root"] == str(repo)
+        assert event["branch"] == "feat"
+    for event in events[:2]:
+        assert event["harness"] == "pi_rpc"
+        assert event["slot"] == "worker"
+        assert event["thinking"] == "high"
+        assert event["review_id"] == "r1"
+    assert events[2]["event"] == "friction"
+    assert events[3]["review_id"] == ""
+    assert events[3]["harness"] == "pi_rpc"
+    assert (run_dir / "rv.review-id").read_text(encoding="utf-8").strip() == "r1"
+    lines = [
+        json.loads(line)
+        for line in (run_root / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert lines == events
+
+
+def test_journal_lead_session_empty_for_non_sessions_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_session_env(monkeypatch)
+    run_root = tmp_path / "root"
+    run_dir = _journal_state(run_root / "p0", "w1")
+    event = journal.journal_ask("w1", None, run_dir=run_dir, run_root=run_root)
+    assert event["lead_session"] == ""
+
+
+def test_journal_friction_trap_non_sessions_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_session_env(monkeypatch)
+    run_root = tmp_path / "root"
+    run_root.mkdir(parents=True)
+    event = journal.journal_friction("x", run_root=run_root, cwd=tmp_path)
+    assert event["event"] == "friction"
+    assert event["lead_session"] == ""
+    assert "name" not in event
+    assert "kind" not in event
+    raw = (run_root / "journal.jsonl").read_text(encoding="utf-8")
+    assert '"event": ' not in raw
+    assert json.loads(raw.splitlines()[-1]) == event
 
 
 def test_journal_ask_strips_status_whitespace(tmp_path: Path) -> None:

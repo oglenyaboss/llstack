@@ -29,7 +29,7 @@ USAGE = (
             "hd stop <name>",
             "hd resume <name> [--cwd DIR] [--model M] [--thinking T]",
             "hd note <name> <text>",
-            "hd friction <text>",
+            "hd friction <text> [--agent NAME] [--kind KIND]",
             "hd wt create <name> [--base REF] [--branch BRANCH] [--path DIR] [--no-setup]",
             "hd wt setup <name>",
             "hd wt ls",
@@ -110,6 +110,47 @@ def _peek(arguments: Sequence[str], *, transport: WorkerTransport) -> str:
             usage()
         lines = int(arguments[1])
     return inspector.cmd_peek(arguments[0], lines, transport=transport)
+
+
+def _note(arguments: Sequence[str]) -> tuple[str, str]:
+    if len(arguments) != 2 or not arguments[0].strip() or not arguments[1].strip():
+        usage()
+    return arguments[0], arguments[1]
+
+
+def _friction(arguments: Sequence[str]) -> tuple[str, str | None, str | None]:
+    positional: list[str] = []
+    agent: str | None = None
+    kind: str | None = None
+    seen: set[str] = set()
+    end_of_options = False
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if not end_of_options and argument == "--":
+            end_of_options = True
+            index += 1
+            continue
+        if not end_of_options and argument in ("--agent", "--kind"):
+            if argument in seen or index + 1 >= len(arguments):
+                usage()
+            value = arguments[index + 1]
+            if not value.strip() or value.startswith("--"):
+                usage()
+            seen.add(argument)
+            if argument == "--agent":
+                agent = value
+            else:
+                kind = value
+            index += 2
+            continue
+        if not end_of_options and argument.startswith("-") and argument != "-":
+            usage()
+        positional.append(argument)
+        index += 1
+    if len(positional) != 1 or not positional[0].strip():
+        usage()
+    return positional[0], agent, kind
 
 
 def _validate(arguments: Sequence[str]) -> None:
@@ -195,13 +236,11 @@ def dispatch(
     if command == "resume":
         return _resume(arguments, transport=transport)
     if command == "note":
-        if len(arguments) < 2 or not arguments[0] or not arguments[1]:
-            usage()
-        return inspector.cmd_note(arguments[0], arguments[1])
+        name, text = _note(arguments)
+        return inspector.cmd_note(name, text)
     if command == "friction":
-        if len(arguments) != 1 or not arguments[0].strip():
-            usage()
-        return inspector.cmd_friction(arguments[0])
+        text, agent, kind = _friction(arguments)
+        return inspector.cmd_friction(text, agent=agent, kind=kind)
     usage()
 
 
@@ -226,6 +265,10 @@ def main(
             if wait is None:
                 wait = wait_module.cmd_wait
         active_transport = RpcTransport() if transport is None else transport
+        if arguments[:1] == ["note"]:
+            _note(arguments[1:])
+        elif arguments[:1] == ["friction"]:
+            _friction(arguments[1:])
         if arguments and arguments[0] == "wt":
             if len(arguments) > 1 and arguments[1] in ("create", "setup", "rm", "ls"):
                 hd_env.session_dir_name()

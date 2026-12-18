@@ -44,6 +44,26 @@ def tree_root(directory: str | Path) -> Path:
     return Path(directory) if top is None else top
 
 
+def git_common_root(directory: str | Path) -> Path | None:
+    completed = _git(None, directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if completed.returncode != 0:
+        return None
+    raw = completed.stdout.strip()
+    if not raw:
+        return git_toplevel(directory)
+    common = Path(raw)
+    if common.name == ".git":
+        return common.parent
+    return git_toplevel(directory)
+
+
+def git_branch(directory: str | Path) -> str:
+    completed = _git(None, directory, "symbolic-ref", "--short", "HEAD")
+    if completed.returncode != 0:
+        return ""
+    return completed.stdout.strip()
+
+
 def _index_path(directory: str | Path) -> Path | None:
     completed = _git(None, directory, "rev-parse", "--path-format=absolute", "--git-path", "index")
     if completed.returncode != 0:
