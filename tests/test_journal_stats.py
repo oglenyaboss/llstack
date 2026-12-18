@@ -292,6 +292,111 @@ def test_missing_markers_exits_2_without_changing_readme(
     assert capsys.readouterr().err != ""
 
 
+V2_FIXTURE_LINES = [
+    json.dumps(
+        {
+            "event": "ask",
+            "v": 2,
+            "ts": "2026-11-09T10:00:00+05:00",
+            "role": "scout",
+            "model": "gpt-6.3-astra",
+            "status": "STATUS: done",
+            "final_outcome": "ok",
+        }
+    ),
+    json.dumps(
+        {
+            "event": "ask",
+            "v": 2,
+            "ts": "2026-11-10T10:00:00+05:00",
+            "role": "researcher",
+            "model": "claude-sonnet",
+            "status": "STATUS: done",
+            "final_outcome": "ok",
+        }
+    ),
+    json.dumps(
+        {
+            "event": "ask",
+            "v": 2,
+            "ts": "2026-11-11T10:00:00+05:00",
+            "role": "worker",
+            "model": "cheap/fast-1",
+            "status": "STATUS: done",
+            "final_outcome": "ok",
+            "tokens": {"input": 100, "output": 20},
+            "cost_usd": 0.001,
+            "autofix_history": [{"cause": "check"}],
+            "gate_timings": {"check": 1.2},
+        }
+    ),
+    json.dumps(
+        {
+            "event": "ask",
+            "v": 2,
+            "ts": "2026-11-12T10:00:00+05:00",
+            "role": "worker",
+            "model": "cheap/fast-1",
+            "status": "STATUS: provider_error",
+            "final_outcome": "provider_error",
+            "tokens": {"input": 10},
+            "cost_usd": 0.0,
+        }
+    ),
+    json.dumps(
+        {
+            "event": "friction",
+            "v": 2,
+            "ts": "2026-11-13T10:00:00+05:00",
+            "name": "w1",
+            "kind": "gate",
+            "text": "slow gate",
+        }
+    ),
+]
+
+
+def test_v2_fixture_strong_other_and_no_skipped_lines(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    records = [json.loads(line) for line in V2_FIXTURE_LINES]
+    stats = MOD.summarize(records)
+    assert stats.asks == 4
+    assert stats.strong_other == 2
+    assert stats.cheap == 2
+    assert (
+        stats.cheap
+        + stats.strong_workers
+        + stats.strong_reviewers
+        + stats.strong_advisors
+        + stats.strong_designers
+        + stats.strong_ui_critics
+        + stats.strong_other
+        == 4
+    )
+    assert "2 other tasks" in MOD.render(stats)
+    journal = tmp_path / "journal.jsonl"
+    journal.write_text("\n".join(V2_FIXTURE_LINES) + "\n", encoding="utf-8")
+    rc = MOD.main(["--journal", str(journal)])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "2 other tasks" in captured.out
+    assert "skipped" not in captured.err
+
+
+def test_strong_sidekick_and_other_roles_count_as_strong_other() -> None:
+    records = [
+        {"event": "ask", "role": "sidekick", "model": "gpt-6.3-astra"},
+        {"event": "ask", "role": "other", "model": "claude-sonnet"},
+        {"event": "ask", "role": "mystery-role", "model": "opus-1"},
+    ]
+    stats = MOD.summarize(records)
+    assert stats.asks == 3
+    assert stats.strong_other == 3
+    assert stats.cheap == 0
+    assert "3 other tasks" in MOD.render(stats)
+
+
 def test_invalid_json_line_skipped_and_reported(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

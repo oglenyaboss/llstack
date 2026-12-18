@@ -7,7 +7,7 @@ You are installing llstack for the user you are talking to. Each step ends with 
 Collect, read-only:
 
 - OS: `uname -s`.
-- Tools: `bash --version` (the `bash` on PATH; used for each brief's `Check:`, `red`, and Scope matching), `python3 --version` (3.9+), `git --version` (2.31+), `jq --version` (optional, only for `retro`), `node --version`, and `gh auth status` (no other `gh` calls).
+- Tools: `bash --version` (the `bash` on PATH; used for each brief's `Check:`, `red`, and Scope matching), `python3 --version` (3.9+), `git --version` (2.31+), `jq --version` (optional, only for targeted `retro`; systemic `/retro --week` uses `python3` 3.9+ and `git` above, plus optional `ssh`/`gh`), `node --version`, and `gh auth status` (no other `gh` calls).
 - Harnesses: which of `pi`, `claude`, `codex` are on PATH. Config directories: pi `${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}`, Claude Code `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` plus every other `$HOME/.claude*` directory with a `settings.json` (each is a profile), Codex `~/.codex`. For each, note which of `skills/`, `extensions/`, `settings.json`, `CLAUDE.md` or `AGENTS.md` are symlinks and where they point.
 - Skill directories: `~/.agents/skills` (pi and Codex both read it), each Claude Code `<config dir>/skills`, and the older `<pi dir>/skills` and `~/.codex/skills`. List the skills in each and where each one points.
 - Herdr: `herdr --version`, `herdr integration status`, and whether this session runs inside Herdr 1 (`HERDR_ENV=1`), Herdr 2 (`HC_TERMINAL_ID`), or carries an explicit `HD_SESSION`.
@@ -25,7 +25,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, `python3` 3.9+ |
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
-| `retro` skill | conducts session retrospectives, tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl` | jq |
+| `retro` skill | targeted session retrospectives (tracks past `applied`/`rejected`/`open` outcomes in `${XDG_DATA_HOME:-$HOME/.local/share}/llstack/retro-log.jsonl`), plus systemic `/retro --week` over collected telemetry | targeted: jq; systemic: `python3` 3.9+, `git`, optional `ssh`/`gh` |
 | `herdr-delegate` skill | the lead briefs and verifies, workers run as headless `pi --mode rpc` workers, `hd` runs each worker brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash` (for each worker brief's `Check:`, `red`, and Scope matching), `git` 2.31+, and the pi executor configured with a provider. |
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |

@@ -65,6 +65,7 @@ class Stats:
     ui_critics: int = 0
     strong_designers: int = 0
     strong_ui_critics: int = 0
+    strong_other: int = 0
     autofixed_by_role: Counter[str] = field(default_factory=Counter)
     decisions_by_role: Counter[str] = field(default_factory=Counter)
     autofix_causes: Counter[str] = field(default_factory=Counter)
@@ -159,6 +160,7 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
     ui_critics = 0
     strong_designers = 0
     strong_ui_critics = 0
+    strong_other = 0
     autofixed_by_role: Counter[str] = Counter()
     decisions_by_role: Counter[str] = Counter()
     autofix_causes: Counter[str] = Counter()
@@ -198,6 +200,8 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
                 strong_designers += 1
             elif role == "ui-critic":
                 strong_ui_critics += 1
+            else:
+                strong_other += 1
         else:
             cheap += 1
 
@@ -251,6 +255,7 @@ def summarize(records: list[dict[str, Any]]) -> Stats:
         ui_critics=ui_critics,
         strong_designers=strong_designers,
         strong_ui_critics=strong_ui_critics,
+        strong_other=strong_other,
         autofixed_by_role=autofixed_by_role,
         decisions_by_role=decisions_by_role,
         autofix_causes=autofix_causes,
@@ -280,8 +285,11 @@ def render(stats: Stats) -> str:
             f"and {stats.strong_ui_critics} ui-critic consults"
         )
     strong_line = (
-        f"- **{cheap_pct}%** ran on cheap models. Strong models ran the rest, including {strong}."
+        f"- **{cheap_pct}%** ran on cheap models. Strong models ran the rest, including {strong}"
     )
+    if stats.strong_other > 0:
+        strong_line += f", {stats.strong_other} other tasks"
+    strong_line += "."
     roles_order = [*KNOWN_ROLES, "other"]
     autofix_line = (
         f"- Tasks sent back at least once: **{stats.autofixed}** of {stats.autofix_total} "
