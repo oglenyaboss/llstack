@@ -296,7 +296,32 @@ def test_connect_db_memory_and_idempotent_init() -> None:
     [
         ("git@github.com:org/repo.git", "org/repo"),
         ("https://github.com/org/repo.git", "org/repo"),
+        ("git@g:org/priv.git", "org/priv"),
+        ("git@intranet:priv", "priv"),
+        ("gh:org/priv.git", "org/priv"),
     ],
 )
 def test_normalize_repo_key_acceptance(value: str, expected: str) -> None:
     assert schema.normalize_repo_key(value) == expected
+
+
+def test_redact_obj_plural_secret_tokens_and_linear_runtime() -> None:
+    import time
+
+    redacted = schema.redact_obj(
+        {
+            "access_tokens": "canaryA",
+            "refresh_tokens": ["canaryB"],
+            "input_tokens": 123,
+            "cache_read_tokens": 456,
+        }
+    )
+    assert redacted == {
+        "access_tokens": "[REDACTED]",
+        "refresh_tokens": ["[REDACTED]"],
+        "input_tokens": 123,
+        "cache_read_tokens": 456,
+    }
+    started = time.monotonic()
+    assert schema.redact_text("A" * 16384) == "A" * 16384
+    assert time.monotonic() - started < 0.2

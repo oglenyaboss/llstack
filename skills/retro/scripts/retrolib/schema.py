@@ -19,8 +19,9 @@ SOURCE_PRECEDENCE: dict[str, int] = {
 }
 
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)([A-Za-z0-9_-]*?(?:authorization|proxy-authorization|x-api-key|api[-_]?key|access[-_]?token|"
-    r"refresh[-_]?token|id[-_]?token|client[-_]?secret|secret|password|token))\b"
+    r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:authorization|proxy-authorization|x-api-key|"
+    r"api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|secret|"
+    r"password|token))\b"
     r"[\"']?(\s*[:=]\s*)(?!\[REDACTED\])(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\]\n]+)"
 )
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+")
@@ -30,6 +31,22 @@ _API_TOKEN = re.compile(
 )
 _URL_CREDENTIALS = re.compile(r"://(?!\[REDACTED\]@)[^/\s@]+@")
 _SCP_REMOTE = re.compile(r"^(?:(?P<user>[^@/]+)@)?(?P<host>[^:/]+):(?P<path>.+)$")
+_TOKEN_METRIC_KEYS = frozenset(
+    {
+        "tokens",
+        "tokensjson",
+        "tokencount",
+        "totaltokens",
+        "inputtokens",
+        "outputtokens",
+        "cachereadtokens",
+        "cachewritetokens",
+        "prompttokens",
+        "completiontokens",
+        "reasoningtokens",
+        "cachedtokens",
+    }
+)
 _SENSITIVE_KEY_PHRASES = (
     "authorization",
     "apikey",
@@ -255,10 +272,14 @@ def init_db(conn: sqlite3.Connection) -> sqlite3.Connection:
     return conn
 
 
-def _is_scp_remote(host: str, path: str) -> bool:
-    if len(host) <= 1 or "/" in host or any(char.isspace() for char in host):
+def _is_scp_remote(user: str | None, host: str, path: str) -> bool:
+    if not host or "/" in host or any(char.isspace() for char in host):
         return False
     if not path or any(char.isspace() for char in path):
+        return False
+    if user is not None:
+        return True
+    if len(host) <= 1:
         return False
     return "/" in path or path.endswith(".git")
 
@@ -276,7 +297,9 @@ def normalize_repo_key(remote_url_or_path: str) -> str:
         remote_path = urlparse(value).path
     else:
         match = _SCP_REMOTE.match(value)
-        if match is not None and _is_scp_remote(match.group("host"), match.group("path")):
+        if match is not None and _is_scp_remote(
+            match.group("user"), match.group("host"), match.group("path")
+        ):
             remote_path = match.group("path")
     path_value = remote_path if remote_path is not None else value
     path_value = _strip_git_suffix(path_value.rstrip("/"))
@@ -320,7 +343,7 @@ def redact_text(text: str) -> str:
 
 def _is_sensitive_key(key: str) -> bool:
     compact = re.sub(r"[^a-z0-9]", "", key.lower())
-    if compact in ("tokens", "tokensjson", "tokencount") or compact.endswith("tokens"):
+    if compact in _TOKEN_METRIC_KEYS:
         return False
     return any(phrase in compact for phrase in _SENSITIVE_KEY_PHRASES)
 
