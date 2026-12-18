@@ -25,7 +25,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, `python3` 3.9+ |
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
 | `unslop` skill | edits outward-facing prose to remove AI patterns and vague jargon | nothing |
-| `retro` skill | targeted session retrospectives (tracks past `applied`/`rejected`/`open` outcomes in `~/.local/share/llstack/retro-log.jsonl`), plus systemic `/retro --week` over collected telemetry | targeted: jq; systemic: `python3` 3.9+, `git`, optional `ssh`/`gh` |
+| `retro` skill | targeted session retrospectives (tracks past `applied`/`rejected`/`open` outcomes in `${XDG_DATA_HOME:-$HOME/.local/share}/llstack/retro-log.jsonl`), plus systemic `/retro --week` over collected telemetry | targeted: jq; systemic: `python3` 3.9+, `git`, optional `ssh`/`gh` |
 | `herdr-delegate` skill | the lead briefs and verifies, workers run as headless `pi --mode rpc` workers, `hd` runs each worker brief's Check and lists files outside its Scope | the `brief` skill (and `pr-risk` for reviews), Herdr, `python3` 3.9+, `bash` (for each worker brief's `Check:`, `red`, and Scope matching), `git` 2.31+, and the pi executor configured with a provider. |
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |

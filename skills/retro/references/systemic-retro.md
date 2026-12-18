@@ -12,8 +12,9 @@ python3 <skill-dir>/scripts/collect.py report --since <window> --compare-prev --
 ```
 
 - `--compare-prev` on **sync** is not optional: it widens the collected lookback to the previous window of the same length. Without it, a fresh database holds only the current window and there is nothing to compare against.
+- If you override the database path instead of using the default `${XDG_STATE_HOME:-$HOME/.local/state}/llstack/retro.db`, pass the same `--db <path>` to both `sync` and `report` (`report` does not read `db_path` from `retro.json`).
 - Sync loads local sources plus any configured SSH remotes, then git/GitHub outcomes. Report reads the store and loads both the current window, the previous window, and the prior `retro-log.jsonl` history — including on a fresh DB, where the retro log is the only prior-week record.
-- `--packet-out <packet-path>` writes the redacted packet: bounded excerpts with credentials stripped, carrying `evidence_ids` you cite in step 2. Keep the packet outside every target repo.
+- `--packet-out <packet-path>` writes the redacted packet: bounded excerpts with credentials stripped, carrying concrete record IDs you cite in step 2. Keep the packet outside every target repo.
 
 ## 2. Reconstruct findings from the packet
 
@@ -21,7 +22,7 @@ Work from the packet, not from memory of the sessions.
 
 - **Multi-repo:** fan out parallel read-only scouts, one per repo, each scoped to that repo's packet slice. Merge their findings; do not let a scout edit anything.
 - **Evaluator:** prefer a separate evaluator model, different from the dominant executor model in the window, to judge the packet. The model that made the decisions should not grade them.
-- **Evidence rule:** every finding cites concrete packet `evidence_ids`. A claim with no evidence id is marked `unknown` — stated as unknown, never smoothed into a plausible story.
+- **Evidence rule:** every finding cites concrete packet record IDs by record type (`evidence_ids` on rework items, `pr_id` / `hd_event_ids` / `lead_session_ids` on tasks, `event_id` / `ask_id` on anomalies and notes/friction, `turn_id` on lead-turn excerpts, `review_key` on reviews, `entry_key` on retro-log entries). A claim with no concrete packet ID is marked `unknown` — stated as unknown, never smoothed into a plausible story.
 
 Look for, in this order:
 
@@ -46,7 +47,7 @@ After explicit owner approval, apply exactly the approved edits, verify them wit
 {"date":"YYYY-MM-DDTHH:MM+ZZZZ","repo":"<repo>","models":["<model>"],"sessions":[],"findings":[{"what":"...","reason":"..."}],"applied":[{"what":"...","ref":"<commit|PR|path>"}],"rejected":[{"what":"...","reason":"..."}],"open":[{"what":"...","reason":"..."}],"baseline_metrics":{"<metric>":0}}
 ```
 
-Record every model that produced findings or applied edits in `models`. `baseline_metrics` is optional provenance: copy the headline metrics from this week's report (asks, Keep Rate, cost) so next week's `--compare-prev` has a recorded baseline even if the store is rebuilt. The log stays append-only; the weekly report is the only file overwritten.
+Record every model that produced findings or applied edits in `models`. `baseline_metrics` is optional human/audit provenance (e.g., headline asks, Keep Rate, cost for that week); `collect.py report --compare-prev` computes numeric deltas from store telemetry (reporting `missing` / `null` deltas when prior telemetry is absent) and extracts prior `applied` items from `retro-log.jsonl` rather than falling back to `baseline_metrics`. The log stays append-only; the weekly report is the only file overwritten.
 
 ## 5. Portable setup
 
@@ -55,7 +56,6 @@ Record every model that produced findings or applied edits in `models`. `baselin
 ```json
 {
   "host": "<host-name>",
-  "db_path": "~/.local/state/llstack/retro.db",
   "repo_roots": ["~/checkouts"],
   "include_repos": [],
   "exclude_repos": [],
@@ -74,7 +74,7 @@ Record every model that produced findings or applied edits in `models`. `baselin
 }
 ```
 
-- `db_path`: optional override; when omitted, `collect.py` defaults to `${XDG_STATE_HOME:-~/.local/state}/llstack/retro.db`. Values in `retro.json` expand `~`, not shell variables.
+- `db_path`: omit to use the default `${XDG_STATE_HOME:-~/.local/state}/llstack/retro.db` shared by `sync` and `report`. If you set a custom DB path, pass the same `--db <path>` flag to both `sync` and `report`. Values in `retro.json` expand `~`, not shell variables.
 - `repo_roots`: directories scanned for local git checkouts. `include_repos` / `exclude_repos`: repo keys (`org/repo`, or a bare local name) to keep or drop; empty lists mean no filtering.
 - `paths`: per-source locations. Any of `hd_cache`, `pi_sessions`, `agy_dir`, `codex_dir`, `opencode_db`, `retro_log` may be overridden; unset ones use XDG / harness defaults (`XDG_CACHE_HOME`, `XDG_DATA_HOME`, etc.).
 - `remotes`: SSH hosts to sync from. `collector_cmd` is the command run on the remote host (it must print the same export bundle `collect.py export` produces); point it at wherever the skill is linked on that host.
