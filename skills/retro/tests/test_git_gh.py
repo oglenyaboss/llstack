@@ -1493,3 +1493,130 @@ def test_rework_episode_not_duplicated_across_window_boundary() -> None:
         assert episode_ts(0, 5) == [iso_at(1)]
     finally:
         conn.close()
+
+
+def test_collect_github_pr_list_omits_commits_and_enriches_in_window_only() -> None:
+    pr_list_argv: list[list[str]] = []
+    pr_view_argv: list[list[str]] = []
+    in_window = {
+        "number": 10,
+        "title": "Add app",
+        "state": "MERGED",
+        "author": {"login": "dev"},
+        "headRefName": "feat/app",
+        "baseRefName": "main",
+        "mergeCommit": {"oid": "merge10"},
+        "files": [{"path": "src/app.py"}],
+        "closingIssuesReferences": [{"number": 5}],
+        "labels": [],
+        "reviews": [],
+        "createdAt": iso_at(1),
+        "mergedAt": iso_at(2),
+        "closedAt": iso_at(2),
+        "updatedAt": iso_at(2),
+        "url": "https://example.invalid/pr/10",
+    }
+    out_window = {
+        **in_window,
+        "number": 11,
+        "mergeCommit": None,
+        "createdAt": iso_at(-10),
+        "mergedAt": None,
+        "closedAt": iso_at(-9),
+        "updatedAt": iso_at(-9),
+        "url": "https://example.invalid/pr/11",
+    }
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "view" in argv:
+            pr_view_argv.append(list(argv))
+            return _completed(json.dumps({"commits": [{"oid": "c10"}]}))
+        if "pr" in argv and "list" in argv:
+            pr_list_argv.append(list(argv))
+            return _completed(json.dumps([in_window, out_window]))
+        if "issue" in argv and "list" in argv:
+            return _completed("[]")
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(10), runner=fake)
+        assert pr_list_argv
+        list_json = pr_list_argv[0][pr_list_argv[0].index("--json") + 1]
+        assert "commits" not in list_json.split(",")
+        assert len(pr_view_argv) == 1
+        assert pr_view_argv[0][3] == "10"
+        view_json = pr_view_argv[0][pr_view_argv[0].index("--json") + 1]
+        assert "commits" in view_json.split(",")
+        row = conn.execute("SELECT commit_shas_json FROM gh_prs WHERE number = 10").fetchone()
+        assert row is not None
+        assert json.loads(row[0]) == ["c10"]
+    finally:
+        conn.close()
+
+
+def test_collect_github_pr_list_failure_still_fetches_issues() -> None:
+    seen: list[list[str]] = []
+    issues = [
+        {
+            "number": 12,
+            "title": "Bug",
+            "state": "OPEN",
+            "author": {"login": "dev"},
+            "labels": [{"name": "bug"}],
+            "createdAt": iso_at(1),
+            "updatedAt": iso_at(2),
+            "closedAt": None,
+            "url": "https://example.invalid/issues/12",
+        }
+    ]
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        seen.append(list(argv))
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "list" in argv:
+            return _completed("", returncode=1, stderr="pr list unavailable")
+        if "issue" in argv and "list" in argv:
+            return _completed(json.dumps(issues))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(10), runner=fake)
+        assert any("issue" in argv and "list" in argv for argv in seen)
+        row = conn.execute("SELECT number FROM gh_issues WHERE number = 12").fetchone()
+        assert row is not None
+    finally:
+        conn.close()
+
+
+def test_graphql_pull_requests_uses_limit_50_and_closing_first_20() -> None:
+    seen: list[list[str]] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        seen.append(list(argv))
+        return _completed(
+            json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "nodes": [],
+                                "pageInfo": {"hasNextPage": False, "endCursor": ""},
+                            }
+                        }
+                    }
+                }
+            )
+        )
+
+    items, complete, error = git_gh._graphql_items(fake, "org/repo", "pullRequests")
+    assert complete
+    assert error == ""
+    assert items == []
+    assert seen
+    assert "limit=50" in seen[0]
+    assert "closingIssuesReferences(first: 20)" in " ".join(seen[0])

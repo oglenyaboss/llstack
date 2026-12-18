@@ -325,3 +325,18 @@ def test_redact_obj_plural_secret_tokens_and_linear_runtime() -> None:
     started = time.monotonic()
     assert schema.redact_text("A" * 16384) == "A" * 16384
     assert time.monotonic() - started < 0.2
+
+
+def test_redact_session_key_assignments() -> None:
+    redacted = schema.redact_text(
+        'export BW_SESSION="fakeValue1234567890" $env:BW_SESSION="fakeValue1234567890" '
+        "session_key=abc123456"
+    )
+    assert "fakeValue1234567890" not in redacted
+    assert "abc123456" not in redacted
+    assert redacted.count("[REDACTED]") == 3
+    assert "session_token=zzz999888" not in schema.redact_text("session_token=zzz999888")
+    assert schema.redact_text("session_id=abc") == "session_id=abc"
+    assert schema.redact_obj({"bw_session": "abc"}) == {"bw_session": "[REDACTED]"}
+    assert schema.redact_obj({"session_key": "abc"}) == {"session_key": "[REDACTED]"}
+    assert schema.redact_obj({"session_id": "keep"}) == {"session_id": "keep"}

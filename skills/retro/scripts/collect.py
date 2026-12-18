@@ -190,12 +190,16 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         remote_results: list[dict[str, Any]] = []
         for remote in _remotes_for_sync(cfg, list(args.remote or [])):
             try:
+                remote_timeout_kwargs: dict[str, float] = {}
+                if getattr(args, "remote_timeout", None) is not None:
+                    remote_timeout_kwargs["timeout"] = float(args.remote_timeout)
                 result = sync.sync_remote(
                     store,
                     remote,
                     since_dt,
                     lookback_since=lookback_dt,
                     config=cfg,
+                    **remote_timeout_kwargs,
                 )
                 remote_results.append(dict(result))
             except Exception as error:  # noqa: BLE001 - remote failure stays offline
@@ -370,6 +374,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--until", default=None)
     sync_parser.add_argument("--compare-prev", action="store_true")
     sync_parser.add_argument("--remote", action="append", default=[])
+    sync_parser.add_argument("--remote-timeout", type=float, default=None)
     sync_parser.add_argument("--config", default=None)
     sync_parser.add_argument("--db", default=None)
     sync_parser.add_argument("--no-git", action="store_true")

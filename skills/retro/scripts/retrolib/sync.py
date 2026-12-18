@@ -148,6 +148,16 @@ def _read_config_file(path: Path, data: dict[str, Any]) -> None:
         raise ValueError("invalid config json")
 
 
+def _positive_timeout(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
+
+
 def _normalize_remote(raw: Any) -> dict[str, Any]:
     if isinstance(raw, Mapping):
         name = raw.get("name") or raw.get("host") or raw.get("id") or ""
@@ -160,21 +170,29 @@ def _normalize_remote(raw: Any) -> dict[str, Any]:
             or raw.get("cmd")
             or ""
         )
-        return {
+        normalized: dict[str, Any] = {
             "name": str(name),
             "ssh": str(ssh),
             "collector_cmd": str(collector),
         }
+        timeout_value = _positive_timeout(raw.get("timeout"))
+        if timeout_value is not None:
+            normalized["timeout"] = timeout_value
+        return normalized
     if isinstance(raw, str):
         return {"name": raw, "ssh": raw, "collector_cmd": ""}
     name_attr = getattr(raw, "name", "")
     ssh_attr = getattr(raw, "ssh", "")
     collector_attr = getattr(raw, "collector_cmd", "") or getattr(raw, "collector", "")
-    return {
+    normalized_attr: dict[str, Any] = {
         "name": str(name_attr),
         "ssh": str(ssh_attr),
         "collector_cmd": str(collector_attr),
     }
+    attr_timeout = _positive_timeout(getattr(raw, "timeout", None))
+    if attr_timeout is not None:
+        normalized_attr["timeout"] = attr_timeout
+    return normalized_attr
 
 
 def load_config(
@@ -240,7 +258,7 @@ def load_config(
         "paths": paths,
         "db_path": _expand(db_path_value) if db_path_value is not None else str(default_db_path()),
     }
-    for preserved in ("store", "conn", "connection", "db_conn"):
+    for preserved in ("store", "conn", "connection", "db_conn", "remote_timeout"):
         if preserved in merged:
             config[preserved] = merged[preserved]
     return config
@@ -286,6 +304,7 @@ def normalize_config(config: Any = None, **kwargs: Any) -> dict[str, Any]:
         "exclude_repos",
         "paths",
         "db_path",
+        "remote_timeout",
     ):
         if hasattr(config, key):
             data[key] = getattr(config, key)
@@ -1191,15 +1210,14 @@ def sync_remote(
         config = kwargs.pop("config")
     if "cfg" in kwargs and config is None:
         config = kwargs.pop("cfg")
-    timeout_raw = kwargs.pop("timeout", 30)
-    try:
-        timeout_value = float(timeout_raw)
-    except (TypeError, ValueError):
-        timeout_value = 30.0
+    explicit_timeout = kwargs.pop("timeout", None)
+    remote_timeout_kwarg = kwargs.pop("remote_timeout", None)
 
     cfg = normalize_config(
         config, **{k: v for k, v in kwargs.items() if k in ("include_repos", "exclude_repos")}
     )
+    if remote_timeout_kwarg is not None:
+        cfg["remote_timeout"] = remote_timeout_kwarg
     include: list[str] = list(cfg.get("include_repos") or [])
     exclude: list[str] = list(cfg.get("exclude_repos") or [])
 
@@ -1220,6 +1238,14 @@ def sync_remote(
             resolved_remote = _normalize_remote(remotes_list[0])
     if resolved_remote is None:
         resolved_remote = {"name": "remote", "ssh": "", "collector_cmd": ""}
+    timeout_candidate: Any = explicit_timeout
+    if timeout_candidate is None:
+        timeout_candidate = resolved_remote.get("timeout")
+    if timeout_candidate is None:
+        timeout_candidate = cfg.get("remote_timeout")
+    timeout_value = _positive_timeout(timeout_candidate)
+    if timeout_value is None:
+        timeout_value = 300.0
     remote_name = str(resolved_remote.get("name") or resolved_remote.get("ssh") or "remote")
     ssh_target = str(resolved_remote.get("ssh") or "")
     collector_cmd = str(resolved_remote.get("collector_cmd") or "")

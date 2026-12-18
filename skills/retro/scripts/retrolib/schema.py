@@ -19,9 +19,9 @@ SOURCE_PRECEDENCE: dict[str, int] = {
 }
 
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*?(?:authorization|proxy-authorization|x-api-key|"
+    r"(?i)(?<![A-Za-z0-9_-])((?:\$env:)?[A-Za-z0-9_-]*?(?:authorization|proxy-authorization|x-api-key|"
     r"api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|secret|"
-    r"password|token))\b"
+    r"bw[-_]?session|session[-_]?key|session[-_]?token|password|token))\b"
     r"[\"']?(\s*[:=]\s*)(?!\[REDACTED\])(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\]\n]+)"
 )
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+")
@@ -49,6 +49,9 @@ _TOKEN_METRIC_KEYS = frozenset(
 )
 _SENSITIVE_KEY_PHRASES = (
     "authorization",
+    "bwsession",
+    "sessionkey",
+    "sessiontoken",
     "apikey",
     "accesstoken",
     "refreshtoken",

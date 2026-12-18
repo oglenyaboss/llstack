@@ -1552,3 +1552,63 @@ def test_f18_f19_unicode_line_separator_and_trailer_redaction(tmp_path: Path) ->
         assert rows == [("ok\u2028next",)]
     finally:
         dest.close()
+
+
+def test_sync_remote_timeout_priority(tmp_path: Path) -> None:
+    dest = _open_store(tmp_path, "timeout-dest.db")
+    trailer = json.dumps({"record_type": "bundle_end", "host": "peer-a", "record_count": 0})
+    seen_timeouts: list[float] = []
+
+    def runner(cmd: list[str], timeout: float = 0.0) -> Any:
+        seen_timeouts.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, stdout=trailer + "\n", stderr="")
+
+    base_remote = {
+        "name": "peer-a",
+        "ssh": "peer@example.invalid",
+        "collector_cmd": "collector.py",
+    }
+    try:
+        result = sync.sync_remote(
+            dest, dict(base_remote), "2026-01-01T00:00:00+00:00", runner=runner
+        )
+        assert result["status"] == "ok"
+        assert seen_timeouts[-1] == 300.0
+
+        sync.sync_remote(
+            dest,
+            {**base_remote, "timeout": 120},
+            "2026-01-01T00:00:00+00:00",
+            runner=runner,
+        )
+        assert seen_timeouts[-1] == 120.0
+
+        sync.sync_remote(
+            dest,
+            dict(base_remote),
+            "2026-01-01T00:00:00+00:00",
+            config={"remote_timeout": 60},
+            runner=runner,
+        )
+        assert seen_timeouts[-1] == 60.0
+
+        sync.sync_remote(
+            dest,
+            {**base_remote, "timeout": 120},
+            "2026-01-01T00:00:00+00:00",
+            config={"remote_timeout": 60},
+            runner=runner,
+            timeout=45,
+        )
+        assert seen_timeouts[-1] == 45.0
+
+        sync.sync_remote(
+            dest,
+            dict(base_remote),
+            "2026-01-01T00:00:00+00:00",
+            runner=runner,
+            timeout=-1,
+        )
+        assert seen_timeouts[-1] == 300.0
+    finally:
+        dest.close()

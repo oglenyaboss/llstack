@@ -1698,3 +1698,108 @@ def test_r2_usage_fallback_scoped_by_host() -> None:
         assert report["hd_workers"]["price_coverage_pct"] == pytest.approx(100.0)
     finally:
         store.close()
+
+
+def test_build_packet_truncates_human_turn_excerpts_before_notes() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_lead_turns(
+            [
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "sess-1",
+                    "turn_id": f"t{i}",
+                    "ts": "2026-12-12T10:00:00+05:00",
+                    "role": "user",
+                    "repo_key": "org/repo",
+                    "excerpt": "word " * 200,
+                }
+                for i in range(100)
+            ]
+        )
+        events: list[dict[str, Any]] = []
+        for kind in ("note", "friction"):
+            for index in range(2):
+                event_id = f"{kind}-{index}"
+                events.append(
+                    {
+                        "host": "test-host",
+                        "event_id": event_id,
+                        "event": kind,
+                        "ts": "2026-12-12T11:00:00+05:00",
+                        "lead_session": "lead-pi",
+                        "repo_key": "org/repo",
+                        "text": f"{kind} {index}",
+                        "raw": {"event_id": event_id, "text": f"{kind} {index}"},
+                    }
+                )
+        for index in range(2):
+            events.append(
+                _ask(
+                    f"anom-packet-{index}",
+                    "2026-12-12T12:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"anom-packet-{index}",
+                    raw={"autofix": 1, "check_exit": "0"},
+                )
+            )
+        store.upsert_hd_events(events)
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=16384)
+        assert packet["truncated_counts"]["human_turn_excerpts"] > 0
+        assert len(packet["notes"]) == 2
+        assert len(packet["friction"]) == 2
+        assert packet["anomalies"]
+    finally:
+        store.close()
+
+
+def test_collect_sync_remote_timeout_forwarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import collect as collect_mod
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg"))
+    captured: list[dict[str, Any]] = []
+
+    def fake_remote(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.append(dict(kwargs))
+        return {"status": "ok", "host": "peer", "record_count": 0, "counts": {}}
+
+    def fake_local(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"status": "ok", "counts": {}, "sources": {}}
+
+    monkeypatch.setattr("collect.sync.sync_local", fake_local)
+    monkeypatch.setattr("collect.sync.sync_remote", fake_remote)
+    db_path = str(tmp_path / "collect.db")
+    exit_code = collect_mod.main(
+        [
+            "sync",
+            "--db",
+            db_path,
+            "--no-git",
+            "--no-gh",
+            "--remote-timeout",
+            "90",
+            "--remote",
+            "peer=peer@example.invalid;collector.py",
+        ]
+    )
+    assert exit_code == 0
+    assert captured
+    assert captured[-1].get("timeout") == 90.0
+
+    exit_code = collect_mod.main(
+        [
+            "sync",
+            "--db",
+            db_path,
+            "--no-git",
+            "--no-gh",
+            "--remote",
+            "peer=peer@example.invalid;collector.py",
+        ]
+    )
+    assert exit_code == 0
+    assert "timeout" not in captured[-1]
