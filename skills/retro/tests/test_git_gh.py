@@ -1620,3 +1620,108 @@ def test_graphql_pull_requests_uses_limit_50_and_closing_first_20() -> None:
     assert seen
     assert "limit=50" in seen[0]
     assert "closingIssuesReferences(first: 20)" in " ".join(seen[0])
+
+
+def test_enrich_pr_view_exception_or_invalid_json_preserves_cached_commits() -> None:
+    pr = {
+        "number": 15,
+        "title": "Keep commits",
+        "state": "MERGED",
+        "author": {"login": "dev"},
+        "headRefName": "feat/x",
+        "baseRefName": "main",
+        "mergeCommit": {"oid": "m15"},
+        "files": [{"path": "a.py"}],
+        "closingIssuesReferences": [],
+        "labels": [],
+        "reviews": [],
+        "createdAt": iso_at(1),
+        "mergedAt": iso_at(2),
+        "closedAt": iso_at(2),
+        "updatedAt": iso_at(2),
+        "url": "https://example.invalid/pr/15",
+    }
+    mode = {"view": "ok"}
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "view" in argv:
+            if mode["view"] == "ok":
+                return _completed(json.dumps({"commits": [{"oid": "abc"}]}))
+            if mode["view"] == "raise":
+                raise OSError("network drop")
+            return _completed("not-json")
+        if "pr" in argv and "list" in argv:
+            return _completed(json.dumps([pr]))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(5), runner=fake)
+        assert conn.execute("SELECT commit_shas_json FROM gh_prs WHERE number = 15").fetchone() == (
+            '["abc"]',
+        )
+        mode["view"] = "raise"
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(6), runner=fake)
+        assert conn.execute("SELECT commit_shas_json FROM gh_prs WHERE number = 15").fetchone() == (
+            '["abc"]',
+        )
+        src = conn.execute("SELECT status, cursor FROM sources WHERE source = 'github'").fetchone()
+        assert src is not None and src[0] == "offline"
+        assert src[1] == iso_at(5)
+        mode["view"] = "bad-json"
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(7), runner=fake)
+        assert conn.execute("SELECT commit_shas_json FROM gh_prs WHERE number = 15").fetchone() == (
+            '["abc"]',
+        )
+        src2 = conn.execute("SELECT status, cursor FROM sources WHERE source = 'github'").fetchone()
+        assert src2 is not None and src2[0] == "offline"
+        assert src2[1] == iso_at(5)
+    finally:
+        conn.close()
+
+
+def test_open_pr_with_commits_skips_pr_view() -> None:
+    views: list[list[str]] = []
+    open_pr = {
+        "number": 21,
+        "title": "WIP",
+        "state": "OPEN",
+        "author": {"login": "dev"},
+        "headRefName": "feat/wip",
+        "baseRefName": "main",
+        "mergeCommit": None,
+        "commits": [{"oid": "abc"}],
+        "files": [{"path": "b.py"}],
+        "closingIssuesReferences": [],
+        "labels": [],
+        "reviews": [],
+        "createdAt": iso_at(1),
+        "mergedAt": None,
+        "closedAt": None,
+        "updatedAt": iso_at(2),
+        "url": "https://example.invalid/pr/21",
+    }
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "view" in argv:
+            views.append(list(argv))
+            return _completed("", returncode=1, stderr="should not be called")
+        if "pr" in argv and "list" in argv:
+            return _completed(json.dumps([open_pr]))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(5), runner=fake)
+        assert views == []
+        assert conn.execute("SELECT commit_shas_json FROM gh_prs WHERE number = 21").fetchone() == (
+            '["abc"]',
+        )
+        src = conn.execute("SELECT status FROM sources WHERE source = 'github'").fetchone()
+        assert src == ("ok",)
+    finally:
+        conn.close()

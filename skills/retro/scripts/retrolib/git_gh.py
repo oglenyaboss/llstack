@@ -1708,25 +1708,35 @@ def _enrich_pr_item(
     item: dict[str, Any],
     fields: str,
 ) -> tuple[dict[str, Any], bool, str]:
-    groups = (
+    required_non_null = (
         ("files", "changed_files", "changedFiles"),
         ("commits", "commit_shas", "commitShas"),
-        ("mergeCommit", "merge_commit", "merge_commit_sha", "mergeCommitSha"),
         ("closingIssuesReferences", "closing_issues", "closingIssues"),
     )
-    if all(any(key in item and item[key] is not None for key in group) for group in groups):
+    merge_group = ("mergeCommit", "merge_commit", "merge_commit_sha", "mergeCommitSha")
+    is_merged = _string_value(item.get("state")).lower() == "merged" or bool(
+        _first_value(item, "mergedAt", "merged_at")
+    )
+    has_merge_field = (
+        any(key in item and item[key] is not None for key in merge_group)
+        if is_merged
+        else any(key in item for key in merge_group)
+    )
+    if has_merge_field and all(
+        any(key in item and item[key] is not None for key in group) for group in required_non_null
+    ):
         return item, True, ""
     argv = ["gh", "pr", "view", str(number), "--repo", slug, "--json", fields]
     try:
         completed = _call_runner(runner, argv)
-    except Exception:
-        return item, True, ""
+    except Exception as exc:
+        return item, False, str(exc) or "pr view raised"
     if completed.returncode != 0:
         message = (completed.stderr or completed.stdout).strip()
         return item, False, message or f"pr view exited {completed.returncode}"
     data = _loads_json(completed.stdout)
     if not isinstance(data, Mapping):
-        return item, True, ""
+        return item, False, "invalid pr view response"
     merged = dict(item)
     for key, value in data.items():
         if key not in merged or merged[key] in (None, ""):
