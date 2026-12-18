@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import bisect
 import fnmatch
-import inspect
 import json
 import os
 import re
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
 
 from . import schema
 
@@ -114,33 +115,8 @@ def _coerce_rc(value: Any) -> int:
 def _call_runner(
     runner: Runner, argv: list[str], cwd: str | None = None
 ) -> subprocess.CompletedProcess[str]:
-    func = cast(Any, runner)
-    try:
-        signature = inspect.signature(runner)
-    except (TypeError, ValueError):
-        return _coerce_completed(func(argv))
-    params = list(signature.parameters.values())
-    positional = [
-        param
-        for param in params
-        if param.kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    has_var_positional = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in params)
-    has_cwd = "cwd" in signature.parameters
-    if has_cwd and cwd is not None and len(positional) <= 1:
-        raw: Any = func(argv, cwd=cwd)
-    elif len(positional) >= 2:
-        raw = func(argv, cwd)
-    elif len(positional) == 1:
-        raw = func(argv)
-    elif has_var_positional:
-        raw = func(*argv)
-    elif has_cwd:
-        raw = func(argv, cwd=cwd)
-    else:
-        raw = func(argv)
-    return _coerce_completed(raw)
+    del cwd
+    return _coerce_completed(runner(argv))
 
 
 def _iso_from_epoch(epoch: float) -> str:
@@ -269,6 +245,30 @@ def _loads_json(text: Any) -> Any:
     return loaded
 
 
+def _loads_json_pages(text: Any) -> list[Any]:
+    loaded = _loads_json(text)
+    if loaded is not None:
+        return _as_list(loaded)
+    if not isinstance(text, str) or not text.strip():
+        return []
+    items: list[Any] = []
+    decoder = json.JSONDecoder()
+    stripped = text.strip()
+    index = 0
+    while index < len(stripped):
+        while index < len(stripped) and stripped[index].isspace():
+            index += 1
+        if index >= len(stripped):
+            break
+        try:
+            value, end = decoder.raw_decode(stripped, index)
+        except ValueError:
+            break
+        items.extend(_as_list(value))
+        index = end
+    return items
+
+
 def _as_list(value: Any) -> list[Any]:
     if isinstance(value, list):
         return list(value)
@@ -277,6 +277,7 @@ def _as_list(value: Any) -> list[Any]:
             "items",
             "data",
             "events",
+            "nodes",
             "pull_requests",
             "pullRequests",
             "issues",
@@ -508,30 +509,92 @@ class _GitCommit:
     files: dict[str, tuple[int, int]]
 
 
+def _unquote_git_path(path: str) -> str:
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        inner = path[1:-1]
+        if "\\" not in inner:
+            return inner
+        try:
+            decoded = inner.encode("utf-8").decode("unicode_escape")
+            return decoded.encode("latin-1").decode("utf-8")
+        except (UnicodeError, ValueError):
+            return path
+    return path
+
+
 def _normalize_numstat_path(raw_path: str) -> str:
     path = raw_path.strip()
     brace = re.search(r"\{[^}]* => ([^}]*)\}", path)
     if brace:
         prefix, suffix = path.split("{", 1)[0], path.split("}", 1)[1] if "}" in path else ""
-        return f"{prefix}{brace.group(1)}{suffix}".replace("//", "/")
+        return _unquote_git_path(f"{prefix}{brace.group(1)}{suffix}".replace("//", "/"))
     if " => " in path:
-        return path.rsplit(" => ", 1)[-1].strip()
-    return path
+        return _unquote_git_path(path.rsplit(" => ", 1)[-1].strip())
+    return _unquote_git_path(path)
+
+
+def _numstat_count(text: str) -> int:
+    stripped = text.strip()
+    if stripped == "-":
+        return 0
+    return _int_value(stripped)
+
+
+def _parse_numstat_section(section: str) -> dict[str, tuple[int, int]]:
+    files: dict[str, tuple[int, int]] = {}
+    if "\x00" in section:
+        tokens = section.split("\x00")
+        index = 0
+        while index < len(tokens):
+            token = tokens[index].lstrip("\n")
+            if not token.strip():
+                index += 1
+                continue
+            fields = token.split("\t", 2)
+            if len(fields) < 3:
+                index += 1
+                continue
+            added = _numstat_count(fields[0])
+            deleted = _numstat_count(fields[1])
+            raw_path = fields[2]
+            if raw_path == "":
+                if index + 2 < len(tokens):
+                    path = tokens[index + 2]
+                    previous = files.get(path, (0, 0))
+                    files[path] = (previous[0] + added, previous[1] + deleted)
+                    index += 3
+                else:
+                    index += 1
+                continue
+            path = raw_path
+            previous = files.get(path, (0, 0))
+            files[path] = (previous[0] + added, previous[1] + deleted)
+            index += 1
+        return files
+    for line in section.splitlines():
+        if "\t" not in line:
+            continue
+        fields = line.split("\t", 2)
+        if len(fields) < 3:
+            continue
+        path = _normalize_numstat_path(fields[2])
+        if not path:
+            continue
+        added = _numstat_count(fields[0])
+        deleted = _numstat_count(fields[1])
+        previous = files.get(path, (0, 0))
+        files[path] = (previous[0] + added, previous[1] + deleted)
+    return files
 
 
 def _parse_git_log(stdout: str) -> list[_GitCommit]:
     commits: list[_GitCommit] = []
     if not stdout:
         return commits
-    chunks = stdout.split("\x1e")
-    for chunk in chunks:
-        stripped = chunk.lstrip("\n")
-        if not stripped.strip():
+    for chunk in stdout.split("\x1e"):
+        if not chunk.strip("\x00 \t\r\n"):
             continue
-        lines = stripped.splitlines()
-        if not lines:
-            continue
-        header_parts = lines[0].split("\x1f")
+        header_parts = chunk.split("\x1f", 3)
         if len(header_parts) < 4:
             continue
         sha = header_parts[0].strip()
@@ -543,22 +606,16 @@ def _parse_git_log(stdout: str) -> list[_GitCommit]:
         except ValueError:
             parsed = _parse_ts(header_parts[2].strip())
             ts_epoch = parsed if parsed is not None else 0.0
-        subject = "\x1f".join(header_parts[3:]).strip()
-        files: dict[str, tuple[int, int]] = {}
-        for line in lines[1:]:
-            if "\t" not in line:
-                continue
-            fields = line.split("\t", 2)
-            if len(fields) < 3:
-                continue
-            added_text, deleted_text, raw_path = fields
-            added = 0 if added_text.strip() == "-" else _int_value(added_text)
-            deleted = 0 if deleted_text.strip() == "-" else _int_value(deleted_text)
-            path = _normalize_numstat_path(raw_path)
-            if not path:
-                continue
-            previous = files.get(path, (0, 0))
-            files[path] = (previous[0] + added, previous[1] + deleted)
+        rest = header_parts[3]
+        separators = [pos for pos in (rest.find("\n"), rest.find("\x00")) if pos != -1]
+        if separators:
+            sep = min(separators)
+            subject = rest[:sep].strip()
+            section = rest[sep + 1 :]
+        else:
+            subject = rest.strip()
+            section = ""
+        files = _parse_numstat_section(section)
         commits.append(
             _GitCommit(sha=sha, parents=parents, ts_epoch=ts_epoch, subject=subject, files=files)
         )
@@ -571,6 +628,7 @@ def _fetch_git_commits(
     since_epoch: float | None,
     until_epoch: float | None,
 ) -> list[_GitCommit]:
+    del since_epoch, until_epoch
     argv = [
         "git",
         "-C",
@@ -579,18 +637,48 @@ def _fetch_git_commits(
         "--all",
         "--pretty=format:%x1e%H%x1f%P%x1f%ct%x1f%s",
         "--numstat",
+        "-z",
+        "--cc",
     ]
-    if since_epoch is not None:
-        argv.append(f"--since={_iso_from_epoch(since_epoch - 2 * _DAY_SECONDS)}")
-    if until_epoch is not None:
-        argv.append(f"--until={_iso_from_epoch(until_epoch + 2 * _DAY_SECONDS)}")
     try:
         completed = _call_runner(runner, argv, cwd=str(repo_path))
     except Exception:
         return []
     if completed.returncode != 0:
         return []
-    return _parse_git_log(completed.stdout)
+    commits = _parse_git_log(completed.stdout)
+    for commit in commits:
+        if len(commit.parents) >= 2:
+            commit.files = _merge_only_files(repo_path, runner, commit)
+    return commits
+
+
+def _merge_only_files(
+    repo_path: Path, runner: Runner, commit: _GitCommit
+) -> dict[str, tuple[int, int]]:
+    fallback = commit.files
+    diffs: list[dict[str, tuple[int, int]]] = []
+    for parent in commit.parents:
+        completed = _run_git(runner, repo_path, "diff", "--numstat", "-z", parent, commit.sha)
+        if completed.returncode != 0:
+            return fallback
+        if "\x1e" in completed.stdout:
+            return fallback
+        diffs.append(_parse_numstat_section(completed.stdout))
+    if not diffs:
+        return fallback
+    if fallback and all(not diff for diff in diffs):
+        return fallback
+    common = set(diffs[0])
+    for diff in diffs[1:]:
+        common.intersection_update(diff)
+    result: dict[str, tuple[int, int]] = {}
+    for path in common:
+        result[path] = (
+            min(diff[path][0] for diff in diffs),
+            min(diff[path][1] for diff in diffs),
+        )
+    return result
 
 
 def _run_git(runner: Runner, repo_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -727,6 +815,7 @@ def collect_git(
             (repo_key, str(repo_path), updated_at),
         )
         commits = _fetch_git_commits(repo_path, active_runner, since_epoch, upper_epoch)
+        excluded_cache: dict[str, bool] = {}
         for commit in sorted(commits, key=lambda item: (item.ts_epoch, item.sha)):
             if since_epoch is not None and commit.ts_epoch < since_epoch:
                 continue
@@ -736,7 +825,11 @@ def collect_git(
             added_lines = 0
             deleted_lines = 0
             for path, (added, deleted) in commit.files.items():
-                if _is_excluded(path, globs):
+                excluded = excluded_cache.get(path)
+                if excluded is None:
+                    excluded = _is_excluded(path, globs)
+                    excluded_cache[path] = excluded
+                if excluded:
                     continue
                 changed_files.append(path)
                 added_lines += added
@@ -758,7 +851,7 @@ def collect_git(
                     commit.sha,
                     json.dumps(commit.parents),
                     ts_text,
-                    commit.subject,
+                    schema.redact_text(commit.subject),
                     1 if commit.subject.startswith("Revert ") else 0,
                     json.dumps(changed_files),
                     added_lines,
@@ -770,11 +863,27 @@ def collect_git(
     conn.commit()
 
 
+def _explicit_remote_host(text: str) -> str | None:
+    if "://" in text:
+        host = urlparse(text).hostname
+        return host.lower() if host else ""
+    if "@" in text and ":" in text:
+        after_at = text.split("@", 1)[1]
+        host = after_at.split(":", 1)[0].strip().lower()
+        return host
+    return None
+
+
 def _slug_from_spec(spec: Any) -> str | None:
     if isinstance(spec, str):
         text = spec.strip()
         if not text:
             return None
+        host = _explicit_remote_host(text)
+        if host is not None and host != "github.com":
+            return None
+        if text.lower().startswith("github.com/"):
+            text = text[len("github.com/") :]
         if "://" in text or "@" in text or text.count("/") == 1:
             normalized = schema.normalize_repo_key(text)
             if normalized.count("/") == 1:
@@ -835,15 +944,33 @@ def _coerce_repo_specs(repo_specs: Any) -> list[str]:
 
 
 def _record_github_source(
-    conn: sqlite3.Connection, status: str, when: str, error: str = ""
+    conn: sqlite3.Connection,
+    status: str,
+    when: str,
+    error: str = "",
+    *,
+    preserve_cursor: bool = False,
 ) -> None:
+    synced_at = when
+    cursor = when
+    if preserve_cursor:
+        existing = conn.execute(
+            "SELECT last_synced_at, cursor FROM sources "
+            "WHERE host = 'github.com' AND source = 'github'"
+        ).fetchone()
+        if existing is not None:
+            synced_at = str(existing[0])
+            cursor = str(existing[1])
+        else:
+            synced_at = ""
+            cursor = ""
     conn.execute(
         "INSERT INTO sources (host, source, status, last_synced_at, cursor, error) "
         "VALUES (?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(host, source) DO UPDATE SET status = excluded.status, "
         "last_synced_at = excluded.last_synced_at, cursor = excluded.cursor, "
         "error = excluded.error",
-        ("github.com", "github", status, when, when, schema.redact_text(error)[:500]),
+        ("github.com", "github", status, synced_at, cursor, schema.redact_text(error)[:500]),
     )
     conn.commit()
 
@@ -869,27 +996,39 @@ def _item_timestamps(item: Mapping[str, Any]) -> list[float]:
 def _gh_item_in_window(
     item: Mapping[str, Any], since_epoch: float | None, until_epoch: float | None
 ) -> bool:
-    epochs = _item_timestamps(item)
-    if not epochs:
+    created_epoch = _parse_ts(_first_value(item, "createdAt", "created_at"))
+    updated_epoch = _parse_ts(_first_value(item, "updatedAt", "updated_at"))
+    activity_epochs = [
+        epoch
+        for epoch in (
+            updated_epoch,
+            _parse_ts(_first_value(item, "mergedAt", "merged_at")),
+            _parse_ts(_first_value(item, "closedAt", "closed_at")),
+        )
+        if epoch is not None
+    ]
+    if created_epoch is not None and until_epoch is not None and created_epoch >= until_epoch:
+        return False
+    if activity_epochs and since_epoch is not None and max(activity_epochs) < since_epoch:
+        return False
+    if not activity_epochs and created_epoch is None and not _item_timestamps(item):
         return True
-    return any(
-        (since_epoch is None or epoch >= since_epoch)
-        and (until_epoch is None or epoch <= until_epoch)
-        for epoch in epochs
-    )
+    return True
 
 
 def _fetch_gh_events(
     runner: Runner, slug: str, number: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, str]:
     argv = ["gh", "api", f"repos/{slug}/issues/{number}/events", "--paginate"]
     try:
         completed = _call_runner(runner, argv)
-    except Exception:
-        return [], []
+    except Exception as exc:
+        return [], [], False, str(exc)
     if completed.returncode != 0:
-        return [], []
-    return _summarize_events(_loads_json(completed.stdout))
+        message = (completed.stderr or completed.stdout).strip()
+        return [], [], False, message or f"gh events request exited {completed.returncode}"
+    reopened, label_events = _summarize_events(_loads_json_pages(completed.stdout))
+    return reopened, label_events, True, ""
 
 
 def _pr_row_values(
@@ -899,7 +1038,7 @@ def _pr_row_values(
     label_events: list[dict[str, Any]],
 ) -> tuple[Any, ...]:
     number = _int_value(_first_value(item, "number", "id"))
-    title = _string_value(_first_value(item, "title", "name"))
+    title = schema.redact_text(_string_value(_first_value(item, "title", "name")))
     state = _string_value(_first_value(item, "state", "status")).lower()
     author = _author_value(_first_value(item, "author", "user"))
     head_ref = _string_value(_first_value(item, "headRefName", "head_ref", "headRef"))
@@ -929,6 +1068,9 @@ def _pr_row_values(
     reviews_raw = _first_value(item, "reviews", "latestReviews")
     if isinstance(reviews_raw, list):
         review_count = len(reviews_raw)
+    elif isinstance(reviews_raw, Mapping):
+        nodes = reviews_raw.get("nodes")
+        review_count = len(nodes) if isinstance(nodes, list) else 0
     else:
         review_count = _int_value(
             _first_value(item, "review_count", "reviewCount", "reviews_count")
@@ -970,7 +1112,7 @@ def _issue_row_values(
     label_events: list[dict[str, Any]],
 ) -> tuple[Any, ...]:
     number = _int_value(_first_value(item, "number", "id"))
-    title = _string_value(_first_value(item, "title", "name"))
+    title = schema.redact_text(_string_value(_first_value(item, "title", "name")))
     state = _string_value(_first_value(item, "state", "status")).lower()
     author = _author_value(_first_value(item, "author", "user"))
     labels = _name_list(_first_value(item, "labels", "label_names"))
@@ -1029,6 +1171,272 @@ def _gh_probe_state(runner: Runner) -> tuple[str, str]:
     return "unknown", auth_error or version_error
 
 
+def _graphql_items(runner: Runner, slug: str, kind: str) -> list[dict[str, Any]]:
+    if "/" not in slug:
+        return []
+    owner, repo_name = slug.split("/", 1)
+    if kind == "pullRequests":
+        fields = (
+            "number title state author { login } headRefName baseRefName "
+            "mergeCommit { oid } commits(first: 100) { nodes { oid } } "
+            "files(first: 100) { nodes { path } } "
+            "closingIssuesReferences { nodes { number } } "
+            "labels(first: 100) { nodes { name } } "
+            "reviews(first: 100) { nodes { author { login } } } "
+            "createdAt updatedAt mergedAt closedAt url"
+        )
+    else:
+        fields = (
+            "number title state author { login } "
+            "labels(first: 100) { nodes { name } } createdAt updatedAt closedAt url"
+        )
+    query = (
+        "query($owner:String!,$name:String!,$limit:Int!,$endCursor:String)"
+        "{repository(owner:$owner,name:$name)"
+        f"{{{kind}(first:$limit,after:$endCursor,orderBy:{{field:UPDATED_AT,direction:DESC}})"
+        f"{{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}} totalCount}}}}"
+        "}"
+    )
+    collected: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _page in range(100):
+        argv = [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={query}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={repo_name}",
+            "-F",
+            "limit=100",
+        ]
+        if cursor:
+            argv.extend(["-F", f"endCursor={cursor}"])
+        try:
+            completed = _call_runner(runner, argv)
+        except Exception:
+            break
+        if completed.returncode != 0:
+            break
+        data = _loads_json(completed.stdout)
+        if not isinstance(data, Mapping):
+            break
+        data_map = data.get("data")
+        repository = data_map.get("repository") if isinstance(data_map, Mapping) else None
+        connection = repository.get(kind) if isinstance(repository, Mapping) else None
+        if not isinstance(connection, Mapping):
+            break
+        nodes = connection.get("nodes")
+        if isinstance(nodes, list):
+            for node in nodes:
+                if isinstance(node, Mapping):
+                    collected.append(cast(dict[str, Any], dict(node)))
+        page_info = connection.get("pageInfo")
+        if not isinstance(page_info, Mapping) or not page_info.get("hasNextPage"):
+            break
+        next_cursor = _string_value(page_info.get("endCursor"))
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return collected
+
+
+def _search_items(
+    runner: Runner,
+    slug: str,
+    is_pr: bool,
+    fields: str,
+    since_epoch: float | None,
+) -> list[dict[str, Any]]:
+    search = (
+        f"updated:{_iso_from_epoch(since_epoch)}"
+        if since_epoch is not None
+        else "updated:>1970-01-01"
+    )
+    argv = [
+        "gh",
+        "pr" if is_pr else "issue",
+        "list",
+        "--repo",
+        slug,
+        "--state",
+        "all",
+        "--limit",
+        "1000",
+        "--search",
+        search,
+        "--json",
+        fields,
+    ]
+    try:
+        completed = _call_runner(runner, argv)
+    except Exception:
+        return []
+    if completed.returncode != 0:
+        return []
+    return [
+        cast(dict[str, Any], dict(item))
+        for item in _as_list(_loads_json(completed.stdout))
+        if isinstance(item, Mapping)
+    ]
+
+
+def _merge_gh_items(
+    primary: list[dict[str, Any]], extras: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    seen: set[int] = set()
+    merged: list[dict[str, Any]] = []
+    for item in primary:
+        number = _int_value(_first_value(item, "number", "id"))
+        if number and number in seen:
+            continue
+        if number:
+            seen.add(number)
+        merged.append(item)
+    for item in extras:
+        number = _int_value(_first_value(item, "number", "id"))
+        if not number or number in seen:
+            continue
+        seen.add(number)
+        merged.append(item)
+    return merged
+
+
+def _fetch_rest_pr_values(runner: Runner, slug: str, number: int, resource: str) -> list[str]:
+    argv = ["gh", "api", f"repos/{slug}/pulls/{number}/{resource}", "--paginate"]
+    try:
+        completed = _call_runner(runner, argv)
+    except Exception:
+        return []
+    if completed.returncode != 0:
+        return []
+    items = _loads_json_pages(completed.stdout)
+    if resource == "files":
+        return _path_list(items)
+    return _sha_list(items)
+
+
+def _fetch_graphql_pr_values(runner: Runner, slug: str, number: int, resource: str) -> list[str]:
+    if "/" not in slug:
+        return []
+    owner, repo_name = slug.split("/", 1)
+    if resource == "files":
+        inner = (
+            "files(first: 100, after: $cursor) { nodes { path } "
+            "pageInfo { hasNextPage endCursor } }"
+        )
+    else:
+        inner = (
+            "commits(first: 100, after: $cursor) { nodes { oid } "
+            "pageInfo { hasNextPage endCursor } }"
+        )
+    query = (
+        "query($owner:String!,$name:String!,$num:Int!,$cursor:String,$limit:Int!,$endCursor:String)"
+        "{repository(owner:$owner,name:$name)"
+        f"{{pullRequest(number:$num){{number {inner}}} "
+        f"pullRequests(first:$limit,after:$endCursor){{nodes{{number {inner}}}}}}}"
+        "}"
+    )
+    collected: list[str] = []
+    cursor: str | None = None
+    for _page in range(100):
+        argv = [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={query}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={repo_name}",
+            "-F",
+            f"num={number}",
+            "-F",
+            "limit=1",
+        ]
+        if cursor:
+            argv.extend(["-F", f"endCursor={cursor}", "-F", f"cursor={cursor}"])
+        try:
+            completed = _call_runner(runner, argv)
+        except Exception:
+            break
+        if completed.returncode != 0:
+            break
+        data = _loads_json(completed.stdout)
+        if not isinstance(data, Mapping):
+            break
+        data_map = data.get("data")
+        repository = data_map.get("repository") if isinstance(data_map, Mapping) else None
+        if not isinstance(repository, Mapping):
+            break
+        candidates: list[Mapping[str, Any]] = []
+        single = repository.get("pullRequest")
+        if isinstance(single, Mapping):
+            candidates.append(single)
+        connection = repository.get("pullRequests")
+        if isinstance(connection, Mapping):
+            for node in _as_list(connection.get("nodes")):
+                if isinstance(node, Mapping):
+                    candidates.append(node)
+        chosen: Mapping[str, Any] | None = None
+        for candidate in candidates:
+            if _int_value(candidate.get("number")) in (0, number):
+                chosen = candidate
+                break
+        if chosen is None:
+            break
+        values = (
+            _path_list(chosen.get(resource))
+            if resource == "files"
+            else _sha_list(chosen.get(resource))
+        )
+        for value in values:
+            if value not in collected:
+                collected.append(value)
+        resource_map = chosen.get(resource)
+        page_info = resource_map.get("pageInfo") if isinstance(resource_map, Mapping) else None
+        if not isinstance(page_info, Mapping) or not page_info.get("hasNextPage"):
+            break
+        next_cursor = _string_value(page_info.get("endCursor"))
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return collected
+
+
+def _page_pr_item(runner: Runner, slug: str, number: int, item: dict[str, Any]) -> dict[str, Any]:
+    result = dict(item)
+    files = _path_list(_first_value(result, "files", "changed_files", "changedFiles"))
+    if len(files) >= 100:
+        expanded = list(files)
+        for path in _fetch_rest_pr_values(runner, slug, number, "files"):
+            if path not in expanded:
+                expanded.append(path)
+        if len(expanded) == len(files):
+            for path in _fetch_graphql_pr_values(runner, slug, number, "files"):
+                if path not in expanded:
+                    expanded.append(path)
+        if len(expanded) != len(files):
+            result["files"] = [{"path": path} for path in expanded]
+    commits = _sha_list(_first_value(result, "commits", "commit_shas", "commitShas"))
+    if len(commits) >= 100:
+        expanded_commits = list(commits)
+        for sha in _fetch_rest_pr_values(runner, slug, number, "commits"):
+            if sha not in expanded_commits:
+                expanded_commits.append(sha)
+        if len(expanded_commits) == len(commits):
+            for sha in _fetch_graphql_pr_values(runner, slug, number, "commits"):
+                if sha not in expanded_commits:
+                    expanded_commits.append(sha)
+        if len(expanded_commits) != len(commits):
+            result["commits"] = [{"oid": sha} for sha in expanded_commits]
+    return result
+
+
 def _enrich_pr_item(
     runner: Runner,
     slug: str,
@@ -1080,15 +1488,16 @@ def collect_github(
         for slug in _coerce_repo_specs(repo_specs)
         if schema.repo_allowed(slug, _repo_filter(include_repos), _repo_filter(exclude_repos))
     ]
+    if not slugs:
+        return
     probe_state, auth_error = _gh_probe_state(active_runner)
     missing = probe_state != "ok"
     last_error = auth_error
     fetched_any = False
+    partial_failure = False
 
     if probe_state == "missing":
-        _record_github_source(conn, "missing", when, auth_error)
-        return
-    if not slugs:
+        _record_github_source(conn, "missing", when, auth_error, preserve_cursor=True)
         return
 
     pr_fields = (
@@ -1115,15 +1524,29 @@ def collect_github(
             pr_completed = _call_runner(active_runner, pr_argv)
         except Exception as exc:
             missing = True
+            partial_failure = True
             last_error = str(exc)
             continue
         if pr_completed.returncode != 0:
+            partial_failure = True
             last_error = (pr_completed.stderr or pr_completed.stdout).strip() or last_error
             if pr_completed.returncode == 127 or probe_state != "ok":
                 missing = True
             continue
         fetched_any = True
-        for raw_item in _as_list(_loads_json(pr_completed.stdout)):
+        pr_items = [
+            cast(dict[str, Any], dict(raw))
+            for raw in _as_list(_loads_json(pr_completed.stdout))
+            if isinstance(raw, Mapping)
+        ]
+        if len(pr_items) >= 1000:
+            extra_pr_items = _graphql_items(active_runner, slug, "pullRequests")
+            if len(extra_pr_items) <= len(pr_items):
+                extra_pr_items = extra_pr_items + _search_items(
+                    active_runner, slug, True, pr_fields, since_epoch
+                )
+            pr_items = _merge_gh_items(pr_items, extra_pr_items)
+        for raw_item in pr_items:
             if not isinstance(raw_item, Mapping):
                 continue
             item = cast(dict[str, Any], dict(raw_item))
@@ -1135,9 +1558,16 @@ def collect_github(
             if not number:
                 continue
             item = _enrich_pr_item(active_runner, slug, number, item, pr_fields)
-            reopened, label_events = _fetch_gh_events(active_runner, slug, number)
+            item = _page_pr_item(active_runner, slug, number, item)
+            reopened, label_events, events_ok, events_error = _fetch_gh_events(
+                active_runner, slug, number
+            )
+            if not events_ok:
+                partial_failure = True
+                if events_error:
+                    last_error = events_error
             values = _pr_row_values(slug, item, reopened, label_events)
-            conn.execute(
+            pr_upsert_sql = (
                 "INSERT INTO gh_prs (repo_key, number, title, state, author, head_ref, base_ref, "
                 "merge_commit_sha, commit_shas_json, changed_files_json, closing_issues_json, "
                 "labels_json, review_count, created_at, updated_at, merged_at, closed_at, "
@@ -1153,10 +1583,15 @@ def collect_github(
                 "labels_json = excluded.labels_json, review_count = excluded.review_count, "
                 "created_at = excluded.created_at, updated_at = excluded.updated_at, "
                 "merged_at = excluded.merged_at, closed_at = excluded.closed_at, "
-                "reopened_events_json = excluded.reopened_events_json, "
-                "rework_label_events_json = excluded.rework_label_events_json, "
-                "url = excluded.url, raw_json = excluded.raw_json",
-                values,
+                "reopened_events_json = CASE WHEN ? THEN excluded.reopened_events_json "
+                "ELSE gh_prs.reopened_events_json END, "
+                "rework_label_events_json = CASE WHEN ? THEN excluded.rework_label_events_json "
+                "ELSE gh_prs.rework_label_events_json END, "
+                "url = excluded.url, raw_json = excluded.raw_json"
+            )
+            conn.execute(
+                pr_upsert_sql,
+                values + (1 if events_ok else 0, 1 if events_ok else 0),
             )
         conn.commit()
 
@@ -1176,15 +1611,29 @@ def collect_github(
         try:
             issue_completed = _call_runner(active_runner, issue_argv)
         except Exception as exc:
+            partial_failure = True
             last_error = str(exc)
             continue
         if issue_completed.returncode != 0:
+            partial_failure = True
             message = (issue_completed.stderr or issue_completed.stdout).strip()
             if message:
                 last_error = message
             continue
         fetched_any = True
-        for raw_item in _as_list(_loads_json(issue_completed.stdout)):
+        issue_items = [
+            cast(dict[str, Any], dict(raw))
+            for raw in _as_list(_loads_json(issue_completed.stdout))
+            if isinstance(raw, Mapping)
+        ]
+        if len(issue_items) >= 1000:
+            extra_issue_items = _graphql_items(active_runner, slug, "issues")
+            if len(extra_issue_items) <= len(issue_items):
+                extra_issue_items = extra_issue_items + _search_items(
+                    active_runner, slug, False, issue_fields, since_epoch
+                )
+            issue_items = _merge_gh_items(issue_items, extra_issue_items)
+        for raw_item in issue_items:
             if not isinstance(raw_item, Mapping):
                 continue
             if "pull_request" in raw_item:
@@ -1195,7 +1644,13 @@ def collect_github(
             number = _int_value(_first_value(item, "number", "id"))
             if not number:
                 continue
-            reopened, label_events = _fetch_gh_events(active_runner, slug, number)
+            reopened, label_events, events_ok, events_error = _fetch_gh_events(
+                active_runner, slug, number
+            )
+            if not events_ok:
+                partial_failure = True
+                if events_error:
+                    last_error = events_error
             values = _issue_row_values(slug, item, reopened, label_events)
             conn.execute(
                 "INSERT INTO gh_issues (repo_key, number, title, state, author, labels_json, "
@@ -1206,19 +1661,25 @@ def collect_github(
                 "title = excluded.title, state = excluded.state, author = excluded.author, "
                 "labels_json = excluded.labels_json, created_at = excluded.created_at, "
                 "updated_at = excluded.updated_at, closed_at = excluded.closed_at, "
-                "reopened_events_json = excluded.reopened_events_json, "
-                "rework_label_events_json = excluded.rework_label_events_json, "
+                "reopened_events_json = CASE WHEN ? THEN excluded.reopened_events_json "
+                "ELSE gh_issues.reopened_events_json END, "
+                "rework_label_events_json = CASE WHEN ? THEN excluded.rework_label_events_json "
+                "ELSE gh_issues.rework_label_events_json END, "
                 "url = excluded.url, raw_json = excluded.raw_json",
-                values,
+                values + (1 if events_ok else 0, 1 if events_ok else 0),
             )
         conn.commit()
 
-    if fetched_any:
+    if partial_failure:
+        _record_github_source(
+            conn, "missing" if missing else "offline", when, last_error, preserve_cursor=True
+        )
+    elif fetched_any:
         _record_github_source(conn, "ok", when, "")
     elif missing:
-        _record_github_source(conn, "missing", when, last_error)
+        _record_github_source(conn, "missing", when, last_error, preserve_cursor=True)
     else:
-        _record_github_source(conn, "offline", when, last_error)
+        _record_github_source(conn, "offline", when, last_error, preserve_cursor=True)
 
 
 def _empty_keep_result() -> dict[str, Any]:
@@ -1239,6 +1700,13 @@ def _rate(numerator_added: int, churn: int) -> float | None:
     return 100.0 * kept / numerator_added
 
 
+def _require_as_of(as_of: Any) -> float:
+    epoch = _parse_ts(as_of)
+    if epoch is None:
+        raise ValueError("as_of is required and must be a valid timestamp")
+    return epoch
+
+
 def _compute_keep_rate_internal(
     repo_path: Any,
     since: Any,
@@ -1247,6 +1715,7 @@ def _compute_keep_rate_internal(
     excluded_globs: Any,
     runner: Runner | None,
 ) -> dict[str, Any]:
+    as_of_epoch = _require_as_of(as_of)
     result = _empty_keep_result()
     result["_churn_7d"] = 0
     result["_churn_14d"] = 0
@@ -1258,17 +1727,27 @@ def _compute_keep_rate_internal(
     globs = _normalize_globs(excluded_globs)
     since_epoch = _parse_ts(since)
     until_epoch = _parse_ts(until)
-    as_of_epoch = _parse_ts(as_of)
-    fetch_candidates = [epoch for epoch in (until_epoch, as_of_epoch) if epoch is not None]
-    fetch_until = (max(fetch_candidates) + 14 * _DAY_SECONDS) if fetch_candidates else None
-    commits = _fetch_git_commits(path, active_runner, since_epoch, fetch_until)
+    commits = _fetch_git_commits(path, active_runner, None, None)
     by_sha: dict[str, _GitCommit] = {commit.sha: commit for commit in commits}
-    children: dict[str, list[str]] = {}
+    excluded_cache: dict[str, bool] = {}
+    filtered_by_sha: dict[str, dict[str, tuple[int, int]]] = {}
+    for commit in commits:
+        filtered: dict[str, tuple[int, int]] = {}
+        for file_path, counts in commit.files.items():
+            excluded = excluded_cache.get(file_path)
+            if excluded is None:
+                excluded = _is_excluded(file_path, globs)
+                excluded_cache[file_path] = excluded
+            if not excluded:
+                filtered[file_path] = counts
+        filtered_by_sha[commit.sha] = filtered
+    children_sets: dict[str, set[str]] = {}
     for commit in commits:
         for parent in commit.parents:
-            bucket = children.setdefault(parent, [])
-            if commit.sha not in bucket:
-                bucket.append(commit.sha)
+            children_sets.setdefault(parent, set()).add(commit.sha)
+    children: dict[str, list[str]] = {
+        parent: list(childs) for parent, childs in children_sets.items()
+    }
     cohort = [
         commit
         for commit in commits
@@ -1276,45 +1755,80 @@ def _compute_keep_rate_internal(
         and (until_epoch is None or commit.ts_epoch < until_epoch)
     ]
     cohort.sort(key=lambda item: (item.ts_epoch, item.sha))
-    effective_as_of = as_of_epoch if as_of_epoch is not None else float("inf")
-    for days in (7, 14):
-        window = days * _DAY_SECONDS
-        mature_added = 0
-        churn_total = 0
-        immature = 0
-        for commit in cohort:
-            if commit.ts_epoch > effective_as_of - window:
-                immature += 1
+    cohort_paths: set[str] = set()
+    for cohort_commit in cohort:
+        for file_path, (added_count, _deleted_count) in filtered_by_sha.get(
+            cohort_commit.sha, {}
+        ).items():
+            if added_count > 0:
+                cohort_paths.add(file_path)
+    deletion_by_sha: dict[str, dict[str, tuple[int, int]]] = {
+        sha: {
+            file_path: counts for file_path, counts in filtered.items() if file_path in cohort_paths
+        }
+        for sha, filtered in filtered_by_sha.items()
+    }
+    mature_added = {7: 0, 14: 0}
+    churn = {7: 0, 14: 0}
+    immature = {7: 0, 14: 0}
+    for commit in cohort:
+        mature_by_days = {
+            days: commit.ts_epoch <= as_of_epoch - days * _DAY_SECONDS for days in (7, 14)
+        }
+        for days in (7, 14):
+            if not mature_by_days[days]:
+                immature[days] += 1
+        if not (mature_by_days[7] or mature_by_days[14]):
+            continue
+        added_by_file = {
+            file_path: added
+            for file_path, (added, _deleted) in filtered_by_sha.get(commit.sha, {}).items()
+            if added > 0
+        }
+        for days in (7, 14):
+            if mature_by_days[days]:
+                mature_added[days] += sum(added_by_file.values())
+        if not added_by_file:
+            continue
+        descendants: set[str] = set()
+        stack = list(children.get(commit.sha, []))
+        while stack:
+            current_sha = stack.pop()
+            if current_sha in descendants:
                 continue
-            descendants: set[str] = set()
-            stack = list(children.get(commit.sha, []))
-            while stack:
-                current_sha = stack.pop()
-                if current_sha in descendants:
+            if current_sha not in by_sha:
+                continue
+            descendants.add(current_sha)
+            stack.extend(children.get(current_sha, []))
+        deleted_by_days: dict[int, dict[str, int]] = {7: {}, 14: {}}
+        for descendant_sha in descendants:
+            descendant = by_sha[descendant_sha]
+            delta = descendant.ts_epoch - commit.ts_epoch
+            if delta <= 0 or delta > 14 * _DAY_SECONDS:
+                continue
+            descendant_files = deletion_by_sha.get(descendant_sha, {})
+            if not descendant_files:
+                continue
+            horizons = (7, 14) if delta <= 7 * _DAY_SECONDS else (14,)
+            for file_path, (_added, deleted) in descendant_files.items():
+                if deleted == 0 or file_path not in added_by_file:
                     continue
-                current = by_sha.get(current_sha)
-                if current is None:
-                    continue
-                descendants.add(current_sha)
-                stack.extend(children.get(current_sha, []))
-            deleted_by_file: dict[str, int] = {}
-            for descendant_sha in descendants:
-                descendant = by_sha[descendant_sha]
-                if not (commit.ts_epoch < descendant.ts_epoch <= commit.ts_epoch + window):
-                    continue
-                for file_path, (_added, deleted) in descendant.files.items():
-                    if _is_excluded(file_path, globs):
-                        continue
-                    deleted_by_file[file_path] = deleted_by_file.get(file_path, 0) + deleted
-            for file_path, (added, _deleted) in commit.files.items():
-                if _is_excluded(file_path, globs) or added == 0:
-                    continue
-                mature_added += added
-                churn_total += min(added, deleted_by_file.get(file_path, 0))
-        result[f"mature_{days}d_added"] = mature_added
-        result[f"immature_{days}d_commits"] = immature
-        result[f"_churn_{days}d"] = churn_total
-        result[f"keep_rate_{days}d_pct"] = _rate(mature_added, churn_total)
+                for days in horizons:
+                    by_file = deleted_by_days[days]
+                    by_file[file_path] = by_file.get(file_path, 0) + deleted
+        for days in (7, 14):
+            if not mature_by_days[days]:
+                continue
+            deleted_by_file = deleted_by_days[days]
+            churn[days] += sum(
+                min(added, deleted_by_file.get(file_path, 0))
+                for file_path, added in added_by_file.items()
+            )
+    for days in (7, 14):
+        result[f"mature_{days}d_added"] = mature_added[days]
+        result[f"immature_{days}d_commits"] = immature[days]
+        result[f"_churn_{days}d"] = churn[days]
+        result[f"keep_rate_{days}d_pct"] = _rate(mature_added[days], churn[days])
     return result
 
 
@@ -1354,6 +1868,7 @@ def compute_keep_rate_from_db(
     excluded_globs: Any = DEFAULT_EXCLUDED_GLOBS,
     runner: Runner | None = None,
 ) -> dict[str, Any]:
+    _require_as_of(as_of)
     rows = conn.execute(
         "SELECT repo_key, repo_path FROM repo_checkouts ORDER BY repo_key"
     ).fetchall()
@@ -1423,79 +1938,116 @@ def _stored_list(value: Any) -> list[Any]:
     return _as_list(loaded)
 
 
+def _epoch_in_window(
+    epoch: float | None, since_epoch: float | None, until_epoch: float | None
+) -> bool:
+    if epoch is None:
+        return True
+    if since_epoch is not None and epoch < since_epoch:
+        return False
+    return not (until_epoch is not None and epoch >= until_epoch)
+
+
+def _reopened_timestamps(
+    events_json: Any, since_epoch: float | None, until_epoch: float | None
+) -> list[tuple[float | None, str]]:
+    results: list[tuple[float | None, str]] = []
+    seen: set[tuple[float | None, str]] = set()
+    for event in _stored_list(events_json):
+        if isinstance(event, str):
+            if "reopen" not in event.lower():
+                continue
+        elif isinstance(event, Mapping):
+            name = _event_name(event).lower()
+            if name and "reopen" not in name:
+                continue
+        epoch = _parse_ts(_event_ts_text(event))
+        if not _epoch_in_window(epoch, since_epoch, until_epoch):
+            continue
+        ts_text = _event_ts_text(event)
+        key = (epoch, ts_text)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(key)
+    results.sort(key=lambda item: (item[0] is None, item[0] or 0.0, item[1]))
+    return results
+
+
+def _rework_label_timestamps(
+    events_json: Any, since_epoch: float | None, until_epoch: float | None
+) -> list[tuple[float | None, str]]:
+    matching: list[tuple[float | None, str, str]] = []
+    for event in _stored_list(events_json):
+        if isinstance(event, str):
+            lowered = event.lower()
+            if "rework" not in lowered:
+                continue
+            event_name = lowered
+        elif isinstance(event, Mapping):
+            label_name = _event_label_name(event).lower()
+            if label_name != "rework":
+                continue
+            event_name = _event_name(event).lower()
+        else:
+            continue
+        epoch = _parse_ts(_event_ts_text(event))
+        if not _epoch_in_window(epoch, since_epoch, until_epoch):
+            continue
+        matching.append((epoch, _event_ts_text(event), event_name))
+    matching.sort(key=lambda item: (item[0] is None, item[0] or 0.0, item[1], item[2]))
+    episodes: list[tuple[float | None, str]] = []
+    in_episode = False
+    for epoch, ts_text, event_name in matching:
+        is_unlabel = (
+            event_name in ("unlabeled", "unlabelled", "unlabel", "unlabeled_label")
+            or "unlabeled" in event_name
+            or "unlabelled" in event_name
+        )
+        if is_unlabel:
+            if in_episode:
+                in_episode = False
+            else:
+                episodes.append((epoch, ts_text))
+        elif not in_episode:
+            episodes.append((epoch, ts_text))
+            in_episode = True
+    return episodes
+
+
 def _reopened_info(events_json: Any) -> tuple[bool, str]:
-    loaded = _loads_json(events_json)
-    if isinstance(loaded, bool):
-        return loaded, ""
-    if isinstance(loaded, (int, float)) and loaded:
-        return True, ""
-    events = _stored_list(events_json)
-    if not events:
+    timestamps = _reopened_timestamps(events_json, None, None)
+    if not timestamps:
         return False, ""
-    ts_text = ""
-    for event in events:
-        candidate = _event_ts_text(event)
-        if candidate and (not ts_text or candidate < ts_text):
-            ts_text = candidate
-        if isinstance(event, Mapping) and _event_name(event).lower() == "reopened":
-            return True, ts_text
-        if isinstance(event, str) and "reopen" in event.lower():
-            return True, ts_text
-    return bool(events), ts_text
+    return True, timestamps[0][1]
 
 
 def _rework_event_info(events_json: Any) -> tuple[bool, str]:
-    events = _stored_list(events_json)
-    if not events:
+    timestamps = _rework_label_timestamps(events_json, None, None)
+    if not timestamps:
         return False, ""
-    ts_text = ""
-    saw_label_info = False
-    indicates = False
-    for event in events:
-        candidate = _event_ts_text(event)
-        if candidate and (not ts_text or candidate < ts_text):
-            ts_text = candidate
-        if isinstance(event, str):
-            lowered = event.lower()
-            if "rework" in lowered or "needs-info" in lowered:
-                saw_label_info = True
-                if "rework" in lowered:
-                    indicates = True
-            continue
-        if isinstance(event, Mapping):
-            label_name = _event_label_name(event).lower()
-            event_name = _event_name(event).lower()
-            if label_name:
-                saw_label_info = True
-                if label_name == "rework":
-                    indicates = True
-            elif event_name in ("labeled", "unlabeled", "labelled", "unlabelled"):
-                saw_label_info = True
-            raw_label = event.get("label")
-            if isinstance(raw_label, str) and raw_label.lower() in ("rework", "needs-info"):
-                saw_label_info = True
-                if raw_label.lower() == "rework":
-                    indicates = True
-    if not saw_label_info:
-        indicates = True
-    return indicates, ts_text
+    return True, timestamps[0][1]
 
 
 def _labels_indicate_rework(labels_json: Any) -> bool:
     return any(name.lower() == "rework" for name in _name_list(_loads_json(labels_json)))
 
 
-def _references_closing_issue(subject: str, closing_numbers: Sequence[int]) -> bool:
-    for number in closing_numbers:
-        if re.search(rf"#{number}\b", subject):
-            return True
-        if re.search(rf"(?i)\bissue\s+#?{number}\b", subject):
-            return True
-        if re.search(
-            rf"(?i)\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\b[^0-9]{{0,24}}\b{number}\b",
-            subject,
-        ):
-            return True
+def _references_closing_issue(
+    subject: str, closing_numbers: Sequence[int], repo_key: str = ""
+) -> bool:
+    wanted = set(closing_numbers)
+    if not wanted:
+        return False
+    patterns = [r"(?:^|[^A-Za-z0-9_/-])#(\d+)\b"]
+    normalized_repo = schema.normalize_repo_key(repo_key) or repo_key.strip()
+    if normalized_repo:
+        prefix = r"(?:^|[^A-Za-z0-9_-])" if "/" in normalized_repo else r"(?:^|[^A-Za-z0-9_/-])"
+        patterns.append(rf"(?i){prefix}{re.escape(normalized_repo)}#(\d+)\b")
+    for pattern in patterns:
+        for match in re.finditer(pattern, subject):
+            if int(match.group(1)) in wanted:
+                return True
     return False
 
 
@@ -1524,7 +2076,7 @@ def find_implicit_rework_candidates(
             {
                 "kind": kind,
                 "repo_key": repo_key,
-                "summary": summary,
+                "summary": schema.redact_text(summary),
                 "ts": ts_text,
                 "evidence_ids": list(evidence_ids),
             }
@@ -1546,9 +2098,33 @@ def find_implicit_rework_candidates(
         "ORDER BY ts, sha"
     ).fetchall()
 
-    commits_by_repo: dict[str, list[tuple[Any, ...]]] = {}
+    excluded_cache: dict[str, bool] = {}
+
+    def path_excluded(path: str) -> bool:
+        cached = excluded_cache.get(path)
+        if cached is None:
+            cached = _is_excluded(path, globs)
+            excluded_cache[path] = cached
+        return cached
+
+    commits_by_repo: dict[str, list[tuple[tuple[Any, ...], frozenset[str]]]] = {}
+    commit_times_by_repo: dict[str, list[float]] = {}
+    timed_commits_by_repo: dict[str, list[tuple[float, tuple[Any, ...], frozenset[str]]]] = {}
     for row in commit_rows:
-        commits_by_repo.setdefault(str(row[0]), []).append(tuple(row))
+        raw_repo = str(row[0])
+        normalized_commit_repo = schema.normalize_repo_key(raw_repo) or raw_repo
+        epoch = _parse_ts(row[2])
+        if epoch is not None:
+            file_set = frozenset(
+                path for path in _path_list(_loads_json(row[5])) if not path_excluded(path)
+            )
+            timed_commits_by_repo.setdefault(normalized_commit_repo, []).append(
+                (epoch, tuple(row), file_set)
+            )
+    for normalized_repo, timed in timed_commits_by_repo.items():
+        timed.sort(key=lambda item: (item[0], _string_value(item[1][1])))
+        commit_times_by_repo[normalized_repo] = [epoch for epoch, _row, _files in timed]
+        commits_by_repo[normalized_repo] = [(row, files) for _epoch, row, files in timed]
 
     for row in pr_rows:
         repo_key = str(row[0])
@@ -1576,9 +2152,24 @@ def find_implicit_rework_candidates(
             add("closed_unmerged_pr", repo_key, summary, ts_text, [f"pr:{repo_key}#{number}"])
 
         active_rework = _labels_indicate_rework(labels_json)
-        event_rework, event_ts = _rework_event_info(row[13])
-        if active_rework or event_rework:
-            ts_text = event_ts or _first_ts_text(updated_at, created_at, merged_at, closed_at)
+        rework_episodes = _rework_label_timestamps(row[13], since_epoch, until_epoch)
+        if rework_episodes:
+            for _episode_epoch, episode_ts in rework_episodes:
+                ts_text = episode_ts or _first_ts_text(updated_at, created_at, merged_at, closed_at)
+                summary = (
+                    f"Rework label episode on PR #{number}: {title}"
+                    if title
+                    else (f"Rework label episode on PR #{number}")
+                )
+                add(
+                    "rework_label_episode",
+                    repo_key,
+                    summary,
+                    ts_text,
+                    [f"pr:{repo_key}#{number}"],
+                )
+        elif active_rework and not _rework_label_timestamps(row[13], None, None):
+            ts_text = _first_ts_text(updated_at, created_at, merged_at, closed_at)
             summary = (
                 f"Rework label episode on PR #{number}: {title}"
                 if title
@@ -1597,35 +2188,34 @@ def find_implicit_rework_candidates(
         merged_epoch = _parse_ts(merged_at)
         if merged_epoch is None:
             continue
-        pr_files = {
-            path for path in _path_list(_loads_json(row[5])) if not _is_excluded(path, globs)
-        }
+        pr_files = {path for path in _path_list(_loads_json(row[5])) if not path_excluded(path)}
         if not pr_files:
+            continue
+        if since_epoch is not None and merged_epoch < since_epoch - 72 * 3600:
+            continue
+        if until_epoch is not None and merged_epoch >= until_epoch:
             continue
         closing_numbers = _issue_numbers(_loads_json(row[6]))
         normalized_pr_repo = schema.normalize_repo_key(repo_key) or repo_key
-        for commit_row in commits_by_repo.get(repo_key, []):
-            commit_repo = str(commit_row[0])
-            if (schema.normalize_repo_key(commit_repo) or commit_repo) != normalized_pr_repo:
-                continue
+        commit_times = commit_times_by_repo.get(normalized_pr_repo, [])
+        start_index = bisect.bisect_right(commit_times, merged_epoch)
+        end_limit = merged_epoch + 72 * 3600
+        if until_epoch is not None:
+            end_limit = min(end_limit, until_epoch)
+        end_index = bisect.bisect_right(commit_times, end_limit)
+        for commit_row, commit_files in commits_by_repo.get(normalized_pr_repo, [])[
+            start_index:end_index
+        ]:
             sha = _string_value(commit_row[1])
             if merge_commit_sha and sha == merge_commit_sha:
                 continue
             commit_ts_text = _string_value(commit_row[2])
-            commit_epoch = _parse_ts(commit_ts_text)
-            if commit_epoch is None:
-                continue
-            if not (merged_epoch < commit_epoch <= merged_epoch + 72 * 3600):
-                continue
             subject = _string_value(commit_row[3])
-            commit_files = {
-                path
-                for path in _path_list(_loads_json(commit_row[5]))
-                if not _is_excluded(path, globs)
-            }
             if not pr_files.intersection(commit_files):
                 continue
-            if _FIX_PATTERN.search(subject) or _references_closing_issue(subject, closing_numbers):
+            if _FIX_PATTERN.search(subject) or _references_closing_issue(
+                subject, closing_numbers, repo_key
+            ):
                 summary = f"Post-merge fix commit for PR #{number}: {subject}"
                 add(
                     "post_merge_fix_72h",
@@ -1642,8 +2232,7 @@ def find_implicit_rework_candidates(
         labels_json = row[4]
         created_at = _string_value(row[5])
         updated_at = _string_value(row[6])
-        reopened, reopened_ts = _reopened_info(row[8])
-        if reopened:
+        for _reopened_epoch, reopened_ts in _reopened_timestamps(row[8], since_epoch, until_epoch):
             ts_text = reopened_ts or _first_ts_text(updated_at, created_at)
             summary = (
                 f"Issue #{number} reopened: {title}" if title else (f"Issue #{number} reopened")
@@ -1656,9 +2245,24 @@ def find_implicit_rework_candidates(
                 [f"issue:{repo_key}#{number}"],
             )
         active_rework = _labels_indicate_rework(labels_json)
-        event_rework, event_ts = _rework_event_info(row[9])
-        if active_rework or event_rework:
-            ts_text = event_ts or _first_ts_text(updated_at, created_at)
+        rework_episodes = _rework_label_timestamps(row[9], since_epoch, until_epoch)
+        if rework_episodes:
+            for _episode_epoch, episode_ts in rework_episodes:
+                ts_text = episode_ts or _first_ts_text(updated_at, created_at)
+                summary = (
+                    f"Rework label episode on issue #{number}: {title}"
+                    if title
+                    else (f"Rework label episode on issue #{number}")
+                )
+                add(
+                    "rework_label_episode",
+                    repo_key,
+                    summary,
+                    ts_text,
+                    [f"issue:{repo_key}#{number}"],
+                )
+        elif active_rework and not _rework_label_timestamps(row[9], None, None):
+            ts_text = _first_ts_text(updated_at, created_at)
             summary = (
                 f"Rework label episode on issue #{number}: {title}"
                 if title

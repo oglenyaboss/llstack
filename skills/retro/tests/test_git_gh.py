@@ -5,6 +5,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -456,5 +458,572 @@ def test_find_implicit_rework_candidates() -> None:
 
         second = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(10))
         assert candidates == second
+    finally:
+        conn.close()
+
+
+def test_redaction_covers_git_pr_issue_titles_and_summaries(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "redactrepo")
+    _run_git(repo, "remote", "add", "origin", "https://github.com/org/repo.git")
+    _write(repo / "src" / "app.py", "a = 1\n")
+    _commit(repo, "fix: token=canaryToken", 1)
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 5,
+                            "title": "token=canaryToken",
+                            "state": "MERGED",
+                            "author": {"login": "dev"},
+                            "mergeCommit": {"oid": "m5"},
+                            "commits": [{"oid": "c5"}],
+                            "files": [{"path": "src/app.py"}],
+                            "closingIssuesReferences": [],
+                            "createdAt": iso_at(0),
+                            "mergedAt": iso_at(1),
+                            "updatedAt": iso_at(1),
+                        }
+                    ]
+                )
+            )
+        if "issue" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 6,
+                            "title": "token=canaryToken",
+                            "state": "OPEN",
+                            "createdAt": iso_at(0),
+                            "updatedAt": iso_at(1),
+                        }
+                    ]
+                )
+            )
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(3), as_of=iso_at(20))
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM git_commits WHERE instr(subject, 'canaryToken') > 0"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM gh_prs WHERE instr(title, 'canaryToken') > 0"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM gh_issues WHERE instr(title, 'canaryToken') > 0"
+            ).fetchone()[0]
+            == 0
+        )
+        conn.execute(
+            "INSERT INTO git_commits (repo_key, sha, ts, subject, changed_files_json) "
+            "VALUES ('org/repo', 'rawsha', ?, 'fix: token=canaryToken', ?)",
+            (iso_at(2), json.dumps(["src/app.py"])),
+        )
+        conn.commit()
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(3))
+        assert "canaryToken" not in str(candidates)
+        assert candidates
+    finally:
+        conn.close()
+
+
+def test_failed_github_requests_preserve_events_and_cursor() -> None:
+    events = [{"event": "reopened", "created_at": iso_at(4)}]
+    state: dict[str, Any] = {"phase": 1}
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "issue" in argv and "list" in argv:
+            if state["phase"] == 3:
+                return _completed("", returncode=1, stderr="issue list failed")
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 12,
+                            "title": "Bug",
+                            "state": "OPEN",
+                            "createdAt": iso_at(1),
+                            "updatedAt": iso_at(4),
+                        }
+                    ]
+                )
+            )
+        if "api" in argv:
+            if state["phase"] == 2:
+                return _completed("", returncode=1, stderr="events failed")
+            return _completed(json.dumps(events))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(6), runner=fake)
+        before = conn.execute(
+            "SELECT reopened_events_json, rework_label_events_json FROM gh_issues WHERE number = 12"
+        ).fetchone()
+        cursor_before = conn.execute(
+            "SELECT cursor FROM sources WHERE source = 'github'"
+        ).fetchone()
+        assert before is not None and json.loads(before[0])
+        assert cursor_before is not None and cursor_before[0] == iso_at(6)
+
+        state["phase"] = 2
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(8), runner=fake)
+        after = conn.execute(
+            "SELECT reopened_events_json, rework_label_events_json FROM gh_issues WHERE number = 12"
+        ).fetchone()
+        source = conn.execute(
+            "SELECT status, cursor FROM sources WHERE source = 'github'"
+        ).fetchone()
+        assert after == before
+        assert source is not None and source[0] != "ok" and source[1] == iso_at(6)
+
+        state["phase"] = 3
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(9), runner=fake)
+        after3 = conn.execute(
+            "SELECT reopened_events_json, rework_label_events_json FROM gh_issues WHERE number = 12"
+        ).fetchone()
+        source3 = conn.execute(
+            "SELECT status, cursor FROM sources WHERE source = 'github'"
+        ).fetchone()
+        assert after3 == before
+        assert source3 is not None and source3[0] != "ok" and source3[1] == iso_at(6)
+    finally:
+        conn.close()
+
+
+def test_rework_window_filtering_before_collapse() -> None:
+    conn = _db()
+    try:
+        conn.execute(
+            "INSERT INTO gh_issues (repo_key, number, title, state, labels_json, created_at, "
+            "updated_at, reopened_events_json, rework_label_events_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "org/repo",
+                12,
+                "Bug",
+                "open",
+                json.dumps([]),
+                iso_at(0),
+                iso_at(5),
+                json.dumps(
+                    [
+                        {"event": "reopened", "created_at": iso_at(2)},
+                        {"event": "reopened", "created_at": iso_at(4)},
+                    ]
+                ),
+                json.dumps(
+                    [
+                        {
+                            "event": "labeled",
+                            "label": {"name": "needs-info"},
+                            "created_at": iso_at(1),
+                        },
+                        {"event": "labeled", "label": {"name": "rework"}, "created_at": iso_at(4)},
+                        {
+                            "event": "unlabeled",
+                            "label": {"name": "rework"},
+                            "created_at": iso_at(5),
+                        },
+                    ]
+                ),
+            ),
+        )
+        conn.commit()
+        late = git_gh.find_implicit_rework_candidates(conn, iso_at(3), iso_at(6))
+        late_kinds = {(str(item["kind"]), str(item["ts"])) for item in late}
+        assert ("reopened_issue", iso_at(4)) in late_kinds
+        assert ("rework_label_episode", iso_at(4)) in late_kinds
+        early = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(3))
+        assert [(str(item["kind"]), str(item["ts"])) for item in early] == [
+            ("reopened_issue", iso_at(2))
+        ]
+    finally:
+        conn.close()
+
+
+def test_item_updated_after_until_still_collects_events() -> None:
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "issue" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 7,
+                            "title": "Bug",
+                            "state": "OPEN",
+                            "createdAt": iso_at(0),
+                            "updatedAt": iso_at(10),
+                        }
+                    ]
+                )
+            )
+        if "api" in argv:
+            return _completed(json.dumps([{"event": "reopened", "created_at": iso_at(4)}]))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(3), iso_at(6), runner=fake)
+        row = conn.execute("SELECT reopened_events_json FROM gh_issues WHERE number = 7").fetchone()
+        assert row is not None and json.loads(row[0])
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(3), iso_at(6))
+        assert [(str(item["kind"]), str(item["ts"])) for item in candidates] == [
+            ("reopened_issue", iso_at(4))
+        ]
+    finally:
+        conn.close()
+
+
+def test_pr_files_paged_beyond_100() -> None:
+    files = [{"path": f"f{i}"} for i in range(100)]
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 5,
+                            "title": "Feat",
+                            "state": "MERGED",
+                            "mergeCommit": {"oid": "m5"},
+                            "commits": [{"oid": "c5"}],
+                            "files": files,
+                            "closingIssuesReferences": [],
+                            "createdAt": iso_at(0),
+                            "mergedAt": iso_at(1),
+                            "updatedAt": iso_at(1),
+                        }
+                    ]
+                )
+            )
+        if "/pulls/5/files" in joined:
+            return _completed(json.dumps([{"filename": f"f{i}"} for i in range(101)]))
+        if "api" in argv:
+            return _completed("[]")
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        row = conn.execute("SELECT changed_files_json FROM gh_prs WHERE number = 5").fetchone()
+        assert row is not None
+        stored = json.loads(row[0])
+        assert len(stored) == 101 and "f100" in stored
+        conn.execute(
+            "INSERT INTO git_commits (repo_key, sha, ts, subject, changed_files_json) "
+            "VALUES ('org/repo', 'fixsha', ?, 'fix: followup', ?)",
+            (iso_at(2), json.dumps(["f100"])),
+        )
+        conn.commit()
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(3))
+        assert any(item["kind"] == "post_merge_fix_72h" for item in candidates)
+    finally:
+        conn.close()
+
+
+def test_github_full_page_graphql_fallback_adds_oldest_item() -> None:
+    primary = [
+        {
+            "number": number,
+            "title": "Old",
+            "state": "CLOSED",
+            "files": [],
+            "commits": [],
+            "closingIssuesReferences": [],
+            "createdAt": iso_at(-30),
+            "updatedAt": iso_at(-30),
+        }
+        for number in range(1001, 1, -1)
+    ]
+    oldest = {
+        "number": 1,
+        "title": "Oldest",
+        "state": "CLOSED",
+        "createdAt": iso_at(-30),
+        "updatedAt": iso_at(1),
+    }
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "graphql" in argv:
+            return _completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequests": {
+                                    "nodes": [oldest],
+                                    "pageInfo": {"hasNextPage": False, "endCursor": "x"},
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        if "pr" in argv and "list" in argv:
+            return _completed(json.dumps(primary))
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(3), runner=fake)
+        row = conn.execute("SELECT number FROM gh_prs WHERE number = 1").fetchone()
+        assert row is not None
+    finally:
+        conn.close()
+
+
+def test_non_ascii_git_paths_excluded_and_overlap(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "unicode")
+    _run_git(repo, "remote", "add", "origin", "https://github.com/org/repo.git")
+    _write(repo / "src" / "é.py", "line\n")
+    _write(repo / "é" / "uv.lock", "lock\n" * 51)
+    _commit(repo, "fix: unicode", 2)
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(3), as_of=iso_at(20))
+        row = conn.execute("SELECT changed_files_json, added_lines FROM git_commits").fetchone()
+        assert row is not None
+        assert json.loads(row[0]) == ["src/é.py"]
+        assert row[1] == 1
+        conn.execute(
+            "INSERT INTO gh_prs (repo_key, number, merged_at, changed_files_json) "
+            "VALUES (?, ?, ?, ?)",
+            ("org/repo", 1, iso_at(1), json.dumps(["src/é.py"])),
+        )
+        conn.commit()
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(3))
+        assert any(item["kind"] == "post_merge_fix_72h" for item in candidates)
+        assert (
+            git_gh.compute_keep_rate(repo, iso_at(0), iso_at(3), as_of=iso_at(20))[
+                "mature_7d_added"
+            ]
+            == 1
+        )
+    finally:
+        conn.close()
+
+
+def test_git_rename_non_ascii_uses_new_path(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "renameunicode")
+    _write(repo / "é.txt", "a\nb\nc\n")
+    _commit(repo, "initial", 0)
+    os.rename(repo / "é.txt", repo / "é2.txt")
+    _commit(repo, "rename é", 1)
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(2), as_of=iso_at(20))
+        row = conn.execute(
+            "SELECT changed_files_json FROM git_commits WHERE subject = 'rename é'"
+        ).fetchone()
+        assert row is not None
+        assert json.loads(row[0]) == ["é2.txt"]
+    finally:
+        conn.close()
+
+
+def test_merge_only_deletion_counts_in_keep_rate(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "mergeevil")
+    _write(repo / "f", "first\nsecond\n")
+    _commit(repo, "cohort", 0)
+    _run_git(repo, "branch", "other")
+    _write(repo / "b", "b\n")
+    _commit(repo, "main", 1)
+    _run_git(repo, "checkout", "other")
+    _write(repo / "c", "c\n")
+    _commit(repo, "other", 1)
+    _run_git(repo, "checkout", "main")
+    _run_git(repo, "merge", "--no-ff", "--no-commit", "other", day=2)
+    _write(repo / "f", "first\n")
+    _commit(repo, "fix: remove second", 2)
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(3), as_of=iso_at(20))
+        row = conn.execute(
+            "SELECT changed_files_json, deleted_lines FROM git_commits WHERE subject LIKE 'fix%'"
+        ).fetchone()
+        assert row is not None
+        assert json.loads(row[0]) == ["f"]
+        assert row[1] == 1
+        result = git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1), as_of=iso_at(20))
+        assert result["keep_rate_7d_pct"] == pytest.approx(50.0)
+        assert result["keep_rate_14d_pct"] == pytest.approx(50.0)
+    finally:
+        conn.close()
+
+
+def test_backdated_intermediate_commit_keeps_ancestor(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "skew")
+    _write(repo / "a", "line\n")
+    _commit(repo, "cohort", 0)
+    _write(repo / "b", "line\n")
+    _commit(repo, "skewed", -5)
+    _write(repo / "a", "")
+    _commit(repo, "remove", 1)
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(1), as_of=iso_at(20))
+        subjects = {row[0] for row in conn.execute("SELECT subject FROM git_commits").fetchall()}
+        assert subjects == {"cohort", "remove"}
+        result = git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1), as_of=iso_at(20))
+        assert result["mature_7d_added"] == 1
+        assert result["keep_rate_7d_pct"] == pytest.approx(0.0)
+    finally:
+        conn.close()
+
+
+def test_keep_rate_requires_valid_as_of(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "young")
+    _write(repo / "a", "line\n")
+    _commit(repo, "start", 0)
+    with pytest.raises(ValueError):
+        git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1), as_of="bad")
+    with pytest.raises(ValueError):
+        git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1))
+    conn = _db()
+    try:
+        with pytest.raises(ValueError):
+            git_gh.compute_keep_rate_from_db(conn, iso_at(0), iso_at(1), as_of="bad")
+        with pytest.raises(ValueError):
+            git_gh.compute_keep_rate_from_db(conn, iso_at(0), iso_at(1))
+    finally:
+        conn.close()
+
+
+def test_keep_rate_200_linear_commits_fast() -> None:
+    log = "".join(
+        f"\x1e{i}\x1f{i - 1}\x1f{1704067200 + i}\x1fsubject\n1\t1\tsrc/app.py\n" for i in range(200)
+    )
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return _completed(log)
+
+    start = time.monotonic()
+    result = git_gh.compute_keep_rate(".", iso_at(0), iso_at(1), as_of=iso_at(16), runner=fake)
+    elapsed = time.monotonic() - start
+    assert result["mature_7d_added"] == 200
+    assert elapsed < 0.3
+
+
+def test_closing_issue_matcher_rejects_bare_and_cross_repo() -> None:
+    conn = _db()
+    try:
+        conn.execute(
+            "INSERT INTO gh_prs (repo_key, number, merged_at, changed_files_json, "
+            "closing_issues_json) "
+            "VALUES ('org/repo', 2, ?, ?, '[7]')",
+            (iso_at(0), json.dumps(["f"])),
+        )
+        subjects = [
+            "feat: close 7 windows",
+            "feat: other/repo#7",
+            "feat: #7",
+            "feat: org/repo#7",
+            "feat: close 8 windows",
+        ]
+        for index, subject in enumerate(subjects):
+            conn.execute(
+                "INSERT INTO git_commits (repo_key, sha, ts, subject, changed_files_json) "
+                "VALUES ('org/repo', ?, ?, ?, ?)",
+                (str(index), iso_at(1), subject, json.dumps(["f"])),
+            )
+        conn.commit()
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(6))
+        summaries = [str(item["summary"]) for item in candidates]
+        assert any("#7" in summary and "close 7 windows" not in summary for summary in summaries)
+        assert sum(1 for item in candidates if item["kind"] == "post_merge_fix_72h") == 2
+        assert not any("close 7 windows" in summary for summary in summaries)
+        assert not any("other/repo#7" in summary for summary in summaries)
+    finally:
+        conn.close()
+
+
+def test_non_github_remote_never_invokes_gh() -> None:
+    calls: list[list[str]] = []
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return _completed("")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(
+            conn,
+            [
+                "https://gitlab.example.invalid/team/private.git",
+                "git@other.invalid:x/y.git",
+            ],
+            iso_at(0),
+            iso_at(6),
+            runner=fake,
+        )
+        assert calls == []
+        assert conn.execute("SELECT COUNT(*) FROM gh_prs").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_runner_called_with_single_argument(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "young")
+    _write(repo / "a", "line\n")
+    _commit(repo, "start", 0)
+
+    def real_run(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(argv, capture_output=True, text=True)
+
+    def fake(
+        argv: list[str],
+        helper: Callable[[list[str]], subprocess.CompletedProcess[str]] = real_run,
+    ) -> subprocess.CompletedProcess[str]:
+        return helper(argv)
+
+    result = git_gh.compute_keep_rate(repo, iso_at(0), iso_at(1), as_of=iso_at(20), runner=fake)
+    assert result["mature_7d_added"] == 1
+
+
+def test_find_candidates_200_prs_2000_commits_fast() -> None:
+    conn = _db()
+    try:
+        conn.executemany(
+            "INSERT INTO gh_prs (repo_key, number, merged_at, changed_files_json) "
+            "VALUES ('org/repo', ?, ?, '[\"f\"]')",
+            [(index, iso_at(-120)) for index in range(200)],
+        )
+        conn.executemany(
+            "INSERT INTO git_commits (repo_key, sha, ts, subject, changed_files_json) "
+            "VALUES ('org/repo', ?, ?, 'feat: x', '[\"f\"]')",
+            [(str(index), iso_at(1)) for index in range(2000)],
+        )
+        conn.commit()
+        start = time.monotonic()
+        candidates = git_gh.find_implicit_rework_candidates(conn, iso_at(0), iso_at(10))
+        elapsed = time.monotonic() - start
+        assert candidates == []
+        assert elapsed < 0.2
     finally:
         conn.close()
