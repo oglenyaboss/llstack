@@ -1166,6 +1166,111 @@ def test_rest_commit_cap_continues_via_graphql_pagination() -> None:
         conn.close()
 
 
+def test_graphql_pr_values_cursor_pagination_uses_raw_cursor_flags() -> None:
+    pr_argv: list[list[str]] = []
+
+    def fake_pr(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        pr_argv.append(list(argv))
+        joined = " ".join(argv)
+        if "cursor=MTAw" in joined:
+            nodes = [{"path": "src/b.py"}]
+            has_next = False
+            end_cursor = "MjAw"
+        else:
+            nodes = [{"path": "src/a.py"}]
+            has_next = True
+            end_cursor = "MTAw"
+        return _completed(
+            json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "number": 5,
+                                "files": {
+                                    "nodes": nodes,
+                                    "pageInfo": {
+                                        "hasNextPage": has_next,
+                                        "endCursor": end_cursor,
+                                    },
+                                },
+                            }
+                        }
+                    }
+                }
+            )
+        )
+
+    values, complete, error = git_gh._fetch_graphql_pr_values(fake_pr, "org/repo", 5, "files")
+    assert values == ["src/a.py", "src/b.py"]
+    assert complete
+    assert error == ""
+    assert len(pr_argv) == 2
+    for argv in pr_argv:
+        joined = " ".join(argv)
+        assert "pullRequest(number:$num)" in joined
+        assert "pullRequests(" not in joined
+        assert "$endCursor" not in joined
+        assert "endCursor=" not in joined
+        assert "limit=1" not in argv
+    assert any(
+        pr_argv[1][index : index + 2] == ["-f", "cursor=MTAw"]
+        for index in range(len(pr_argv[1]) - 1)
+    )
+    assert not any(
+        pr_argv[1][index : index + 2] == ["-F", "cursor=MTAw"]
+        for index in range(len(pr_argv[1]) - 1)
+    )
+
+    items_argv: list[list[str]] = []
+
+    def fake_items(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        items_argv.append(list(argv))
+        joined = " ".join(argv)
+        if "endCursor=Y3Vyc29y" in joined:
+            nodes = [{"number": 2}]
+            has_next = False
+            end_cursor = "eA=="
+        else:
+            nodes = [{"number": 1}]
+            has_next = True
+            end_cursor = "Y3Vyc29y"
+        return _completed(
+            json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "nodes": nodes,
+                                "pageInfo": {
+                                    "hasNextPage": has_next,
+                                    "endCursor": end_cursor,
+                                },
+                                "totalCount": 2,
+                            }
+                        }
+                    }
+                }
+            )
+        )
+
+    items, items_complete, items_error = git_gh._graphql_items(
+        fake_items, "org/repo", "pullRequests"
+    )
+    assert [item.get("number") for item in items] == [1, 2]
+    assert items_complete
+    assert items_error == ""
+    assert len(items_argv) == 2
+    assert any(
+        items_argv[1][index : index + 2] == ["-f", "endCursor=Y3Vyc29y"]
+        for index in range(len(items_argv[1]) - 1)
+    )
+    assert not any(
+        items_argv[1][index : index + 2] == ["-F", "endCursor=Y3Vyc29y"]
+        for index in range(len(items_argv[1]) - 1)
+    )
+
+
 def test_graphql_overflow_paginates_past_100_pages() -> None:
     pages: list[int] = []
 

@@ -22,6 +22,9 @@ _PACKED_CATEGORIES = (
     "anomalies",
     "human_turn_excerpts",
 )
+_PHASE1_MAX_EXCERPTS = 25
+_PHASE1_MAX_ANOMALIES = 20
+_PHASE1_MIN_CLEAN_TASKS = 5
 _RELATIVE_WINDOW = re.compile(r"(\d+)([dhms])")
 _OUTCOMES = (
     "ok",
@@ -1763,14 +1766,22 @@ def _build_tasks(
         if str(row.get("event") or "").strip().lower() == "ask"
         and _in_window(row.get("ts"), since_dt, until_dt)
     ]
+
+    def _lead_session_in_report_window(row: dict[str, Any]) -> bool:
+        if _in_window(row.get("started_at"), since_dt, until_dt) or _in_window(
+            row.get("ended_at"), since_dt, until_dt
+        ):
+            return True
+        started = parse_ts(row.get("started_at"))
+        ended = parse_ts(row.get("ended_at"))
+        return (
+            started is not None and ended is not None and started < until_dt and ended >= since_dt
+        )
+
     lead_sessions = [
         row
         for row in tables["lead_sessions"]
-        if str(row.get("role") or "").strip() == "lead"
-        and (
-            _in_window(row.get("started_at"), since_dt, until_dt)
-            or _in_window(row.get("ended_at"), since_dt, until_dt)
-        )
+        if str(row.get("role") or "").strip() == "lead" and _lead_session_in_report_window(row)
     ]
     checkout_by_path, checkout_paths = _checkout_maps(tables)
     checkout_cache: dict[str, str] = {}
@@ -1817,29 +1828,73 @@ def _build_tasks(
         for key in keys:
             leads_by_repo[key].append(row)
 
-    def linked_for(repo_key: str, head_ref: str = "") -> tuple[list[str], list[str], int]:
+    def linked_for(
+        repo_key: str, head_ref: str = "", window_start: str = "", window_end: str = ""
+    ) -> tuple[list[str], list[str], int]:
         normalized = schema.normalize_repo_key(repo_key) or repo_key
-        matched_rows = list(asks_by_repo.get(normalized, [])) if normalized else list(asks)
-        if head_ref:
-            branch_rows = [row for row in matched_rows if str(row.get("branch") or "") == head_ref]
-            if branch_rows:
-                matched_rows = branch_rows
+        base_rows = list(asks_by_repo.get(normalized, [])) if normalized else list(asks)
+        window_start_dt = parse_ts(window_start) or parse_ts(window_end)
+        window_end_dt = parse_ts(window_end) or parse_ts(window_start)
+        window_lo = window_start_dt - timedelta(hours=24) if window_start_dt is not None else None
+        window_hi = window_end_dt + timedelta(hours=24) if window_end_dt is not None else None
+        if window_lo is not None or window_hi is not None:
+            window_rows: list[dict[str, Any]] = []
+            for row in base_rows:
+                moment = parse_ts(row.get("ts"))
+                if moment is None:
+                    continue
+                if window_lo is not None and moment < window_lo:
+                    continue
+                if window_hi is not None and moment > window_hi:
+                    continue
+                window_rows.append(row)
+            if window_rows:
+                if head_ref:
+                    branch_rows = [
+                        row for row in window_rows if str(row.get("branch") or "") == head_ref
+                    ]
+                    matched_rows = branch_rows if branch_rows else window_rows
+                else:
+                    matched_rows = window_rows
+            else:
+                matched_rows = base_rows
+        elif head_ref:
+            branch_rows = [row for row in base_rows if str(row.get("branch") or "") == head_ref]
+            matched_rows = branch_rows if branch_rows else base_rows
+        else:
+            matched_rows = base_rows
         matched_rows.sort(key=lambda r: (format_ts(r.get("ts")), str(r.get("event_id") or "")))
         matched_count = len(matched_rows)
         hd_ids: list[str] = []
         lead_ids: list[str] = []
-        for row in matched_rows[:20]:
+        for row in matched_rows:
+            if len(hd_ids) >= 5 and len(lead_ids) >= 5:
+                break
             event_id = str(row.get("event_id") or "")
-            if event_id and event_id not in hd_ids:
+            if event_id and event_id not in hd_ids and len(hd_ids) < 5:
                 hd_ids.append(event_id)
             lead_session = str(row.get("lead_session") or "")
-            if lead_session and lead_session not in lead_ids and len(lead_ids) < 20:
+            if lead_session and lead_session not in lead_ids and len(lead_ids) < 5:
                 lead_ids.append(lead_session)
         if not lead_ids:
             candidate_leads = leads_by_repo.get(normalized, []) if normalized else lead_sessions
+            if window_lo is not None or window_hi is not None:
+                window_leads: list[dict[str, Any]] = []
+                for row in candidate_leads:
+                    started = parse_ts(row.get("started_at"))
+                    ended = parse_ts(row.get("ended_at")) or started
+                    if started is None and ended is None:
+                        continue
+                    if window_hi is not None and started is not None and started > window_hi:
+                        continue
+                    if window_lo is not None and ended is not None and ended < window_lo:
+                        continue
+                    window_leads.append(row)
+                if window_leads:
+                    candidate_leads = window_leads
             for row in candidate_leads:
                 session_id = str(row.get("session_id") or "")
-                if session_id and session_id not in lead_ids and len(lead_ids) < 20:
+                if session_id and session_id not in lead_ids and len(lead_ids) < 5:
                     lead_ids.append(session_id)
         return hd_ids, lead_ids, matched_count
 
@@ -1876,8 +1931,13 @@ def _build_tasks(
             outcome = "closed_unmerged"
         else:
             outcome = "open"
-        hd_ids, lead_ids, hd_matched = linked_for(repo_key, str(row.get("head_ref") or ""))
-        files = _changed_files(row.get("changed_files_json"))
+        hd_ids, lead_ids, hd_matched = linked_for(
+            repo_key,
+            str(row.get("head_ref") or ""),
+            str(row.get("created_at") or ""),
+            merged_at or str(row.get("closed_at") or row.get("created_at") or ""),
+        )
+        files = _changed_files(row.get("changed_files_json"))[:10]
         task: dict[str, Any] = {
             "repo_key": repo_key,
             "issue_ids": _issue_ids(row.get("closing_issues_json")),
@@ -1954,7 +2014,7 @@ def _build_tasks(
         cand_created_at = ""
         if pr_row is not None:
             cand_sha = str(pr_row.get("merge_commit_sha") or "")
-            cand_files = _changed_files(pr_row.get("changed_files_json"))
+            cand_files = _changed_files(pr_row.get("changed_files_json"))[:10]
             for issue_id in _issue_ids(pr_row.get("closing_issues_json")):
                 if issue_id not in cand_issue_ids:
                     cand_issue_ids.append(issue_id)
@@ -1965,7 +2025,15 @@ def _build_tasks(
             cand_merged_at = str(pr_row.get("merged_at") or "")
             cand_closed_at = str(pr_row.get("closed_at") or "")
             cand_created_at = str(pr_row.get("created_at") or "")
-        hd_ids, lead_ids, hd_matched = linked_for(repo_part)
+        if pr_row is not None:
+            hd_ids, lead_ids, hd_matched = linked_for(
+                repo_part,
+                "",
+                cand_created_at,
+                cand_merged_at or cand_closed_at or cand_created_at,
+            )
+        else:
+            hd_ids, lead_ids, hd_matched = linked_for(repo_part)
         tasks.append(
             {
                 "repo_key": repo_part,
@@ -1991,14 +2059,26 @@ def _build_tasks(
                 "kind": str(candidate.get("kind") or ""),
             }
         )
-    tasks.sort(
+    outcome_rank = {"implicit_rework": 0, "closed_unmerged": 1, "open": 2}
+    non_clean = [item for item in tasks if item.get("outcome") != "clean_merged"]
+    clean = [item for item in tasks if item.get("outcome") == "clean_merged"]
+    non_clean.sort(
         key=lambda item: (
+            outcome_rank.get(str(item.get("outcome") or ""), 3),
             str(item.get("ts") or ""),
             str(item.get("repo_key") or ""),
             str(item.get("pr_id") or ""),
         )
     )
-    return tasks
+    clean.sort(
+        key=lambda item: (
+            str(item.get("ts") or ""),
+            str(item.get("repo_key") or ""),
+            str(item.get("pr_id") or ""),
+        ),
+        reverse=True,
+    )
+    return non_clean + clean
 
 
 def _packet_size(packet: dict[str, Any]) -> int:
@@ -2235,7 +2315,48 @@ def build_packet(
 
     packet["truncated_counts"] = {}
     if max_bytes and max_bytes > 0 and _over_budget():
-        for category in reversed(_PACKED_CATEGORIES):
+
+        def _trim_to_floor(category: str, floor: int) -> None:
+            items = packet.get(category)
+            if not isinstance(items, list) or len(items) <= floor:
+                return
+            orig_items = list(items)
+            orig_len = len(orig_items)
+            base_truncated = truncated[category]
+            packet[category] = orig_items[:floor]
+            truncated[category] = base_truncated + (orig_len - floor)
+            _sync_truncated()
+            if _over_budget():
+                return
+            lo = floor
+            hi = orig_len
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                packet[category] = orig_items[:mid]
+                truncated[category] = base_truncated + (orig_len - mid)
+                _sync_truncated()
+                if _over_budget():
+                    hi = mid
+                else:
+                    lo = mid
+            packet[category] = orig_items[:lo]
+            truncated[category] = base_truncated + (orig_len - lo)
+            _sync_truncated()
+
+        _trim_to_floor("human_turn_excerpts", _PHASE1_MAX_EXCERPTS)
+        if _over_budget():
+            _trim_to_floor("anomalies", _PHASE1_MAX_ANOMALIES)
+        if _over_budget():
+            current_tasks = packet.get("tasks")
+            non_clean_count = 0
+            if isinstance(current_tasks, list):
+                for item in current_tasks:
+                    if isinstance(item, dict) and item.get("outcome") != "clean_merged":
+                        non_clean_count += 1
+                    else:
+                        break
+            _trim_to_floor("tasks", non_clean_count + _PHASE1_MIN_CLEAN_TASKS)
+        for category in reversed(_PACKED_CATEGORIES) if _over_budget() else []:
             if not _over_budget():
                 break
             items = packet.get(category)
@@ -2243,8 +2364,9 @@ def build_packet(
                 continue
             orig_items = list(items)
             orig_len = len(orig_items)
+            base_truncated = truncated[category]
             packet[category] = []
-            truncated[category] = orig_len
+            truncated[category] = base_truncated + orig_len
             _sync_truncated()
             if _over_budget():
                 continue
@@ -2253,14 +2375,14 @@ def build_packet(
             while hi - lo > 1:
                 mid = (lo + hi) // 2
                 packet[category] = orig_items[:mid]
-                truncated[category] = orig_len - mid
+                truncated[category] = base_truncated + (orig_len - mid)
                 _sync_truncated()
                 if _over_budget():
                     hi = mid
                 else:
                     lo = mid
             packet[category] = orig_items[:lo]
-            truncated[category] = orig_len - lo
+            truncated[category] = base_truncated + (orig_len - lo)
             _sync_truncated()
         while _over_budget():
             dropped = False
