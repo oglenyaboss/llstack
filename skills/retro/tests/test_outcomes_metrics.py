@@ -1831,8 +1831,16 @@ def test_signal_first_task_order_and_caps() -> None:
             ]
         )
         asks: list[dict[str, Any]] = [
-            _ask("in-window-1", "2026-12-18T10:00:00+05:00", final_outcome="ok", ask_id="in-1"),
-            _ask("in-window-2", "2026-12-18T11:00:00+05:00", final_outcome="ok", ask_id="in-2"),
+            dict(
+                _ask(
+                    f"in-window-{index}",
+                    f"2026-12-18T10:{index:02d}:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"in-{index}",
+                ),
+                lead_session=f"lead-in-{index}",
+            )
+            for index in range(6)
         ]
         for index in range(6):
             asks.append(
@@ -1857,10 +1865,106 @@ def test_signal_first_task_order_and_caps() -> None:
         late = by_pr["org/repo#16"]
         assert late["outcome"] == "clean_merged"
         assert len(late["changed_files"]) == 10
-        assert "in-window-1" in late["hd_event_ids"]
-        assert "in-window-2" in late["hd_event_ids"]
-        assert len(late["hd_event_ids"]) <= 5
-        assert late["hd_event_count"] == 2
+        assert "in-window-0" in late["hd_event_ids"]
+        assert "in-window-5" not in late["hd_event_ids"]
+        assert len(late["hd_event_ids"]) == 5
+        assert len(late["lead_session_ids"]) == 5
+        assert late["hd_event_count"] == 6
+        assert not any(f"old-{index}" in late["hd_event_ids"] for index in range(6))
+    finally:
+        store.close()
+
+
+def test_spanning_lead_session_links_to_pr_without_asks() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 17,
+                    "title": "Late PR",
+                    "state": "merged",
+                    "merge_commit_sha": "merge17",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-17T09:00:00+05:00",
+                    "merged_at": "2026-12-17T20:00:00+05:00",
+                    "closed_at": "2026-12-17T20:00:00+05:00",
+                }
+            ]
+        )
+        store.upsert_lead_sessions(
+            [
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "spanning-lead",
+                    "role": "lead",
+                    "repo_key": "org/repo",
+                    "cwd": "org/repo",
+                    "started_at": "2026-12-10T09:00:00+05:00",
+                    "ended_at": "2026-12-20T09:00:00+05:00",
+                }
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL)
+        task = next(item for item in packet["tasks"] if item.get("pr_id") == "org/repo#17")
+        assert task["hd_event_ids"] == ["unknown"]
+        assert task["lead_session_ids"] == ["spanning-lead"]
+    finally:
+        store.close()
+
+
+def test_stale_branch_match_does_not_override_in_window_ask() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 17,
+                    "title": "Late PR",
+                    "state": "merged",
+                    "merge_commit_sha": "merge17",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "head_ref": "work",
+                    "created_at": "2026-12-17T09:00:00+05:00",
+                    "merged_at": "2026-12-17T20:00:00+05:00",
+                    "closed_at": "2026-12-17T20:00:00+05:00",
+                }
+            ]
+        )
+        store.upsert_hd_events(
+            [
+                dict(
+                    _ask(
+                        "stale-work-ask",
+                        "2026-12-12T10:00:00+05:00",
+                        final_outcome="ok",
+                        ask_id="stale-work",
+                    ),
+                    branch="work",
+                ),
+                dict(
+                    _ask(
+                        "in-window-ask",
+                        "2026-12-17T10:00:00+05:00",
+                        final_outcome="ok",
+                        ask_id="in-window",
+                    ),
+                    branch="",
+                ),
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL)
+        task = next(item for item in packet["tasks"] if item.get("pr_id") == "org/repo#17")
+        assert task["hd_event_ids"] == ["in-window-ask"]
+        assert task["hd_event_count"] == 1
+        assert "stale-work-ask" not in task["hd_event_ids"]
     finally:
         store.close()
 

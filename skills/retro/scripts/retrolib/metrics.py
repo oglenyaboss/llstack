@@ -1766,14 +1766,22 @@ def _build_tasks(
         if str(row.get("event") or "").strip().lower() == "ask"
         and _in_window(row.get("ts"), since_dt, until_dt)
     ]
+
+    def _lead_session_in_report_window(row: dict[str, Any]) -> bool:
+        if _in_window(row.get("started_at"), since_dt, until_dt) or _in_window(
+            row.get("ended_at"), since_dt, until_dt
+        ):
+            return True
+        started = parse_ts(row.get("started_at"))
+        ended = parse_ts(row.get("ended_at"))
+        return (
+            started is not None and ended is not None and started < until_dt and ended >= since_dt
+        )
+
     lead_sessions = [
         row
         for row in tables["lead_sessions"]
-        if str(row.get("role") or "").strip() == "lead"
-        and (
-            _in_window(row.get("started_at"), since_dt, until_dt)
-            or _in_window(row.get("ended_at"), since_dt, until_dt)
-        )
+        if str(row.get("role") or "").strip() == "lead" and _lead_session_in_report_window(row)
     ]
     checkout_by_path, checkout_paths = _checkout_maps(tables)
     checkout_cache: dict[str, str] = {}
@@ -1824,18 +1832,14 @@ def _build_tasks(
         repo_key: str, head_ref: str = "", window_start: str = "", window_end: str = ""
     ) -> tuple[list[str], list[str], int]:
         normalized = schema.normalize_repo_key(repo_key) or repo_key
-        matched_rows = list(asks_by_repo.get(normalized, [])) if normalized else list(asks)
-        if head_ref:
-            branch_rows = [row for row in matched_rows if str(row.get("branch") or "") == head_ref]
-            if branch_rows:
-                matched_rows = branch_rows
+        base_rows = list(asks_by_repo.get(normalized, [])) if normalized else list(asks)
         window_start_dt = parse_ts(window_start) or parse_ts(window_end)
         window_end_dt = parse_ts(window_end) or parse_ts(window_start)
         window_lo = window_start_dt - timedelta(hours=24) if window_start_dt is not None else None
         window_hi = window_end_dt + timedelta(hours=24) if window_end_dt is not None else None
         if window_lo is not None or window_hi is not None:
             window_rows: list[dict[str, Any]] = []
-            for row in matched_rows:
+            for row in base_rows:
                 moment = parse_ts(row.get("ts"))
                 if moment is None:
                     continue
@@ -1845,7 +1849,20 @@ def _build_tasks(
                     continue
                 window_rows.append(row)
             if window_rows:
-                matched_rows = window_rows
+                if head_ref:
+                    branch_rows = [
+                        row for row in window_rows if str(row.get("branch") or "") == head_ref
+                    ]
+                    matched_rows = branch_rows if branch_rows else window_rows
+                else:
+                    matched_rows = window_rows
+            else:
+                matched_rows = base_rows
+        elif head_ref:
+            branch_rows = [row for row in base_rows if str(row.get("branch") or "") == head_ref]
+            matched_rows = branch_rows if branch_rows else base_rows
+        else:
+            matched_rows = base_rows
         matched_rows.sort(key=lambda r: (format_ts(r.get("ts")), str(r.get("event_id") or "")))
         matched_count = len(matched_rows)
         hd_ids: list[str] = []
