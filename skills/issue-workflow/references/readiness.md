@@ -76,7 +76,9 @@ For UI tickets: distinguish a new user-visible layout or interaction choice (nee
 
 Template: [../templates/issue-ready.md](../templates/issue-ready.md).
 
-### Epic research & brainstorm
+### Epic research & brainstorm (Discovery)
+
+This stage chooses the product result; it does not plan or execute the epic. Record it in one issue: the `D<n>` section carries the original goal, the outcomes and constraints, and the scenario IDs, and beside it — never by rewriting `D<n>` — the engineering plan, the coverage map, the status, the journal, and the Acceptance Pack. Stage detail belongs to the stage references (`discovery.md`, `planning.md`, `execution-loop.md`), not here.
 
 Before brainstorming an epic with the owner, exhaust every obtainable source:
 
@@ -89,6 +91,8 @@ Mark unknown checkable facts `unverified/blocked` in the parent — carry them a
 Challenge weak or over-complex framing directly, with concrete arguments and evidence. Present each genuine fork as a compact trade-off table (`Option | Upside | Cost / risk`) including a simpler/alternative option, a clear recommendation, and a switch condition. When the owner overrides the recommendation, state the concrete cost or risk once, then lock their choice verbatim without looping.
 
 Record the settled 1-screen Epic Contract in the parent per [../templates/epic-container.md](../templates/epic-container.md): the owner signs the contract, not each child brief. Children inherit the `L#` IDs and keep executable nine-section briefs. The contract includes the Wave 0 live-surface pre-flight and the terminal `Acceptance / Holdout` child.
+
+When the owner approves a specific contract revision verbatim (e.g. «да ок. газ» to that revision), replace the parent's `needs-info` with `ready-for-planning` and stop: approval is a state change, not an instruction to start Planning. Slicing, dependencies, and coverage checks are the Planning stage (`planning.md`); when they verify, Planning replaces `ready-for-planning` with `ready-for-delivery` on the parent and stops before Delivery. The parent never takes `ready-for-agent` at any point.
 
 ### 4. Owner decision
 
@@ -115,6 +119,13 @@ Set `ready-for-agent` only when all four conditions hold:
 
 A decision ticket moves to `ready-for-agent` only after the owner's words are in the body. An agent's recommendation, however good, is not a decision.
 
+Parent stage labels, applied separately from leaf readiness:
+
+- Owner approval of a specific `D<n>` revision → replace `needs-info` with `ready-for-planning` on that parent (state only; Planning has not started, and no child becomes ready by this alone).
+- Planning verified — the issue carries the engineering plan, executable children with native dependencies, and a two-way coverage check (every agreed outcome/constraint → a child or proven existing behavior → a check on the assembled result, and no child adds unagreed product scope) → replace `ready-for-planning` with `ready-for-delivery`.
+- A leaf (or single task) takes `ready-for-agent` only when its own four conditions above hold. Inside an epic, only that epic's own executable children may take it; a blocked child may still be ready — readiness is about facts, not scheduling.
+- Each swap replaces only the state label. `rework` and other non-state labels on the issue stay untouched, and no label — stage or readiness — starts a stage by itself.
+
 ## The mapping
 
 Each state role is the label of the same name, unless the Workflow section maps it to another string. `rework` is a marker, not a state role:
@@ -123,12 +134,14 @@ Each state role is the label of the same name, unless the Workflow section maps 
 |---|---|
 | `needs-triage` | Captured, not evaluated |
 | `needs-info` | Waiting on a decision, or a fact failed |
-| `ready-for-agent` | All four conditions hold |
+| `ready-for-planning` | Parent only: owner approved a specific `D<n>` revision; not yet planned |
+| `ready-for-delivery` | Parent only: plan, slicing, dependencies, and coverage verified; not an executable task |
+| `ready-for-agent` | Leaf or single task: all four conditions hold |
 | `ready-for-human` | Same, plus a reason an agent cannot do it |
 | `wontfix` | Closed with a reason |
 | `rework` | Marker, not a state: redone, reverted, or hotfixed after merge (extra label; coexists with the issue/PR's state) |
 
-When a role's label does not exist in the tracker, report it and stop. Do not invent a label string, and do not fall back to a similar one.
+When a role's label does not exist in the tracker, report the missing role by name and stop that transition. Do not invent a label string, and do not fall back to a similar one. A missing stage label (`ready-for-planning` / `ready-for-delivery`) blocks only the parent transition that needs it: an already-ready single task or leaf keeps the previous route with no re-registration.
 
 ## Pull requests as requests
 
@@ -136,4 +149,4 @@ Off by default. If the Workflow section turns it on, external PRs use the same r
 
 ## Permission
 
-Readiness is not authorization. A `ready-for-agent` label does not grant a push to a protected branch, a merge, a deploy, or access to production data. Those come from the repo's permissions and the review policy, and nothing in the issue body changes them.
+Readiness is not authorization. A `ready-for-agent` label does not grant a push to a protected branch, a merge, a deploy, or access to production data. Those come from the repo's permissions and the review policy, and nothing in the issue body changes them. The same holds for stage labels: `ready-for-planning` and `ready-for-delivery` assert that a stage boundary was reached — they do not start the next stage, queue the parent, or substitute for the owner's manual instruction to run it.

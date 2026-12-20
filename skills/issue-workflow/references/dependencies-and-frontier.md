@@ -30,7 +30,7 @@ Read only, no writes:
 
 ```bash
 OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
-READY=ready-for-agent   # or the label the Workflow section maps this role to
+READY=ready-for-agent   # this role exactly, or the label the Workflow section maps it to — never widen to ready-for-*: the glob would queue ready-for-planning / ready-for-delivery parents, which are stage signals on containers, not executable tasks
 
 OUT="${TMPDIR:-/tmp}/llstack-ready.json"
 gh issue list --state open --label "$READY" --limit 100 \
@@ -56,6 +56,8 @@ PY
 
 Order the result by the repo's priority labels, then by `updatedAt`. The first unblocked issue in that order is the next candidate.
 
+For one epic, intersect this frontier with that parent's own sub-issues: candidates are only its executable children that carry `ready-for-agent` (mapped label applied), are unassigned, and have `blocked_by == 0`. Never pull another epic's children into this epic's queue, and never list the parent — its stage label (`ready-for-planning`, `ready-for-delivery`) and markers such as `rework` do not make it a candidate and are never stripped when a state label is swapped (see Containers). Listing candidates is not an instruction to start a stage: Delivery on the parent still needs the owner's manual «Реализуй #N».
+
 The loop above makes one API call per ready issue. For a large queue, fetch `issue_dependencies_summary` by paging GraphQL instead. Do not guess the blocked state from the body text.
 
 ## Claiming
@@ -70,7 +72,7 @@ Release it with `--remove-assignee @me` when you stop without a PR, or when the 
 
 ## Containers
 
-A large effort is a parent issue with sub-issues. The parent is a container, not a work item: it carries no readiness label and never appears in the frontier. Decompose it into child issues of size `s` or `m`, then work the children through the normal path. For epics with >2 implementation sub-issues (excluding the terminal `Acceptance / Holdout` child from the implementation count), use [../templates/epic-container.md](../templates/epic-container.md) to document a Mermaid `flowchart TD` DAG and wave table (Wave 0 shared contracts/hotspots + live-surface pre-flight → disjoint-`Scope` parallel leaves → seam owner → terminal `Acceptance / Holdout` child); native `blocked_by` links remain the scheduling source of truth, and the diagram visualizes them for humans and `skeptic`.
+A large effort is a parent issue with sub-issues. The parent is a container, not a work item: it never appears in the frontier, is never claimed or assigned, and never carries `ready-for-agent`. It carries at most one stage label at a time — `needs-info` while a `D<n>` decision is open or a fact failed, `ready-for-planning` once the owner has approved a specific `D<n>` revision, and `ready-for-delivery` once planning (slicing, dependencies, coverage) has verified; see [readiness.md](readiness.md). These labels record that a stage boundary was reached; none of them starts the next stage, and the queue does not consume them. The parent may additionally carry non-state labels such as `rework`; stage swaps replace only the state label and leave the rest untouched. Decompose it into child issues of size `s` or `m`, then work the children through the normal path — inside this epic, only its own children with ordinary leaf readiness may take `ready-for-agent`. For epics with >2 implementation sub-issues (excluding the terminal `Acceptance / Holdout` child from the implementation count), use [../templates/epic-container.md](../templates/epic-container.md) to document a Mermaid `flowchart TD` DAG and wave table (Wave 0 shared contracts/hotspots + live-surface pre-flight → disjoint-`Scope` parallel leaves → seam owner → terminal `Acceptance / Holdout` child); native `blocked_by` links remain the scheduling source of truth, and the diagram visualizes them for humans and `skeptic`.
 
 ```bash
 gh issue create --title "..." --body-file body.md --parent "$PARENT"
@@ -90,4 +92,7 @@ When two ready issues conflict, one of them is not ready. Do not resolve the con
 - Reading only the edge and not the blocker's state: a closed blocker still looks like a block and the issue never starts.
 - Duplicating blockers in the body and in the dependencies graph: the graph wins and the body line goes stale.
 - Claiming a whole parent issue: nobody can tell which child is in progress.
+- Widening the candidate label to `ready-for-*`: `ready-for-planning` / `ready-for-delivery` parents enter the queue as if they were executable tasks.
+- Stripping `rework` (or other non-state labels) while swapping a parent's stage label: the swap replaces only the state label.
+- Taking another epic's free child into this epic's candidate list: intersect the frontier with this parent's sub-issues.
 - Treating a blocked issue as not ready: it may be perfectly ready and simply not startable. Readiness is about facts, not scheduling.
