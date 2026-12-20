@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1744,6 +1745,51 @@ def _enrich_pr_item(
     return merged, True, ""
 
 
+def _fetch_pr_details(
+    runner: Runner,
+    slug: str,
+    number: int,
+    item: dict[str, Any],
+    pr_fields: str,
+) -> tuple[
+    int,
+    dict[str, Any],
+    bool,
+    str,
+    bool,
+    str,
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    bool,
+    str,
+]:
+    enriched, enrich_ok, enrich_error = _enrich_pr_item(runner, slug, number, item, pr_fields)
+    paged, page_ok, page_error = _page_pr_item(runner, slug, number, enriched)
+    reopened, label_events, events_ok, events_error = _fetch_gh_events(runner, slug, number)
+    return (
+        number,
+        paged,
+        enrich_ok,
+        enrich_error,
+        page_ok,
+        page_error,
+        reopened,
+        label_events,
+        events_ok,
+        events_error,
+    )
+
+
+def _fetch_issue_details(
+    runner: Runner,
+    slug: str,
+    number: int,
+    item: dict[str, Any],
+) -> tuple[int, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], bool, str]:
+    reopened, label_events, events_ok, events_error = _fetch_gh_events(runner, slug, number)
+    return number, item, reopened, label_events, events_ok, events_error
+
+
 def collect_github(
     conn: sqlite3.Connection,
     repo_specs: Any,
@@ -1753,8 +1799,15 @@ def collect_github(
     include_repos: Any = None,
     exclude_repos: Any = None,
     runner: Runner | None = None,
+    use_cache: bool | None = None,
 ) -> None:
     active_runner: Runner = runner if runner is not None else _default_runner
+    parallel_io = runner is None
+    cache_enabled = (runner is None) if use_cache is None else bool(use_cache)
+    prev_source_row = conn.execute(
+        "SELECT status FROM sources WHERE host = 'github.com' AND source = 'github'"
+    ).fetchone()
+    prev_source_ok = bool(prev_source_row and str(prev_source_row[0]) == "ok")
     since_epoch = _parse_ts(since)
     until_epoch = _parse_ts(until)
     when = _format_ts(until) or _format_ts(since) or _now_iso()
@@ -1838,6 +1891,18 @@ def collect_github(
                         last_error = search_error
                 extra_pr_items = extra_pr_items + search_items
             pr_items = _merge_gh_items(pr_items, extra_pr_items)
+        cached_prs: dict[int, tuple[str, str, str]] = {}
+        if cache_enabled and prev_source_ok:
+            for row in conn.execute(
+                "SELECT number, updated_at, state, commit_shas_json FROM gh_prs WHERE repo_key = ?",
+                (slug,),
+            ).fetchall():
+                cached_prs[int(row[0])] = (
+                    str(row[1] or ""),
+                    str(row[2] or "").lower(),
+                    str(row[3] or "[]"),
+                )
+        pr_work: list[tuple[int, dict[str, Any]]] = []
         for raw_item in pr_items:
             if not isinstance(raw_item, Mapping):
                 continue
@@ -1849,10 +1914,42 @@ def collect_github(
             number = _int_value(_first_value(item, "number", "id"))
             if not number:
                 continue
-            item, enrich_ok, enrich_error = _enrich_pr_item(
-                active_runner, slug, number, item, pr_fields
-            )
-            item, page_ok, page_error = _page_pr_item(active_runner, slug, number, item)
+            item_updated = _format_ts(_first_value(item, "updatedAt", "updated_at"))
+            cached = cached_prs.get(number)
+            if (
+                cached is not None
+                and item_updated
+                and cached[0] == item_updated
+                and (cached[1] != "merged" or cached[2] != "[]")
+            ):
+                continue
+            pr_work.append((number, item))
+        if parallel_io and len(pr_work) > 1:
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                pr_results = list(
+                    pool.map(
+                        lambda pair, s=slug: _fetch_pr_details(
+                            active_runner, s, pair[0], pair[1], pr_fields
+                        ),
+                        pr_work,
+                    )
+                )
+        else:
+            pr_results = [
+                _fetch_pr_details(active_runner, slug, num, it, pr_fields) for num, it in pr_work
+            ]
+        for (
+            number,
+            item,
+            enrich_ok,
+            enrich_error,
+            page_ok,
+            page_error,
+            reopened,
+            label_events,
+            events_ok,
+            events_error,
+        ) in pr_results:
             if not enrich_ok or not page_ok:
                 partial_failure = True
                 failure_error = page_error or enrich_error
@@ -1872,9 +1969,6 @@ def collect_github(
                         {"commit": {"oid": sha}} for sha in _sha_list(_loads_json(existing_pr[1]))
                     ]
                     item["closingIssuesReferences"] = _loads_json(existing_pr[2])
-            reopened, label_events, events_ok, events_error = _fetch_gh_events(
-                active_runner, slug, number
-            )
             if not events_ok:
                 partial_failure = True
                 if events_error:
@@ -1957,6 +2051,14 @@ def collect_github(
                         last_error = search_error
                 extra_issue_items = extra_issue_items + search_items
             issue_items = _merge_gh_items(issue_items, extra_issue_items)
+        cached_issues: dict[int, str] = {}
+        if cache_enabled and prev_source_ok:
+            for row in conn.execute(
+                "SELECT number, updated_at FROM gh_issues WHERE repo_key = ?",
+                (slug,),
+            ).fetchall():
+                cached_issues[int(row[0])] = str(row[1] or "")
+        issue_work: list[tuple[int, dict[str, Any]]] = []
         for raw_item in issue_items:
             if not isinstance(raw_item, Mapping):
                 continue
@@ -1968,9 +2070,25 @@ def collect_github(
             number = _int_value(_first_value(item, "number", "id"))
             if not number:
                 continue
-            reopened, label_events, events_ok, events_error = _fetch_gh_events(
-                active_runner, slug, number
-            )
+            item_updated = _format_ts(_first_value(item, "updatedAt", "updated_at"))
+            if item_updated and cached_issues.get(number) == item_updated:
+                continue
+            issue_work.append((number, item))
+        if parallel_io and len(issue_work) > 1:
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                issue_results = list(
+                    pool.map(
+                        lambda pair, s=slug: _fetch_issue_details(
+                            active_runner, s, pair[0], pair[1]
+                        ),
+                        issue_work,
+                    )
+                )
+        else:
+            issue_results = [
+                _fetch_issue_details(active_runner, slug, num, it) for num, it in issue_work
+            ]
+        for _number, item, reopened, label_events, events_ok, events_error in issue_results:
             if not events_ok:
                 partial_failure = True
                 if events_error:
