@@ -1,10 +1,9 @@
 ## Epic Contract
 
-One screen the owner signs. Use this container for epics with >2 implementation sub-issues (the terminal `Acceptance / Holdout` child is excluded from the implementation count). Children inherit the `L#` IDs below and keep their executable brief-aligned sections; the owner signs this contract, not each child brief. Planning fills **Engineering plan & coverage** below beside the unchanged `D<n>` — that fill is the lead's engineering record, not a new owner signature, and the owner is not asked to approve the slicing (see [../references/planning.md](../references/planning.md)). Child issues close when their PR merges; this parent epic stays open until all waves are integrated and final acceptance completes.
+Append this to the approved decision. Reference the original text; the owner does not sign a second contract. For legacy epics keep the existing contract and IDs.
 
-- **Goal:** <one sentence: the user-visible or system-wide outcome of the epic>
-- **Non-goals:** <what this epic deliberately leaves out>
-- **Locked decisions (`D<n>`):** `L1..Ln` verbatim owner choices, including claim and methodology — `L1: <owner's words>`, `L2: <owner's words>`. Planning never edits this section.
+- **Approved revision:** <revision and link to the owner's answer>
+- **Locked decisions:** <L1…Ln point to approved outcomes, constraints, exclusions and methodology. Children inherit these IDs.>
 - **Seam risks & notes:** <free prose on cross-subtask invariants, shared hotspots, and hazards leaves must respect>
 - **Epic Acceptance (live holdout scenarios):** 3-5 concrete real-surface scenarios
   - `<scenario>` → `<expected observable outcome>`
@@ -13,13 +12,12 @@ One screen the owner signs. Use this container for epics with >2 implementation 
   - Reserved holdout: <custodian or private location reference only — actual inputs stay outside the parent and leaf briefs and are handed directly to the terminal verifier>
 - **Rollout & acceptance mode:** <PR shape: per-subtask PRs, or one assembled epic branch> · <objective closure delegated on a complete Acceptance Pack, or default: evidence delivered, owner accepts>
 
-## Engineering plan & coverage (Planning fills — beside the unchanged `D<n>`)
+## Engineering plan
 
-- **BASE_SHA:** `<sha>` — every fact below cites `path:line` at this SHA
-- **Lead technical decisions:** `<choice> — <reason>` (engineering choices inside the agreed bounds, recorded as the lead's — never as owner words) or `none`
-- **Integration order & PR shape:** `<per-subtask PRs | one assembled epic branch>` · `<wave order per the DAG below; seam convergence owner: #<n>>`
-- **Planning status:** `<not yet verified | verified — plan, DAG, and coverage re-read against the saved body and native links on <date>>` (the parent's stage label swaps only after this re-read; see [../references/planning.md](../references/planning.md))
-- **Coverage (two-way, lead-checked before handoff):** forward — every commitment row resolves to a child or proven existing behavior and a check on the assembled result; reverse — every child traces to a commitment, and anything unagreed is removed or returned as a question. Verification, integration, and pre-flight work are commitments too and appear as rows.
+- **BASE_SHA:** `<sha>`
+- **Lead decisions:** <choices, reasons and evidence at path:line>
+- **Integration:** <order and seam owner>
+- **Status:** <incomplete, or verified after checking saved children, links and coverage>
 
 | Commitment (`L#` / `D<n>` ref) | Child issue or proven existing behavior | Check on assembled result |
 |---|---|---|

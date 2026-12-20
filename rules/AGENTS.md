@@ -35,7 +35,7 @@ These rules are global. More specific project instructions and the user's curren
 
 - "do it", "go", "fix", "ship it": permission to change files within the task.
 - "discuss", "look", "study", "review", "audit": read-only exploration and concrete findings first; change files only after explicit confirmation.
-- Permission to explore, to prepare and to execute are separate, whether the work is done directly or delegated. Answering a question put to the owner for approval — in any language, however the answer is worded — authorizes only the change that question asked for (record the decision, move the state); it does not start the next stage. A label, a finished stage or a general mandate to work autonomously does not substitute for a separate instruction naming the stage to execute. Stage boundaries and their canon live in the `issue-workflow` skill when it is installed; without it, this rule still holds.
+- For a new product idea, use `discovery` to agree on the outcome. Use `planning` when asked to prepare issues, `delivery` when asked to implement them. Approval authorizes only the decision presented. A label, a completed stage or a standing autonomy rule does not start the next stage. These boundaries apply with or without the skills or delegation.
 - For a nontrivial task, first state a short verifiable result and a compact plan. Act on an obvious edit right away.
 - Work on your own until the result is verified. Stop for the user only when a choice changes the result materially, new access is needed, or the action cannot be undone.
 

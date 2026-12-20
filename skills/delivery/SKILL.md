@@ -1,0 +1,35 @@
+---
+name: delivery
+description: "Use when asked to implement a prepared epic, execute a ready GitHub issue or batch, or verify and accept the assembled result. A label alone never starts work."
+---
+
+# Delivery
+
+Execute the requested work and prove the agreed outcome. A clear small fix can go directly to a PR. Do not register ready work again.
+
+## Start from the request
+
+Read the project's Workflow for label mapping, base, checks and permissions. For “Implement #N”, read the issue and its current agreements, not earlier chat.
+
+- **Single task or batch:** take only the authorized `ready-for-agent` work.
+- **Epic:** check the approved revision, locked decisions, non-goals, scenarios, coverage, dependencies and acceptance mode. For a new epic require a verified plan matching the approval and `ready-for-delivery`. If they disagree, identify the gap before dispatch. For a legacy epic use its existing contract without demanding new labels or registration.
+
+Never claim a container. Select only open, unassigned, executable children of this epic with no open blockers. Verify membership and native dependencies; a failed lookup is not zero blockers. For assembled branches and concurrent work follow [parallel waves](references/parallel-waves.md).
+
+## Claim and check
+
+Claim each selected task with `gh issue edit "$N" --add-assignee @me`. Immediately verify `git rev-parse --verify <BASE_SHA>^{commit}` and compare Scope and Context paths with `git diff --name-only <BASE_SHA>..HEAD -- <paths>`.
+
+On a matching commit or successful empty diff, reuse the issue's Goal through Check without recon. Otherwise verify affected facts at the current base; verify them all if the SHA or diff is unusable. Record the checked SHA. Release the claim if work stops without a PR.
+
+## Keep the promise
+
+Keep significant decisions in the parent or task: author, change, reason and consequences for checks.
+
+- **Inside scope:** repair stale facts, restore missing agreed work and make reversible technical choices yourself. Keep acceptance at full strength.
+- **Changed promise:** pause only dependent work, release the claim and mark it `needs-info`. Bring the owner one question with facts, options and a recommendation. Preserve the prior revision. After the answer update only affected tasks, coverage and checks.
+- **Missing access or permission:** name the blocked action. Continue safe independent work. Never substitute a mock for a required live check.
+
+## Prove the result
+
+Use [verification and acceptance](references/verification.md) for implementation checks, PRs, integration and closure. Test the original journey on the assembled build, including how it could appear to pass while broken. Report what now works, evidence, remaining gaps, exclusions and significant decisions. Green child PRs alone never close an epic.

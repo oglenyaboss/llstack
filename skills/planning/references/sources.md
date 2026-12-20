@@ -1,6 +1,6 @@
 # Sources
 
-Component-level provenance for the issue workflow skill. The repository's THIRD_PARTY_NOTICES.md carries the license text.
+Provenance of the issue and review practices used in planning and delivery. The repository's THIRD_PARTY_NOTICES.md carries the license text.
 
 ## Author's private process docs
 
