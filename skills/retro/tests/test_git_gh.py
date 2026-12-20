@@ -1725,3 +1725,79 @@ def test_open_pr_with_commits_skips_pr_view() -> None:
         assert src == ("ok",)
     finally:
         conn.close()
+
+
+def test_collect_github_cache_skips_unchanged_pr_and_issue_and_refetches_on_update() -> None:
+    calls: list[list[str]] = []
+    pr_updated = {"ts": iso_at(2)}
+    issue_updated = {"ts": iso_at(2)}
+
+    def fake(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[:2] == ["gh", "auth"]:
+            return _completed("")
+        if "pr" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 30,
+                            "title": "Cached PR",
+                            "state": "MERGED",
+                            "author": {"login": "dev"},
+                            "headRefName": "feat/c",
+                            "baseRefName": "main",
+                            "mergeCommit": {"oid": "m30"},
+                            "files": [{"path": "c.py"}],
+                            "closingIssuesReferences": [],
+                            "labels": [],
+                            "reviews": [],
+                            "createdAt": iso_at(1),
+                            "mergedAt": iso_at(2),
+                            "closedAt": iso_at(2),
+                            "updatedAt": pr_updated["ts"],
+                            "url": "https://example.invalid/pr/30",
+                        }
+                    ]
+                )
+            )
+        if "pr" in argv and "view" in argv:
+            return _completed(json.dumps({"commits": [{"oid": "c30"}]}))
+        if "issue" in argv and "list" in argv:
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "number": 40,
+                            "title": "Cached Issue",
+                            "state": "OPEN",
+                            "author": {"login": "dev"},
+                            "labels": [],
+                            "createdAt": iso_at(1),
+                            "updatedAt": issue_updated["ts"],
+                            "closedAt": None,
+                            "url": "https://example.invalid/issues/40",
+                        }
+                    ]
+                )
+            )
+        return _completed("[]")
+
+    conn = _db()
+    try:
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(5), runner=fake, use_cache=True)
+        first_views = [a for a in calls if "view" in a or "/events" in " ".join(a)]
+        assert len(first_views) == 3
+
+        calls.clear()
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(5), runner=fake, use_cache=True)
+        second_views = [a for a in calls if "view" in a or "/events" in " ".join(a)]
+        assert second_views == []
+
+        calls.clear()
+        pr_updated["ts"] = iso_at(3)
+        git_gh.collect_github(conn, ["org/repo"], iso_at(0), iso_at(5), runner=fake, use_cache=True)
+        third_views = [a for a in calls if "view" in a or "/events" in " ".join(a)]
+        assert len(third_views) == 2
+    finally:
+        conn.close()
