@@ -1371,7 +1371,7 @@ def _graphql_items(
             "limit=50" if kind == "pullRequests" else "limit=100",
         ]
         if cursor:
-            argv.extend(["-F", f"endCursor={cursor}"])
+            argv.extend(["-f", f"endCursor={cursor}"])
         try:
             completed = _call_runner(runner, argv)
         except Exception as exc:
@@ -1536,10 +1536,9 @@ def _fetch_graphql_pr_values(
             "pageInfo { hasNextPage endCursor } }"
         )
     query = (
-        "query($owner:String!,$name:String!,$num:Int!,$cursor:String,$limit:Int!,$endCursor:String)"
+        "query($owner:String!,$name:String!,$num:Int!,$cursor:String)"
         "{repository(owner:$owner,name:$name)"
-        f"{{pullRequest(number:$num){{number {inner}}} "
-        f"pullRequests(first:$limit,after:$endCursor){{nodes{{number {inner}}}}}}}"
+        "{pullRequest(number:$num){number " + inner + "}}"
         "}"
     )
     collected: list[str] = []
@@ -1559,11 +1558,9 @@ def _fetch_graphql_pr_values(
             f"name={repo_name}",
             "-F",
             f"num={number}",
-            "-F",
-            "limit=1",
         ]
         if cursor:
-            argv.extend(["-F", f"endCursor={cursor}", "-F", f"cursor={cursor}"])
+            argv.extend(["-f", f"cursor={cursor}"])
         try:
             completed = _call_runner(runner, argv)
         except Exception as exc:

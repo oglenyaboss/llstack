@@ -1755,6 +1755,299 @@ def test_build_packet_truncates_human_turn_excerpts_before_notes() -> None:
         store.close()
 
 
+def test_signal_first_task_order_and_caps() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 10,
+                    "title": "Clean early",
+                    "state": "merged",
+                    "merge_commit_sha": "merge10",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-11T09:00:00+05:00",
+                    "merged_at": "2026-12-11T20:00:00+05:00",
+                    "closed_at": "2026-12-11T20:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/repo",
+                    "number": 13,
+                    "title": "Reworked",
+                    "state": "merged",
+                    "merge_commit_sha": "merge13",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-13T09:00:00+05:00",
+                    "merged_at": "2026-12-14T09:00:00+05:00",
+                    "closed_at": "2026-12-14T09:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/repo",
+                    "number": 14,
+                    "title": "Closed",
+                    "state": "closed",
+                    "merge_commit_sha": "",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-15T09:00:00+05:00",
+                    "closed_at": "2026-12-16T09:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/repo",
+                    "number": 15,
+                    "title": "Open",
+                    "state": "open",
+                    "merge_commit_sha": "",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-15T09:00:00+05:00",
+                },
+                {
+                    "repo_key": "org/repo",
+                    "number": 16,
+                    "title": "Clean late",
+                    "state": "merged",
+                    "merge_commit_sha": "merge16",
+                    "changed_files": [f"src/file{index}.py" for index in range(15)],
+                    "closing_issues": [],
+                    "created_at": "2026-12-18T09:00:00+05:00",
+                    "merged_at": "2026-12-18T20:00:00+05:00",
+                    "closed_at": "2026-12-18T20:00:00+05:00",
+                },
+            ]
+        )
+        store.upsert_git_commits(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "sha": "fix13",
+                    "ts": "2026-12-15T10:00:00+05:00",
+                    "subject": "fix: handle null in app",
+                    "changed_files": ["src/app.py"],
+                }
+            ]
+        )
+        asks: list[dict[str, Any]] = [
+            _ask("in-window-1", "2026-12-18T10:00:00+05:00", final_outcome="ok", ask_id="in-1"),
+            _ask("in-window-2", "2026-12-18T11:00:00+05:00", final_outcome="ok", ask_id="in-2"),
+        ]
+        for index in range(6):
+            asks.append(
+                _ask(
+                    f"old-{index}",
+                    f"2026-12-13T10:{index:02d}:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"old-{index}",
+                )
+            )
+        store.upsert_hd_events(asks)
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL)
+        assert [str(task.get("pr_id")) for task in packet["tasks"]] == [
+            "org/repo#13",
+            "org/repo#14",
+            "org/repo#15",
+            "org/repo#16",
+            "org/repo#10",
+        ]
+        by_pr = {str(task.get("pr_id")): task for task in packet["tasks"]}
+        late = by_pr["org/repo#16"]
+        assert late["outcome"] == "clean_merged"
+        assert len(late["changed_files"]) == 10
+        assert "in-window-1" in late["hd_event_ids"]
+        assert "in-window-2" in late["hd_event_ids"]
+        assert len(late["hd_event_ids"]) <= 5
+        assert late["hd_event_count"] == 2
+    finally:
+        store.close()
+
+
+def test_two_phase_budget_preserves_high_signal_categories() -> None:
+    store = RetroStore(":memory:")
+    try:
+        prs: list[dict[str, Any]] = []
+        for index in range(120):
+            day = 11 + index // 24
+            hour = index % 24
+            stamp = f"2026-12-{day:02d}T{hour:02d}:00:00+05:00"
+            prs.append(
+                {
+                    "repo_key": "org/repo",
+                    "number": 1000 + index,
+                    "title": f"Clean {index}",
+                    "state": "merged",
+                    "merge_commit_sha": f"merge{index}",
+                    "changed_files": [f"src/clean{index}.py"],
+                    "closing_issues": [],
+                    "created_at": stamp,
+                    "merged_at": stamp,
+                    "closed_at": stamp,
+                }
+            )
+        commits: list[dict[str, Any]] = []
+        for index in range(5):
+            number = 201 + index
+            stamp = f"2026-12-12T{9 + index:02d}:00:00+05:00"
+            prs.append(
+                {
+                    "repo_key": "org/repo",
+                    "number": number,
+                    "title": f"Reworked {number}",
+                    "state": "merged",
+                    "merge_commit_sha": f"merge{number}",
+                    "changed_files": [f"src/rework{number}.py"],
+                    "closing_issues": [],
+                    "created_at": stamp,
+                    "merged_at": stamp,
+                    "closed_at": stamp,
+                }
+            )
+            commits.append(
+                {
+                    "repo_key": "org/repo",
+                    "sha": f"fix{number}",
+                    "ts": f"2026-12-12T{15 + index:02d}:00:00+05:00",
+                    "subject": "fix: handle null in app",
+                    "changed_files": [f"src/rework{number}.py"],
+                }
+            )
+        for index in range(2):
+            prs.append(
+                {
+                    "repo_key": "org/repo",
+                    "number": 301 + index,
+                    "title": f"Closed {index}",
+                    "state": "closed",
+                    "merge_commit_sha": "",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-16T09:00:00+05:00",
+                    "closed_at": f"2026-12-16T{10 + index:02d}:00:00+05:00",
+                }
+            )
+        store.upsert_gh_prs(prs)
+        store.upsert_git_commits(commits)
+        events: list[dict[str, Any]] = []
+        for kind, count in (("note", 3), ("friction", 2)):
+            for index in range(count):
+                event_id = f"{kind}-{index}"
+                events.append(
+                    {
+                        "host": "test-host",
+                        "event_id": event_id,
+                        "event": kind,
+                        "ts": "2026-12-12T11:00:00+05:00",
+                        "lead_session": "lead-pi",
+                        "repo_key": "org/repo",
+                        "text": f"{kind} {index}",
+                        "raw": {"event_id": event_id, "text": f"{kind} {index}"},
+                    }
+                )
+        for index in range(10):
+            events.append(
+                _ask(
+                    f"anom-two-{index}",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"anom-two-{index}",
+                    raw={"autofix": 1},
+                )
+            )
+        store.upsert_hd_events(events)
+        store.upsert_lead_turns(
+            [
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "sess-1",
+                    "turn_id": f"t{i}",
+                    "ts": "2026-12-12T10:00:00+05:00",
+                    "role": "user",
+                    "repo_key": "org/repo",
+                    "excerpt": f"excerpt {i} " + "word " * 10,
+                }
+                for i in range(40)
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=32768)
+        assert len(json.dumps(packet).encode("utf-8")) <= 32768
+        outcomes = [str(task.get("outcome")) for task in packet["tasks"]]
+        assert outcomes.count("implicit_rework") == 5
+        assert outcomes.count("closed_unmerged") == 2
+        assert len(packet["notes"]) == 3
+        assert len(packet["friction"]) == 2
+        assert len(packet["anomalies"]) == 10
+        assert len(packet["implicit_rework_candidates"]) > 0
+        assert packet["truncated_counts"]["tasks"] > 0
+        assert packet["truncated_counts"]["human_turn_excerpts"] == 40 - len(
+            packet["human_turn_excerpts"]
+        )
+    finally:
+        store.close()
+
+
+def test_two_phase_budget_cumulative_truncated_counts() -> None:
+    store = RetroStore(":memory:")
+    try:
+        store.upsert_gh_prs(
+            [
+                {
+                    "repo_key": "org/repo",
+                    "number": 1000 + index,
+                    "title": f"Clean {index}",
+                    "state": "merged",
+                    "merge_commit_sha": f"merge{index}",
+                    "changed_files": ["src/app.py"],
+                    "closing_issues": [],
+                    "created_at": "2026-12-12T09:00:00+05:00",
+                    "merged_at": "2026-12-12T10:00:00+05:00",
+                    "closed_at": "2026-12-12T10:00:00+05:00",
+                }
+                for index in range(20)
+            ]
+        )
+        store.upsert_lead_turns(
+            [
+                {
+                    "host": "test-host",
+                    "harness": "pi",
+                    "session_id": "sess-1",
+                    "turn_id": f"t{i}",
+                    "ts": "2026-12-12T10:00:00+05:00",
+                    "role": "user",
+                    "repo_key": "org/repo",
+                    "excerpt": f"{i:02d}" + "x" * 498,
+                }
+                for i in range(40)
+            ]
+        )
+        store.upsert_hd_events(
+            [
+                _ask(
+                    f"anom-trap-{index:04d}",
+                    "2026-12-12T10:00:00+05:00",
+                    final_outcome="ok",
+                    ask_id=f"anom-trap-{index:04d}",
+                    raw={"autofix": 1},
+                )
+                for index in range(30)
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        packet = metrics.build_packet(store, report, SINCE, UNTIL, max_bytes=16384)
+        assert len(json.dumps(packet).encode("utf-8")) <= 16384
+        assert len(packet["human_turn_excerpts"]) < 25
+        assert packet["truncated_counts"]["human_turn_excerpts"] == 40 - len(
+            packet["human_turn_excerpts"]
+        )
+    finally:
+        store.close()
+
+
 def test_collect_sync_remote_timeout_forwarded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
