@@ -59,7 +59,11 @@ Labels say what they assert, and also what they do not:
 |---|---|---|
 | `needs-triage` | Someone captured it | That any claim in it is true |
 | `needs-info` | It waits on a decision, or a fact failed a check | That the rest of the body is right |
-| `ready-for-agent` | Facts hold at the recorded commit, acceptance is written, the decision is recorded, risk is estimated | Permission to push, merge or deploy |
+| `ready-for-planning` | The owner approved a specific revision of the product spec on this epic parent | That planning has started, or that anything is executable |
+| `ready-for-delivery` | Slicing, dependencies and coverage are verified on this epic parent | That delivery has started, or that the parent may be queued or assigned |
+| `ready-for-agent` | Facts hold at the recorded commit, acceptance is written, the decision is recorded, risk is estimated, for this executable leaf or single task | Permission to push, merge or deploy |
+
+Labels record state; they do not start work. For new ambiguous product work an epic parent moves through manual entrances that [issue-workflow](skills/issue-workflow/SKILL.md) owns — approving a presented revision, a separate instruction to prepare the epic from its issue number, a separate instruction to implement it — and each stops at its boundary: approval starts no planning, a finished plan starts no delivery, and the parent is never queued, only its ready leaves are. The same boundaries hold with or without delegation. A clear small fix, a handed-off ready task and an already-ready legacy epic keep the direct route, with no re-registration.
 
 A ready issue carries the brief in its body. Every fact has a `path:line` at a pinned SHA, and the owner's answer is copied word for word:
 
@@ -151,7 +155,7 @@ A merged PR closes its issues; owner acceptance is a later, separate event. Anyt
 
 | Part | What it does | Needs |
 |---|---|---|
-| [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, skeptic review on request, epic graphs and the execution loop | any agent, `gh` |
+| [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, the Discovery / Planning / Delivery entrances, skeptic review on request, epic graphs and the execution loop | any agent, `gh` |
 | [brief](skills/brief/SKILL.md) | A standalone task for an executor, and how to verify the result against it | any agent |
 | [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: headless pi agents, gates, journal, worktrees | pi (`HC_TERMINAL_ID` / `HERDR_ENV=1` in [Herdr](https://herdr.dev), or explicit `HD_SESSION`) |
 | [pr-risk](skills/pr-risk/SKILL.md) | Risk tier from the diff, review depth and merge gates, review packs | any agent |

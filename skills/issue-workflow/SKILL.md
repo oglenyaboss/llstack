@@ -46,7 +46,7 @@ Labels record state; they are not commands, and the queue never starts a stage b
 
 One issue holds the whole record: `D<n>` carries the original goal, outcomes and constraints, and scenario IDs, plus the owner's verbatim decision and the revision it approves; the engineering plan, coverage, status, journal, and Acceptance Pack live beside it — stage detail belongs to the stage references above.
 
-Short routes are unchanged: a clear small fix goes straight to a PR or through Capture → Triage → Readiness → Execution as a single task, existing ready work and epics are not re-registered, and a tracker without the two stage labels keeps the previous route working (a missing stage label blocks only the transition that needs it — report the missing role, never invent one). No entrance applies to work outside its kind: Discovery is for new ambiguous product work, not for batch tickets.
+Short routes are unchanged: a clear small fix goes straight to a PR or through Capture → Triage → Readiness → Execution as a single task, existing ready work and epics are not re-registered, and a tracker without the two stage labels keeps the previous route working (a missing stage label blocks only the transition that needs it — report the missing role, never invent one). An already-ready task, or a legacy epic that predates the stage labels, implements on the owner's explicit instruction by the previous route — its own free `ready-for-agent` leaves under the entry check in [references/execution-loop.md](references/execution-loop.md) — with no new Discovery, no Planning registration and no stage labels demanded. No entrance applies to work outside its kind: Discovery is for new ambiguous product work, not for batch tickets.
 
 ## The path
 
