@@ -1,6 +1,40 @@
 # Execution loop
 
-Working an issue from `ready-for-agent` to accepted. The loop is daily; the gates inside it are fixed.
+Working an issue from `ready-for-agent` to accepted. The loop is daily; the gates inside it are fixed. A prepared epic delivered by number («Реализуй #N») enters through the section below, then follows this same loop.
+
+## Entry by epic number: «Implement #N»
+
+Delivery of a prepared epic starts from its parent, on an explicit owner instruction naming that epic («Реализуй #N»). A stage label on the parent (`ready-for-delivery`) records that the plan is verified; it is not the instruction, and labels never start a stage. This entry narrows step 1 below; it is not a second loop, and it changes nothing about the claim, the post-claim `BASE_SHA` re-check, parallel waves, delegation, gates, permissions, or the merge ≠ deploy ≠ acceptance distinction.
+
+### Entry check: parent first, then only its own frontier
+
+Before claiming anything, run the entry check:
+
+1. Read the parent: its goal, the recorded agreements (the `D<n>` revision and the owner's verbatim decision if present, plus the Epic Contract's locked decisions), the original scenarios including the negative and false-green ones, the dependency DAG and coverage, and the rollout & acceptance mode — in particular whether objective closure is delegated. For an already-ready epic that predates `D<n>` and the stage labels, verify the agreements as recorded (locked decisions and the owner decision in the contract or body); do not demand new `D<n>` revisions or labels, and do not re-register or re-plan the product for their absence. The children still meet ordinary `ready-for-agent` readiness.
+2. Candidates are the intersection of the frontier with this parent: only this epic's own sub-issues that are `ready-for-agent`, unassigned, and `blocked_by == 0` (or whose intra-epic blocker is already verified and integrated on the epic branch, per [parallel-waves.md](parallel-waves.md)). Never claim or queue the parent itself. Exclude dependent children and every foreign ready task — another epic's free child or an unrelated ready issue — however free it looks.
+3. Claim and the step 2 `BASE_SHA` re-check apply only to a selected free child of this epic. The parent is never claimed.
+
+Probe the surface acceptance needs (stand, device, credentials) as part of the entry check. No access to that stand or surface is a `blocked` row with what is missing recorded — never a reason to substitute reasoning or mocks, and never a reason to rewrite the agreed goal. No permission for a production or deploy action blocks that action: there is no deploy. Missing access or permission is a blocker, not a licence to change the agreements. Independent safe work continues.
+
+### Decision journal: drift inside the promise, delta back to the owner
+
+Keep a decision journal in the parent (a section or comments). Every significant in-flight decision records its author, the change, the reason, and the consequences for tasks and checks. The author is the lead or a worker — never quote an agent's decision as the owner's words.
+
+Fix inside the promise yourself, and journal it:
+
+- representation drift: a module moved, a path or name went stale, the base moved — repair the affected `Context`/`Scope`/`Check` references and continue (step 2);
+- missed work: the plan omitted an agreed child, check, or scenario — add it back at full strength and note why it was missing;
+- a reversible technical choice inside the agreed boundaries — decide it and journal the consequences.
+
+Stop and escalate only when the fix would introduce a new product commitment, drop or weaken a promised outcome, break a recorded constraint, or need a separate permission. Then pause the dependent part only and return a single delta question to the owner: the facts that changed, the options, and your recommendation. Independent safe work continues while the question is open. After the answer, version the changed record (keep the old revision), update only the affected children, coverage, and checks, and resume — do not redo unaffected planning. For example, «a call to the operator is now mandatory» contradicts an agreed no-operator outcome: pause the dependent entry work, ask that one question, keep independent children running, and let the answer change only the affected revision, tasks, and checks.
+
+### Final check: assembled result against the original scenarios
+
+Verification on the assembled build follows steps 6 and 8. Map every original scenario — including the negative and false-green ones — to evidence at the build SHA on the real surface. Green children are not acceptance: if every child is green but the entry itself is rejected on the real surface, that scenario is `fail`, the epic stays open, and the fix goes through `rework` or a follow-up. After the fix, a successful entry with evidence, re-verified on the assembled build, is what turns the row `pass`.
+
+Report to the owner, in the parent or its closing comment, the final status per scenario and: what the user can now achieve; where and how each scenario was verified (build SHA, surface, evidence); what is unverified or `blocked`; what remains outside the epic; and the significant decisions from the journal.
+
+The right to close the parent is checked separately from the evidence. Close the parent yourself only when the contract explicitly delegated objective closure on a complete Acceptance Pack **and** every mandatory scenario is `pass` (step 8). All rows `pass` without that delegation: present the evidence and leave the parent open for owner acceptance. Any `fail` or `blocked` row: leave it open and escalate with the facts.
 
 ## The loop
 

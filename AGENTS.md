@@ -4,7 +4,7 @@
 
 - Decision owner: @oglenyaboss
 - Base branch: origin/main
-- Labels: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix, rework
+- Labels: needs-triage, needs-info, ready-for-planning, ready-for-delivery, ready-for-agent, ready-for-human, wontfix, rework
 - Risk table: .github/risk-tiers.yml
 - Check before push: `just check`
 - E2E for High changes: `just check`

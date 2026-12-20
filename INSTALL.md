@@ -20,7 +20,7 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 
 | Part | What it gives | Needs |
 | --- | --- | --- |
-| `issue-workflow` skill | capture -> fact-checked readiness -> execution -> acceptance on GitHub Issues | git, gh |
+| `issue-workflow` skill | capture -> triage -> fact-checked readiness (including the manual Discovery / Planning / Delivery entrances for new ambiguous product work) -> execution -> acceptance on GitHub Issues | git, gh |
 | `brief` skill | a standalone brief for any executor (subagent, another agent) and how to verify its result | nothing |
 | `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, `python3` 3.9+ |
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
@@ -69,7 +69,7 @@ Done when `python3 -m json.tool "${XDG_CONFIG_HOME:-$HOME/.config}/hd/config.jso
 
 Only when rules were chosen.
 
-Show `<dir>/rules/AGENTS.md` and ask which sections the user wants. Append the chosen sections to each lead's global instructions: pi `<pi dir>/AGENTS.md`, Claude Code `<config dir>/CLAUDE.md`, Codex `~/.codex/AGENTS.md`. Existing content stays as it is. When an existing rule contradicts one of ours, show both and let the user pick. When the user talks to agents in another language, offer to translate or add their own words to the action modes.
+Show `<dir>/rules/AGENTS.md` and ask which sections the user wants. Append the chosen sections to each lead's global instructions: pi `<pi dir>/AGENTS.md`, Claude Code `<config dir>/CLAUDE.md`, Codex `~/.codex/AGENTS.md`. Existing content stays as it is. When an existing rule contradicts one of ours, show both and let the user pick. When the user talks to agents in another language, offer to translate or add their own words to the action modes, keeping the stage boundaries intact: permission to explore, prepare and execute stay separate in any language, and an answer to a question put to the owner authorizes only what that question asked for — never the next stage by itself. A partial install (rules without the skills, or skills without the rules) keeps the same boundaries; it never turns an approval answer into permission to write code.
 
 Done when each chosen file contains the chosen sections exactly once.
 
@@ -78,11 +78,13 @@ Done when each chosen file contains the chosen sections exactly once.
 Only when `issue-workflow` or `pr-risk` was chosen and the user wants the current repository set up.
 
 1. Risk table: copy `<dir>/skills/pr-risk/references/risk-tiers.example.yml` to `.github/risk-tiers.yml`, then agree on the paths with the user. High holds the paths where a wrong change hurts most: auth, payments, schema and migrations, the main data path, deploy, CI. Low holds docs, assets and tests outside High. `.github/risk-tiers.yml` itself stays in High.
-2. Labels: read them with `gh label list --limit 200`. When the repo already uses its own names for these roles, record the mapping in the Workflow section instead. For each missing role, propose:
+2. Labels: read them with `gh label list --limit 200`. When the repo already uses its own names for these roles — including `ready-for-planning` and `ready-for-delivery` — record the mapping in the Workflow section instead of creating duplicates; the role names stay canonical and only the mapped string is applied. For each missing role, propose:
 
    ```sh
    gh label create needs-triage    --description "Captured, facts not checked yet"
    gh label create needs-info      --description "Waiting on an owner decision or a failed fact"
+   gh label create ready-for-planning --description "Owner approved a specific product-spec revision; epic not planned yet"
+   gh label create ready-for-delivery --description "Epic slicing, dependencies and coverage verified; the parent is not a work item"
    gh label create ready-for-agent --description "Facts checked, acceptance written, an agent can take it"
    gh label create ready-for-human --description "Ready, needs a human"
    gh label create wontfix         --description "Will not be done; reason in a comment"
@@ -96,7 +98,7 @@ Only when `issue-workflow` or `pr-risk` was chosen and the user wants the curren
 
    - Decision owner: <name or role>
    - Base branch: origin/<default branch>
-   - Labels: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix, rework
+   - Labels: needs-triage, needs-info, ready-for-planning, ready-for-delivery, ready-for-agent, ready-for-human, wontfix, rework
    - Risk table: .github/risk-tiers.yml
    - Check before push: `<command>`
    - E2E for High changes: `<command>` | not set up
@@ -109,7 +111,7 @@ Only when `issue-workflow` or `pr-risk` was chosen and the user wants the curren
 
    A command goes in only when you have seen the repo or its CI run it; anything else is `not set up`, and `skills/pr-risk/references/review-policy.md` governs how missing slots and live auto-deploy targets are handled.
 
-Done when `.github/risk-tiers.yml` exists, every role has a label, and the Workflow section has a value or `not set up` on every line.
+Done when `.github/risk-tiers.yml` exists, every role has its canonical label or a recorded mapping to the repo's own string (never a duplicate pair), and the Workflow section has a value or `not set up` on every line.
 
 ## 8. Verify
 
