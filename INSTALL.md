@@ -20,7 +20,9 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 
 | Part | What it gives | Needs |
 | --- | --- | --- |
-| `issue-workflow` skill | capture -> triage -> fact-checked readiness (including the manual Discovery / Planning / Delivery entrances for new ambiguous product work) -> execution -> acceptance on GitHub Issues | git, gh |
+| `discovery` skill | research a product idea and record the owner's decision | git, gh for issue handoff |
+| `planning` skill | capture and triage issues, prepare executable tasks and epics | git, gh |
+| `delivery` skill | implement ready work and verify the result | git, gh |
 | `brief` skill | a standalone brief for any executor (subagent, another agent) and how to verify its result | nothing |
 | `pr-risk` skill | review depth and merge gates from the diff's risk tier | git, `python3` 3.9+ |
 | `github-projects-api` skill | GitHub Projects v2 through `gh` | gh; only for teams that plan on a board |
@@ -30,6 +32,8 @@ Present the parts with your recommendation, based on step 1, and ask which to in
 | external skills | upstream skills used alongside llstack: `mattpocock/skills` (MIT) and `frontend-design` from `anthropics/skills` (Apache 2.0) | git or npx |
 | harness setup | packages, extensions and settings for each chosen harness: [pi](harnesses/pi/INSTALL.md), [Claude Code](harnesses/claude-code/INSTALL.md), [Codex](harnesses/codex/INSTALL.md) | the harness binary |
 | rules | the working rules in `rules/AGENTS.md`, for the user's global agent instructions | nothing |
+
+The three skills replace `issue-workflow`. Offer them individually. On upgrade, identify the old link or copy in each lead's skill directory. Ask before moving it to the backup location in step 3. Verify that only the chosen names load.
 
 Offer `herdr-delegate` only when step 1 found its requirements, or the user installs them now.
 
@@ -75,7 +79,7 @@ Done when each chosen file contains the chosen sections exactly once.
 
 ## 7. This repository
 
-Only when `issue-workflow` or `pr-risk` was chosen and the user wants the current repository set up.
+Only when `discovery`, `planning`, `delivery` or `pr-risk` was chosen and the user wants the current repository set up.
 
 1. Risk table: copy `<dir>/skills/pr-risk/references/risk-tiers.example.yml` to `.github/risk-tiers.yml`, then agree on the paths with the user. High holds the paths where a wrong change hurts most: auth, payments, schema and migrations, the main data path, deploy, CI. Low holds docs, assets and tests outside High. `.github/risk-tiers.yml` itself stays in High.
 2. Labels: read them with `gh label list --limit 200`. When the repo already uses its own names for these roles — including `ready-for-planning` and `ready-for-delivery` — record the mapping in the Workflow section instead of creating duplicates; the role names stay canonical and only the mapped string is applied. For each missing role, propose:

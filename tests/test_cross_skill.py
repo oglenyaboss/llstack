@@ -1,10 +1,10 @@
 """Cross-skill check kept out of ``skills/herdr-delegate/tests`` (issue #27 D1).
 
 The only case here is ``run_case issue_ready_template_passes_worker_brief_gate``
-from ``test_review_gate.sh``: the shipped ``issue-workflow`` template must pass
+from ``test_review_gate.sh``: the shipped ``planning`` template must pass
 the worker brief gate when the legacy ``sed`` placeholders are filled in. It
 lives in the repository-level ``tests/`` directory so the skill test tree stays
-standalone (no ``../issue-workflow`` path inside the skill).
+standalone (no ``../planning`` path inside the skill).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / "skills" / "herdr-delegate"
 PYFAKE = SKILL / "tests" / "pyfake"
-TEMPLATE = ROOT / "skills" / "issue-workflow" / "templates" / "issue-ready.md"
+TEMPLATE = ROOT / "skills" / "planning" / "templates" / "issue-ready.md"
 REMOVED_PREFIXES = ("HD_", "HERDR_", "ZCODE_")
 REMOVED_NAMES = (
     "FAKE_DIR",

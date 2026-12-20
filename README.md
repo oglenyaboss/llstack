@@ -51,7 +51,15 @@ And when something still slips through, the question is which step should have c
 
 ## Plan: an issue is a claim
 
-[issue-workflow](skills/issue-workflow/SKILL.md). One rule carries the rest: **capture is not readiness**. An issue that exists is something someone wrote down, not permission to execute it.
+I use three skills in separate sessions. The GitHub issue carries the decision across sessions. For example:
+
+| Request | Skill | Where it stops |
+|---|---|---|
+| “Help users get back in without calling support. Is a reset email enough?” | [discovery](skills/discovery/SKILL.md) | Show what the email leaves unsolved. Record the owner's choice against a specific revision. |
+| “Prepare the epic from #42” | [planning](skills/planning/SKILL.md) | Map every agreed outcome to work and a check. Save the graph without starting implementation. |
+| “Implement #42” | [delivery](skills/delivery/SKILL.md) | If the owner chose full recovery, verify an actual sign-in, even when every PR is green. |
+
+To just record a bug, use planning's capture step. An obvious fix goes straight to implementation.
 
 Labels say what they assert, and also what they do not:
 
@@ -63,7 +71,7 @@ Labels say what they assert, and also what they do not:
 | `ready-for-delivery` | Slicing, dependencies and coverage are verified on this epic parent | That delivery has started, or that the parent may be queued or assigned |
 | `ready-for-agent` | Facts hold at the recorded commit, acceptance is written, the decision is recorded, risk is estimated, for this executable leaf or single task | Permission to push, merge or deploy |
 
-Labels record state; they do not start work. For new ambiguous product work an epic parent moves through manual entrances that [issue-workflow](skills/issue-workflow/SKILL.md) owns — approving a presented revision, a separate instruction to prepare the epic from its issue number, a separate instruction to implement it — and each stops at its boundary: approval starts no planning, a finished plan starts no delivery, and the parent is never queued, only its ready leaves are. The same boundaries hold with or without delegation. A clear small fix, a handed-off ready task and an already-ready legacy epic keep the direct route, with no re-registration.
+Changing a label never starts a session. Only executable tasks enter the work queue. Existing ready issues and epics need no new registration.
 
 A ready issue carries the brief in its body. Every fact has a `path:line` at a pinned SHA, and the owner's answer is copied word for word:
 
@@ -155,7 +163,9 @@ A merged PR closes its issues; owner acceptance is a later, separate event. Anyt
 
 | Part | What it does | Needs |
 |---|---|---|
-| [issue-workflow](skills/issue-workflow/SKILL.md) | Capture, triage, readiness, the Discovery / Planning / Delivery entrances, skeptic review on request, epic graphs and the execution loop | any agent, `gh` |
+| [discovery](skills/discovery/SKILL.md) | Investigate an idea and agree on a product outcome | any agent, `gh` for issue handoff |
+| [planning](skills/planning/SKILL.md) | Capture, triage, issue readiness and epic planning | any agent, `gh` |
+| [delivery](skills/delivery/SKILL.md) | Implement authorized work and verify the assembled result | any agent, `gh` |
 | [brief](skills/brief/SKILL.md) | A standalone task for an executor, and how to verify the result against it | any agent |
 | [herdr-delegate](skills/herdr-delegate/SKILL.md) | Lead mode and the `hd` CLI: headless pi agents, gates, journal, worktrees | pi (`HC_TERMINAL_ID` / `HERDR_ENV=1` in [Herdr](https://herdr.dev), or explicit `HD_SESSION`) |
 | [pr-risk](skills/pr-risk/SKILL.md) | Risk tier from the diff, review depth and merge gates, review packs | any agent |

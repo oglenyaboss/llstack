@@ -12,16 +12,18 @@ SKILLS_DIR = ROOT / "skills"
 RISK_TIERS_FILE = ROOT / ".github" / "risk-tiers.yml"
 EXPECTED_SKILLS = (
     "brief",
+    "delivery",
+    "discovery",
     "github-projects-api",
     "herdr-delegate",
-    "issue-workflow",
+    "planning",
     "pr-risk",
     "retro",
     "unslop",
 )
 NAME_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 TIERS = ("high", "low")
-STRICT_SKILLS = ("herdr-delegate", "pr-risk", "brief")
+STRICT_SKILLS = ("herdr-delegate", "pr-risk", "brief", "discovery", "planning", "delivery")
 DESCRIPTION_MIN = 20
 DESCRIPTION_MAX = 180
 STRICT_LINE = re.compile(r"[a-z-]+: (.*)\Z")
