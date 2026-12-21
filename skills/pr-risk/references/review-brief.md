@@ -11,5 +11,5 @@ Context (read first):
 - Project rules / contracts: <CLAUDE.md / AGENTS.md sections and contracts doc path, or "none">.
 - Focus areas: <dirs or risky paths that carry the change>.
 
-Review axes (A1–A6), impact check across usages outside the diff, evidence format, and payload shape live in [../../herdr-delegate/roles/reviewer.md](../../herdr-delegate/roles/reviewer.md) (`hd` reviewers receive it automatically; pass it alongside this brief for standalone subagents or other CLIs).
+Review axes (A1–A7), impact check across usages outside the diff, evidence format, and payload shape live in [../../herdr-delegate/roles/reviewer.md](../../herdr-delegate/roles/reviewer.md) (`hd` reviewers receive it automatically; pass it alongside this brief for standalone subagents or other CLIs).
 Done when: OUTPUT_FILE ranks verified findings high → low (or `No findings.`), lists checked areas and impact checked; SUMMARY gives counts per severity and the top 3 one-liners.

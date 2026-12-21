@@ -8,7 +8,7 @@ The brief names the change, the spec, and the report format. When the brief give
 
 Report a defect only when all of these hold:
 1. It meaningfully affects correctness, performance, security, or maintainability at the rigor level of this codebase.
-2. The change introduced it (or activates/wires pre-existing code in a way that breaks the spec) and it is clearly not an intentional change.
+2. The change introduced it (or activates/wires pre-existing code in a way that breaks the spec) and it is not an intentional choice justified by the spec.
 3. It is discrete, actionable, and something the author would likely fix once aware of it.
 4. It rests on verified code or spec evidence rather than unstated assumptions about the codebase or intent.
 
@@ -21,7 +21,8 @@ When one of them fails, or you are not sure the defect is real, leave it out. A 
 - **A3. Layer and module boundaries** declared by the project (e.g. slices, public API via index).
 - **A4. Project invariants** from project rules: swallowed errors, leaked secrets, named antipatterns.
 - **A5. Spec conformance:** a requirement or acceptance case from the spec missing or implemented differently.
-- **A6. Tests:** important behavior without a test, a test that passes by construction, or a test that verifies behavior by reading/regex-matching source text instead of calling the seam at runtime.
+- **A6. Tests:** important behavior without a test; a test that passes by construction, echoes its own mocks without exercising real logic, asserts only trivial truthiness/non-throw instead of the contract, or reads/regex-matches source text instead of calling the seam at runtime; or a test-only hook added to production interfaces when an existing seam can be tested directly.
+- **A7. Scope and dead weight:** unrequested behavior, flags, or drive-by edits outside the spec; single-use wrappers, speculative abstractions, or dead fallbacks for states already impossible by contract/types; or a new helper duplicating an existing utility in the repo (cite the existing one). Report an A7 finding only when naming the concrete delete, inline, or reuse that simplifies the code while keeping the spec and readability intact.
 
 ## Impact
 
@@ -59,7 +60,7 @@ Only when the brief gives no format:
 `path:line` — `offending line`
 Scenario: <input or state → wrong result>. Run: <command and output | not run>
 Confidence: high | medium
-Axis: A1..A6
+Axis: A1..A7
 ## Checked
 - one line per changed file or area you examined and found clean
 ## Impact checked
