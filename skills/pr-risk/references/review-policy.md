@@ -26,7 +26,9 @@ The table is `.github/risk-tiers.yml`; the classifier is `scripts/risk.py` in th
 ## Rules that hold across tiers
 
 - The initial review round uses exactly the reviewer count the table names; do not split one round into extra thematic reviewers, and never run two reviewers of the same model on the same diff.
-- One review round. Re-review is capped at one round: High only, the fix diff only, the first reviewer only. There is no third or fourth control round; the lead checks pinpoint follow-ups and escalates unresolved blockers to the owner.
+- One review round. Medium-risk changes never get a second reviewer round: the lead verifies fix diffs directly. Re-review is capped at one round: High only, the fix diff only, the first reviewer only. There is no third or fourth control round; the lead checks pinpoint follow-ups and escalates unresolved blockers to the owner.
+- Generating and passing `review-pack.md` via `review_pack.py` is the default first step before launching any reviewer, so reviewers do not blow up context/compaction.
+- Heavy `sk` gates (repo-wide full suites, e2e, integration, and builds) run once after review fixes before the PR, not before every review round.
 - High e2e runs only the affected specs; a full suite needs a shared foundation change or the owner's request.
 - Independent epic subtasks land as their own compact PRs (into the default branch when safe, or into `epic/<name>` when the feature ships together), each passing the review gate for its tier. Use a single assembled epic PR with one review round only for small, indivisible epics (roughly up to 3–5K LOC total). Heavy e2e for an assembled epic runs once on the final integration PR, not per subtask.
 - When an explicit owner "ok" on High is required (live auto-deploying target or owner-gated merge), it covers one commit. A new commit after that needs a new "ok".

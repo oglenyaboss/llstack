@@ -41,6 +41,7 @@ INTERNAL_ELLIPSIS = re.compile(r"(?:\.\.\.|…)+")
 MISSING = re.compile(r"ABSENT:[ \t]+`([^`]+)`")
 LINEREF = re.compile(r"^:?[0-9]+((-|–)[0-9]+)?$")
 ELLIPSIS = re.compile(r"(\.\.\.|…)[ \t\n\r\f\v]*$")
+LEADING_ELLIPSIS = re.compile(r"^[ \t\n\r\f\v]*(\.\.\.|…)+")
 WHITESPACE = re.compile(r"[ \t\n\r\f\v]+")
 
 
@@ -734,18 +735,26 @@ def _window(text: str, start: int, end: int) -> str:
     return WHITESPACE.sub("", " ".join(lines[low - 1 : high]))
 
 
-def _quote_matches_window(window: str, quote: str) -> bool:
+def _matches_window_pass(window: str, quote: str, *, min_plain_len: int = 1) -> bool:
     if not window:
         return False
     normalized = normalize_quote(quote)
-    if normalized and normalized in window:
+    if len(normalized) >= min_plain_len and normalized in window:
         return True
-    trimmed = ELLIPSIS.sub("", quote, count=1)
+    leading = LEADING_ELLIPSIS.match(quote)
+    if leading:
+        body = quote[leading.end() :]
+        normalized = normalize_quote(body)
+        if len(normalized) >= max(min_plain_len, 4) and normalized in window:
+            return True
+        trimmed = ELLIPSIS.sub("", body, count=1)
+    else:
+        trimmed = ELLIPSIS.sub("", quote, count=1)
     if not INTERNAL_ELLIPSIS.search(trimmed):
         if not normalized:
             return False
         stripped = normalized.rstrip(".,;:")
-        return len(stripped) >= 4 and stripped in window
+        return len(stripped) >= max(min_plain_len, 4) and stripped in window
     segments = [WHITESPACE.sub("", segment) for segment in INTERNAL_ELLIPSIS.split(trimmed)]
     segments = [segment for segment in segments if segment]
     if len(segments) < 2 or any(len(segment) < 3 for segment in segments):
@@ -768,6 +777,16 @@ def _quote_matches_window(window: str, quote: str) -> bool:
             matched_len += len(segment)
             pos = found + len(segment)
     return matched_len >= 10
+
+
+def _quote_matches_window(window: str, quote: str) -> bool:
+    if _matches_window_pass(window, quote, min_plain_len=1):
+        return True
+    if "`" in window:
+        return _matches_window_pass(
+            window.replace("`", ""), quote.replace("`", ""), min_plain_len=4
+        )
+    return False
 
 
 def _git_grep(string: str, cwd: str | Path) -> list[str]:
