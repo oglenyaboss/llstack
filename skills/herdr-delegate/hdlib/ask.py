@@ -155,6 +155,17 @@ def _reply_text(name: str, transport: WorkerTransport) -> str:
     return _turn_text_and_errors(name, transport)[0]
 
 
+def _terminal_empty(name: str, transport: WorkerTransport) -> bool:
+    session = state.agent_session(name, transport)
+    if not session or not Path(session).is_file():
+        return False
+    try:
+        entries = _session_entries(name, transport)
+    except HdError:
+        return False
+    return reply.terminal_empty_reply(entries)
+
+
 def _provider_error(name: str, transport: WorkerTransport) -> str:
     session = state.agent_session(name, transport)
     if not session or not Path(session).is_file():
@@ -1377,6 +1388,8 @@ def _settle_ask_inner(
         error = turn.error or _provider_error(name, transport) or "provider error"
     else:
         error = ""
+        if _terminal_empty(name, transport):
+            text = "STATUS: failed\nno final text in the reply (empty terminal response)"
     if error:
         if state.retried(name):
             skip = ""
