@@ -1297,15 +1297,14 @@ def _compute_window(
     out_of_window_review_ids: set[tuple[str, str]] = set()
     in_window_host_repo_branches: set[tuple[str, str, str]] = set()
     for row in hd_events:
-        if str(row.get("event") or "").strip().lower() != "ask":
-            continue
+        is_ask_event = str(row.get("event") or "").strip().lower() == "ask"
         review_id_value = str(row.get("review_id") or "").strip()
         host_value = str(row.get("host") or "")
         branch_value = str(row.get("branch") or "").strip()
         if _in_window(row.get("ts"), since_dt, until_dt):
-            if review_id_value:
+            if is_ask_event and review_id_value:
                 in_window_review_ids.add((host_value, review_id_value))
-            if branch_value:
+            if is_ask_event and branch_value:
                 in_window_host_repo_branches.add((host_value, _loop_repo_key(row), branch_value))
         elif review_id_value:
             out_of_window_review_ids.add((host_value, review_id_value))
@@ -1357,7 +1356,7 @@ def _compute_window(
     branch_ends: dict[tuple[str, str], list[datetime]] = defaultdict(list)
     branch_worker_counts: dict[tuple[str, str], int] = defaultdict(int)
     branch_sidekick_counts: dict[tuple[str, str], int] = defaultdict(int)
-    branch_keys: list[tuple[str, str]] = []
+    branch_keys: dict[tuple[str, str], None] = {}
     unbranched_asks = 0
     for row, raw in zip(asks, ask_raws):
         branch_value = str(row.get("branch") or "").strip()
@@ -1365,8 +1364,7 @@ def _compute_window(
             unbranched_asks += 1
             continue
         loop_branch_key = (_loop_repo_key(row), branch_value)
-        if loop_branch_key not in branch_keys:
-            branch_keys.append(loop_branch_key)
+        branch_keys.setdefault(loop_branch_key, None)
         end_dt = (
             parse_ts(raw.get("gate_end_ts"))
             or parse_ts(raw.get("reply_ts"))
@@ -1378,7 +1376,13 @@ def _compute_window(
                 0.0,
                 (_as_float(raw.get("model_s")) or 0.0) + (_as_float(raw.get("gates_s")) or 0.0),
             )
-            start_dt = end_dt - timedelta(seconds=dur) if dur > 0 else end_dt
+            if dur > 0:
+                try:
+                    start_dt = end_dt - timedelta(seconds=dur)
+                except OverflowError:
+                    start_dt = end_dt
+            else:
+                start_dt = end_dt
         if start_dt is not None:
             branch_starts[loop_branch_key].append(start_dt)
         if end_dt is not None:
@@ -1485,6 +1489,11 @@ def _prev_coverage(
     )
     total += sum(
         1 for row in tables["git_commits"] if _in_window(row.get("ts"), prev_since, prev_until)
+    )
+    total += sum(
+        1
+        for row in (tables.get("hd_reviews") or [])
+        if _in_window(row.get("ts"), prev_since, prev_until)
     )
     if total <= 0:
         return "missing"

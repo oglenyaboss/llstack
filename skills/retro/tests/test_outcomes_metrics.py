@@ -2241,7 +2241,15 @@ def test_loop_reviews_windowing_and_r2_rate() -> None:
             "loop-r-old-ask", "2026-12-01T10:00:00+05:00", final_outcome="ok", ask_id="a3"
         )
         ask_old.update(branch="feat/r2", review_id="r-old")
-        store.upsert_hd_events([ask_r2a, ask_r2_fallback, ask_old])
+        ask_id_only = _ask(
+            "loop-id-only-ask", "2026-12-12T13:00:00+05:00", final_outcome="ok", ask_id="a4"
+        )
+        ask_id_only.update(branch="", review_id="id-only")
+        note_old = _ask(
+            "loop-r-old-note-event", "2026-12-01T11:00:00+05:00", final_outcome="", ask_id="a5"
+        )
+        note_old.update(event="note", branch="feat/r2", review_id="r-old-note")
+        store.upsert_hd_events([ask_r2a, ask_r2_fallback, ask_old, ask_id_only, note_old])
         store.upsert_hd_reviews(
             [
                 _review_row(
@@ -2262,6 +2270,10 @@ def test_loop_reviews_windowing_and_r2_rate() -> None:
                 _review_row("k-r2b", branch="feat/r2", head="bbb222", review_id="r2b"),
                 _review_row("k-r-old", branch="feat/r2", head="bbb999", review_id="r-old"),
                 _review_row(
+                    "k-r-old-note", branch="feat/r2", head="bbb888", review_id="r-old-note"
+                ),
+                _review_row("k-id-only", branch="feat/id-only", head="ddd111", review_id="id-only"),
+                _review_row(
                     "k-r2-dated-old",
                     branch="feat/r2",
                     head="bbb000",
@@ -2273,12 +2285,12 @@ def test_loop_reviews_windowing_and_r2_rate() -> None:
         )
         report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
         reviews = report["loop"]["reviews"]
-        assert reviews["total_reviews"] == 4
-        assert reviews["reviewed_branches"] == 2
+        assert reviews["total_reviews"] == 5
+        assert reviews["reviewed_branches"] == 3
         assert reviews["r2_plus_branches"] == 1
-        assert reviews["r2_rate"] == pytest.approx(0.5)
-        assert reviews["rounds_per_branch"]["total"] == 3
-        assert reviews["rounds_per_branch"]["median"] == pytest.approx(1.5)
+        assert reviews["r2_rate"] == pytest.approx(1 / 3)
+        assert reviews["rounds_per_branch"]["total"] == 4
+        assert reviews["rounds_per_branch"]["median"] == pytest.approx(1.0)
     finally:
         store.close()
 
@@ -2414,6 +2426,40 @@ def test_loop_metrics_compare_prev_deltas() -> None:
         assert report["deltas"]["branch_worker_asks_median"] == pytest.approx(1.0)
     finally:
         store.close()
+    reviews_only_store = RetroStore(":memory:")
+    try:
+        reviews_only_store.upsert_hd_reviews(
+            [
+                _review_row(
+                    "k-prev-only",
+                    branch="feat/prev-only",
+                    head="p111",
+                    review_id="prev-only-rid",
+                    ts="2026-12-05T12:00:00Z",
+                ),
+                _review_row(
+                    "k-cur-only1",
+                    branch="feat/cur-only",
+                    head="c111",
+                    review_id="cur-only-rid1",
+                    ts="2026-12-12T12:00:00Z",
+                ),
+                _review_row(
+                    "k-cur-only2",
+                    branch="feat/cur-only",
+                    head="c222",
+                    review_id="cur-only-rid2",
+                    ts="2026-12-13T12:00:00Z",
+                ),
+            ]
+        )
+        reviews_only_report = metrics.compute_report(
+            reviews_only_store, SINCE, UNTIL, as_of=AS_OF, compare_prev=True
+        )
+        assert reviews_only_report["prev_window_coverage"] != "missing"
+        assert reviews_only_report["deltas"]["review_r2_rate"] == pytest.approx(1.0)
+    finally:
+        reviews_only_store.close()
 
 
 def test_loop_metrics_render_markdown_and_empty_tolerance() -> None:
@@ -2454,6 +2500,10 @@ def test_loop_metrics_render_markdown_and_empty_tolerance() -> None:
         assert "## Loop Efficiency" in markdown
         assert "R2+ branches" in markdown
         assert "branch wall_clock_s median/p90" in markdown
+        assert "R2 rate 1" in markdown
+        assert "300/300" in markdown
+        assert "1/1" in markdown
+        assert "0/0" in markdown
     finally:
         store.close()
     empty_store = RetroStore(":memory:")
