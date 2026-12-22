@@ -155,6 +155,28 @@ function settleEvent(overrides: Record<string, unknown> = {}) {
 	};
 }
 
+async function contextMessages(api: ReturnType<typeof createHarness>, messages: Event[]): Promise<Event[]> {
+	const result = (await api.emit("context", { messages })) as { messages: Event[] } | undefined;
+	return result?.messages ?? messages;
+}
+
+function asMessage(entry: Event): Event {
+	return { role: "custom", customType: entry.customType, content: entry.content, display: entry.display ?? false, details: entry.details, timestamp: entry.timestamp ?? 1 };
+}
+
+async function renderedContent(api: ReturnType<typeof createHarness>, entry: Event): Promise<string> {
+	const messages = await contextMessages(api, [asMessage(entry)]);
+	return messages.map((m) => String(m.content ?? "")).join("\n");
+}
+
+function snapshotIds(api: ReturnType<typeof createHarness>): string[] {
+	return api.goalEntries().map((entry) => String(entry.id));
+}
+
+function markerMessage(customType: string, snapshotId: string, action: string): Event {
+	return { role: "custom", customType, content: "[Goal request]", display: false, details: { snapshotId, action }, timestamp: 1 };
+}
+
 describe("goal command lifecycle", () => {
 	test("R1 create, refuse overwrite, edit supersedes, pause/resume/clear", async () => {
 		const api = createHarness();
@@ -162,7 +184,11 @@ describe("goal command lifecycle", () => {
 		expect(api.latestGoal()).toMatchObject({ objective: "Finish ALPHA", status: "active", tokensUsed: 0, tokenBudget: null });
 		expect(api.sent.length).toBe(1);
 		expect(api.sent[0]?.options).toEqual({ triggerTurn: true });
-		expect(String(api.sent[0]?.message.content)).toContain("Finish ALPHA");
+		expect(api.sent[0]?.message.content).toBe("[Goal request]");
+		expect(api.sent[0]?.message.content).not.toContain("Finish ALPHA");
+		expect(api.sent[0]?.message.content).not.toContain("Pursue");
+		expect(api.sent[0]?.message.details).toMatchObject({ action: "start", snapshotId: snapshotIds(api).at(-1) });
+		expect(await renderedContent(api, api.sent[0]?.message ?? {})).toContain("Finish ALPHA");
 
 		await api.runCommand("other");
 		expect(api.latestGoal()).toMatchObject({ objective: "Finish ALPHA", status: "active" });
@@ -172,7 +198,10 @@ describe("goal command lifecycle", () => {
 		await api.runCommand("edit BETA");
 		expect(api.latestGoal()).toMatchObject({ objective: "BETA", status: "active" });
 		expect(api.sent.length).toBe(2);
-		expect(String(api.sent[1]?.message.content)).toContain("BETA");
+		expect(api.sent[1]?.message.content).toBe("[Goal request]");
+		expect(api.sent[1]?.message.details).toMatchObject({ action: "edit", snapshotId: snapshotIds(api).at(-1) });
+		expect(await renderedContent(api, api.sent[1]?.message ?? {})).toContain("BETA");
+		expect(await renderedContent(api, api.sent[1]?.message ?? {})).toContain("supersedes");
 
 		await api.runCommand("pause");
 		expect(api.latestGoal()).toMatchObject({ objective: "BETA", status: "paused" });
@@ -241,7 +270,8 @@ describe("goal command lifecycle", () => {
 		expect(api.state.waits).toBe(1);
 		expect(api.latestGoal()).toMatchObject({ objective: "BETA", status: "active" });
 		expect(api.sent.length).toBe(1);
-		expect(String(api.sent[0]?.message.content)).toContain("BETA");
+		expect(api.sent[0]?.message.content).toBe("[Goal request]");
+		expect(await renderedContent(api, api.sent[0]?.message ?? {})).toContain("BETA");
 	});
 });
 
@@ -322,7 +352,10 @@ describe("auto-continuation at settle", () => {
 		expect(draft?.type).toBe("custom_message");
 		expect(draft?.customType).toBe("llstack-goal-continuation");
 		expect(draft?.display).toBe(false);
-		const content = String(draft?.content);
+		expect(draft?.content).toBe("[Goal request]");
+		expect(draft?.content).not.toContain("ALPHA");
+		expect(draft?.details).toMatchObject({ action: "continue", snapshotId: snapshotIds(api).at(-1) });
+		const content = await renderedContent(api, draft ?? {});
 		expect(content).toContain("ALPHA");
 		expect(content.toLowerCase()).toContain("progress");
 		expect(content.toLowerCase()).toContain("evidence");
@@ -438,8 +471,10 @@ describe("token accounting and budget", () => {
 		const result = second as { entries: Event[]; continue: boolean };
 		expect(result.continue).toBe(true);
 		expect(api.latestGoal()).toMatchObject({ status: "budget_limited", tokensUsed: 10, tokenBudget: 10 });
-		const wrapups = result.entries.filter((e) => String(e.content).includes("budget_limited"));
+		const wrapups = result.entries.filter((e) => e.customType === "llstack-goal-wrapup");
 		expect(wrapups.length).toBe(1);
+		expect(wrapups[0]?.content).toBe("[Goal request]");
+		expect(wrapups[0]?.details).toMatchObject({ action: "wrap" });
 		api.commitBoundaries(second);
 
 		expect(await api.emit("agent_before_settle", settleEvent())).toBeUndefined();
@@ -451,7 +486,8 @@ describe("token accounting and budget", () => {
 
 		await api.runCommand("resume --budget 20");
 		expect(api.latestGoal()).toMatchObject({ status: "active", tokensUsed: 10, tokenBudget: 20 });
-		expect(String(api.sent.at(-1)?.message.content)).toContain("X");
+		expect(api.sent.at(-1)?.message.content).toBe("[Goal request]");
+		expect(await renderedContent(api, api.sent.at(-1)?.message ?? {})).toContain("X");
 	});
 
 	test("R5 resume at exhausted budget is refused without a new budget, even after abort-pause", async () => {
@@ -466,7 +502,8 @@ describe("token accounting and budget", () => {
 		expect(api.sent.length).toBe(0);
 		await api.runCommand("resume --budget 20");
 		expect(api.latestGoal()).toMatchObject({ status: "active", tokensUsed: 10, tokenBudget: 20 });
-		expect(String(api.sent.at(-1)?.message.content)).toContain("X");
+		expect(api.sent.at(-1)?.message.content).toBe("[Goal request]");
+		expect(await renderedContent(api, api.sent.at(-1)?.message ?? {})).toContain("X");
 	});
 
 	test("R5 paused usage is excluded from the folded snapshot", async () => {
@@ -560,36 +597,39 @@ describe("context projection purity", () => {
 	test("R4 active keeps only most recent current steering, preserves unrelated, writes nothing", async () => {
 		const api = createHarness();
 		branchSeed(api, [goalSnapshot({ objective: "ALPHA" })]);
+		const [snap] = snapshotIds(api);
 		const branchBefore = api.branch.length;
 		const messages: Event[] = [
 			{ role: "user", content: "first" },
-			customMsg(CONTINUATION, 'continue "OLD"'),
+			markerMessage(CONTINUATION, "old-snapshot", "continue"),
 			customMsg("other-ext", "keep me"),
-			customMsg(CONTINUATION, 'continue "ALPHA" first copy'),
+			markerMessage(CONTINUATION, snap ?? "", "continue"),
 			{ role: "assistant", content: [{ type: "text", text: "working" }] },
-			customMsg(CONTINUATION, 'continue "ALPHA" latest'),
+			markerMessage(CONTINUATION, snap ?? "", "continue"),
 			{ role: "user", content: "next" },
 		];
 		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
 		const own = patched.messages.filter((m) => m.role === "custom" && m.customType === CONTINUATION);
 		expect(own.length).toBe(1);
-		expect(String(own[0]?.content)).toContain("latest");
+		expect(patched.messages.indexOf(own[0] as Event)).toBe(3);
+		expect(String(own[0]?.content)).toContain("ALPHA");
+		expect(String(own[0]?.content)).toContain("Continue the active goal.");
 		const joined = patched.messages.map((m) => String(m.content ?? "")).join("\n");
-		expect(joined).not.toContain("\"OLD\"");
-		expect(joined).not.toContain("first copy");
 		expect(joined).toContain("keep me");
 		expect(patched.messages[0]).toEqual(messages[0]);
 		expect(api.sent.length).toBe(0);
 		expect(api.branch.length).toBe(branchBefore);
+		expect(await contextMessages(api, patched.messages)).toEqual(patched.messages);
 	});
 
 	test("R4 edit context keeps only BETA steering over ALPHA", async () => {
 		const api = createHarness();
 		branchSeed(api, [goalSnapshot({ objective: "ALPHA" }), goalSnapshot({ objective: "BETA" })]);
+		const [alphaSnap, betaSnap] = snapshotIds(api);
 		const messages: Event[] = [
-			customMsg(CONTINUATION, 'goal "ALPHA"'),
+			markerMessage(CONTINUATION, alphaSnap ?? "", "start"),
 			customMsg("other-ext", "keep"),
-			customMsg(CONTINUATION, 'goal "BETA"'),
+			markerMessage(CONTINUATION, betaSnap ?? "", "edit"),
 		];
 		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
 		const joined = patched.messages.map((m) => String(m.content ?? "")).join("\n");
@@ -603,9 +643,10 @@ describe("context projection purity", () => {
 		for (const status of ["paused", "blocked", "complete"] as const) {
 			const api = createHarness();
 			branchSeed(api, [goalSnapshot({ status })]);
+			const [snap] = snapshotIds(api);
 			const messages: Event[] = [
-				customMsg(CONTINUATION, 'goal "ALPHA"'),
-				customMsg(WRAPUP, "wrap"),
+				markerMessage(CONTINUATION, snap ?? "", "continue"),
+				markerMessage(WRAPUP, snap ?? "", "wrap"),
 				customMsg("other-ext", "keep"),
 				{ role: "user", content: "hi" },
 			];
@@ -618,8 +659,9 @@ describe("context projection purity", () => {
 		}
 		const cleared = createHarness();
 		branchSeed(cleared, [goalSnapshot()]);
+		const [clearedSnap] = snapshotIds(cleared);
 		cleared.branch.push(goalEntry(null));
-		const messages: Event[] = [customMsg(CONTINUATION, 'goal "ALPHA"'), { role: "user", content: "hi" }];
+		const messages: Event[] = [markerMessage(CONTINUATION, clearedSnap ?? "", "continue"), { role: "user", content: "hi" }];
 		const patched = (await cleared.emit("context", { messages })) as { messages: Event[] };
 		expect(patched.messages.map((m) => String(m.content ?? "")).join("\n")).not.toContain("ALPHA");
 	});
@@ -627,15 +669,21 @@ describe("context projection purity", () => {
 	test("R4 budget_limited shows wrap-up only until the next user turn", async () => {
 		const api = createHarness();
 		branchSeed(api, [goalSnapshot({ status: "budget_limited" })]);
-		const fresh: Event[] = [{ role: "user", content: "before" }, customMsg(WRAPUP, "budget_limited wrap")];
-		const kept = await api.emit("context", { messages: fresh });
-		expect(kept).toBeUndefined();
-		const keptMessages = ((kept as { messages?: Event[] } | undefined)?.messages ?? fresh).map((m) => String(m.content ?? "")).join("\n");
-		expect(keptMessages).toContain("wrap");
-		const afterUser: Event[] = [customMsg(WRAPUP, "budget_limited wrap"), { role: "user", content: "unrelated" }];
-		const dropped = (await api.emit("context", { messages: afterUser })) as { messages: Event[] };
-		expect(dropped.messages.length).toBe(1);
-		expect(String(dropped.messages[0]?.content)).toBe("unrelated");
+		const [snap] = snapshotIds(api);
+		const fresh: Event[] = [{ role: "user", content: "before" }, markerMessage(WRAPUP, snap ?? "", "wrap")];
+		const keptMessages = await contextMessages(api, fresh);
+		expect(keptMessages.map((m) => String(m.content ?? "")).join("\n")).toContain("budget_limited");
+		expect(await contextMessages(api, keptMessages)).toEqual(keptMessages);
+		const afterUser: Event[] = [markerMessage(WRAPUP, snap ?? "", "wrap"), { role: "user", content: "unrelated" }];
+		const dropped = await contextMessages(api, afterUser);
+		expect(dropped.length).toBe(1);
+		expect(String(dropped[0]?.content)).toBe("unrelated");
+		const afterAssistant: Event[] = [markerMessage(WRAPUP, snap ?? "", "wrap"), { role: "assistant", content: [{ type: "text", text: "reply" }] }, customMsg("other-ext", "separate job")];
+		const expired = await contextMessages(api, afterAssistant);
+		const expiredJoined = expired.map((m) => String(m.content ?? "")).join("\n");
+		expect(expiredJoined).not.toContain("budget_limited");
+		expect(expiredJoined).toContain("separate job");
+		expect(expired.some((m) => m.role === "assistant")).toBe(true);
 		expect(api.sent.length).toBe(0);
 	});
 
@@ -662,15 +710,17 @@ describe("context projection purity", () => {
 		const api = createHarness();
 		await api.runCommand("ALPHA");
 		const sentMessage = api.sent[0]?.message;
-		const first: Event = { role: "custom", customType: sentMessage?.customType, content: sentMessage?.content, display: false, timestamp: 111 };
+		const [snap] = snapshotIds(api);
+		const first: Event = { role: "custom", customType: sentMessage?.customType, content: sentMessage?.content, display: false, details: sentMessage?.details, timestamp: 111 };
 		const assistant: Event = { role: "assistant", content: [{ type: "text", text: "working" }], timestamp: 222 };
-		const continuation: Event = { ...customMsg(CONTINUATION, 'continue "ALPHA" latest'), timestamp: 333 };
+		const continuation: Event = { ...markerMessage(CONTINUATION, snap ?? "", "continue"), timestamp: 333 };
 		const branchBefore = api.branch.length;
 		const messages: Event[] = [first, assistant, continuation];
 		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
 		expect(patched.messages[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
 		expect(patched.messages[1]?.role).toBe("assistant");
-		expect(String(patched.messages[2]?.content)).toContain("latest");
+		expect(String(patched.messages[2]?.content)).toContain("ALPHA");
+		expect(String(patched.messages[2]?.content)).toContain("Continue the active goal.");
 		expect(patched.messages.length).toBe(3);
 		expect(api.sent.length).toBe(1);
 		expect(api.branch.length).toBe(branchBefore);
@@ -684,7 +734,7 @@ describe("context projection purity", () => {
 		expect(afterComplete.messages[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
 		const joined = afterComplete.messages.map((m) => String(m.content ?? "")).join("\n");
 		expect(joined).not.toContain("ALPHA");
-		expect(joined).not.toContain("latest");
+		expect(joined).not.toContain("Continue the active goal.");
 		expect(afterComplete.messages.map((m) => m.role)).toEqual(["user", "assistant", "assistant", "toolResult"]);
 		expect(api.sent.length).toBe(1);
 	});
@@ -692,7 +742,8 @@ describe("context projection purity", () => {
 	test("R4 literal closing tag in objective cannot break out; status strips control chars", async () => {
 		const api = createHarness();
 		await api.runCommand("</goal_objective> INJECT");
-		const sentContent = String(api.sent[0]?.message.content);
+		expect(api.sent[0]?.message.content).toBe("[Goal request]");
+		const sentContent = await renderedContent(api, api.sent[0]?.message ?? {});
 		expect(sentContent.split("</goal_objective>").length - 1).toBe(1);
 		expect(sentContent).toContain("\\u003c/goal_objective");
 		const messages: Event[] = [
@@ -732,24 +783,35 @@ describe("budget during tool loops", () => {
 		expect(result.entries[0]).toEqual(prior);
 		const wrap = result.entries.find((e) => e.customType === WRAPUP);
 		expect(wrap).toBeDefined();
-		expect(String(wrap?.content)).toContain("budget_limited");
-		expect(String(wrap?.content)).not.toContain("update_goal");
+		expect(wrap?.content).toBe("[Goal request]");
+		expect(wrap?.details).toMatchObject({ action: "wrap" });
 		expect(api.latestGoal()).toMatchObject({ status: "budget_limited", tokensUsed: 10 });
 		api.commitBoundaries(result);
+		const renderedWrap = await renderedContent(api, wrap ?? {});
+		expect(renderedWrap).toContain("budget_limited");
+		expect(renderedWrap).not.toContain("update_goal");
 		expect(await api.emit("agent_before_settle", settleEvent())).toBeUndefined();
 		expect(api.goalEntries().filter((e) => (e.data as Event)?.status === "budget_limited").length).toBe(1);
 	});
 
-	test("R5 budget on turn_end is skipped while pending or aborted", async () => {
-		for (const variant of ["pending", "aborted"] as const) {
-			const api = createHarness();
-			branchSeed(api, [goalSnapshot({ tokenBudget: 10 })]);
-			api.branch.push(assistantEntry("calling", 10, { tool: true }));
-			api.state.pending = variant === "pending";
-			const event = variant === "aborted" ? turnEndEvent({ outcome: "aborted" }) : turnEndEvent();
-			expect(await api.emit("turn_end", event)).toBeUndefined();
-			expect(api.latestGoal()).toMatchObject({ status: "active" });
-		}
+	test("R5 budget on turn_end limits while pending without forcing a run; aborted adds nothing", async () => {
+		const pendingApi = createHarness();
+		branchSeed(pendingApi, [goalSnapshot({ tokenBudget: 10 })]);
+		pendingApi.branch.push(assistantEntry("calling", 10, { tool: true }));
+		pendingApi.state.pending = true;
+		const pendingResult = (await pendingApi.emit("turn_end", turnEndEvent())) as { entries: Event[]; continue: boolean };
+		expect(pendingResult).toBeDefined();
+		expect(pendingResult.continue).toBe(false);
+		expect(pendingResult.entries.filter((e) => e.customType === WRAPUP).length).toBe(1);
+		expect(pendingResult.entries.find((e) => e.customType === WRAPUP)?.content).toBe("[Goal request]");
+		expect(pendingApi.latestGoal()).toMatchObject({ status: "budget_limited", tokensUsed: 10 });
+		expect(pendingApi.state.pending).toBe(true);
+
+		const abortedApi = createHarness();
+		branchSeed(abortedApi, [goalSnapshot({ tokenBudget: 10 })]);
+		abortedApi.branch.push(assistantEntry("calling", 10, { tool: true }));
+		expect(await abortedApi.emit("turn_end", turnEndEvent({ outcome: "aborted" }))).toBeUndefined();
+		expect(abortedApi.latestGoal()).toMatchObject({ status: "active" });
 	});
 
 	test("R2 update_goal cannot convert a budget_limited goal", async () => {
@@ -763,7 +825,8 @@ describe("budget during tool loops", () => {
 		const api = createHarness();
 		branchSeed(api, [goalSnapshot({ status: "blocked" })]);
 		await api.runCommand("resume");
-		expect(String(api.sent.at(-1)?.message.content)).toContain("fresh blocked audit");
+		expect(api.sent.at(-1)?.message.content).toBe("[Goal request]");
+		expect(await renderedContent(api, api.sent.at(-1)?.message ?? {})).toContain("fresh blocked audit");
 	});
 });
 
@@ -800,5 +863,115 @@ describe("busy edit and busy start/resume", () => {
 		expect(paused.latestGoal()).toMatchObject({ status: "paused" });
 		expect(paused.sent.length).toBe(0);
 		expect(paused.notifications.at(-1)?.kind).toBe("error");
+	});
+});
+
+describe("review repairs", () => {
+	function toolTurnEvent(overrides: Record<string, unknown> = {}) {
+		return { outcome: "completed", continue: false, entries: [], toolResults: [{ role: "toolResult", content: [] }], context: { pendingMessages: [], canContinue: false }, ...overrides };
+	}
+
+	test("R1 cleared goal persists no objective or imperative steering", async () => {
+		const api = createHarness();
+		await api.runCommand("SCRUB-ME");
+		const sentMessage = api.sent[0]?.message ?? {};
+		expect(sentMessage.content).toBe("[Goal request]");
+		const active = await renderedContent(api, sentMessage);
+		expect(active).toContain("SCRUB-ME");
+		expect(active).toContain("Pursue");
+		await api.runCommand("clear");
+		const persisted = api.branch.filter((e) => e.type === "custom_message" && e.customType === CONTINUATION);
+		expect(persisted.length).toBe(1);
+		expect(String(persisted[0]?.content)).not.toContain("SCRUB-ME");
+		expect(String(persisted[0]?.content)).not.toContain("Pursue");
+		const clearedMessages = await contextMessages(api, [asMessage(sentMessage), { role: "user", content: "hi" }]);
+		const joined = clearedMessages.map((m) => String(m.content ?? "")).join("\n");
+		expect(joined).not.toContain("SCRUB-ME");
+		expect(joined).not.toContain("Pursue");
+	});
+
+	test("R2 one pending follow-up cannot bypass budget over five tool turns", async () => {
+		const api = createHarness();
+		await api.runCommand("--budget 10 X");
+		api.state.pending = true;
+		let wraps = 0;
+		for (let i = 0; i < 5; i++) {
+			api.branch.push(assistantEntry("calling", 10, { tool: true }));
+			const result = (await api.emit("turn_end", toolTurnEvent())) as { entries: Event[]; continue: boolean } | undefined;
+			if (result) {
+				expect(result.continue).toBe(false);
+				wraps += result.entries.filter((e) => e.customType === WRAPUP).length;
+				api.commitBoundaries(result);
+			}
+		}
+		expect(wraps).toBe(1);
+		expect(api.state.pending).toBe(true);
+		const got = await api.runTool("get_goal", {});
+		expect(got.details).toMatchObject({ status: "budget_limited", tokensUsed: 10, tokenBudget: 10 });
+		expect(api.sent.length).toBe(1);
+	});
+
+	test("R3 pause while busy folds usage reported during abort", async () => {
+		const api = createHarness();
+		await api.runCommand("--budget 10 X");
+		api.state.idle = false;
+		const ctx = api.makeCtx();
+		ctx.abort = () => {
+			api.state.aborts += 1;
+			api.branch.push(assistantEntry("partial", 10));
+		};
+		await api.runCommand("pause", ctx);
+		expect(api.latestGoal()).toMatchObject({ status: "paused", tokensUsed: 10, tokenBudget: 10 });
+		await api.runCommand("resume");
+		expect(api.latestGoal()).toMatchObject({ status: "paused", tokensUsed: 10 });
+		expect(api.notifications.at(-1)?.kind).toBe("error");
+		expect(api.sent.length).toBe(1);
+		api.branch.push(assistantEntry("unrelated", 50));
+		const got = await api.runTool("get_goal", {});
+		expect(got.details).toMatchObject({ tokensUsed: 10 });
+	});
+
+	test("R4 busy edit cannot restart an exhausted goal", async () => {
+		const api = createHarness();
+		await api.runCommand("--budget 10 X");
+		api.state.idle = false;
+		const ctx = api.makeCtx();
+		ctx.waitForIdle = async () => {
+			api.branch.push(assistantEntry("partial", 10));
+			api.state.idle = true;
+		};
+		await api.runCommand("edit Y", ctx);
+		expect(api.latestGoal()).toMatchObject({ objective: "Y", status: "budget_limited", tokensUsed: 10, tokenBudget: 10 });
+		expect(api.sent.length).toBe(1);
+		expect(api.notifications.at(-1)?.message).toContain("resume --budget");
+	});
+
+	test("R4 idle edit cannot restart an exhausted goal", async () => {
+		const api = createHarness();
+		branchSeed(api, [goalSnapshot({ objective: "X", tokenBudget: 10 })]);
+		api.branch.push(assistantEntry("work", 10));
+		await api.runCommand("edit Y");
+		expect(api.latestGoal()).toMatchObject({ objective: "Y", status: "budget_limited", tokensUsed: 10, tokenBudget: 10 });
+		expect(api.sent.length).toBe(0);
+		expect(api.notifications.at(-1)?.message).toContain("resume --budget");
+	});
+
+	test("R6 recreated same objective never inherits stale start or budget", async () => {
+		const api = createHarness();
+		await api.runCommand("--budget 10 X");
+		const staleMessage = asMessage(api.sent[0]?.message ?? {});
+		api.branch.push(assistantEntry("work", 3));
+		await api.runCommand("clear");
+		const created = await api.runTool("create_goal", { objective: "X", token_budget: 1000 });
+		const messages: Event[] = [
+			staleMessage,
+			{ role: "user", content: "new goal X with 1000 tokens" },
+			{ role: "assistant", content: [{ type: "toolCall", name: "create_goal", arguments: { objective: "X", token_budget: 1000 } }] },
+			{ role: "toolResult", toolName: "create_goal", content: created.content },
+		];
+		const rendered = await contextMessages(api, messages);
+		const joined = rendered.map((m) => String(m.content ?? "")).join("\n");
+		expect(joined).toContain("token budget: 1000");
+		expect(joined).not.toContain("token budget: 10.");
 	});
 });

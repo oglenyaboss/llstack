@@ -1,9 +1,31 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentBeforeSettleEvent, ExtensionAPI, ExtensionContext, SessionEntry, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 
 const ENTRY_TYPE = "llstack-goal";
 const MESSAGE_TYPE = "llstack-goal-continuation";
 const WRAPUP_TYPE = "llstack-goal-wrapup";
+const MARKER_CONTENT = "[Goal request]";
 const STATUSES = ["active", "paused", "blocked", "complete", "budget_limited"] as const;
+
+type MarkerAction = "start" | "resume" | "edit" | "continue" | "wrap" | "restore";
+
+interface MarkerDetails {
+	snapshotId: string;
+	action: MarkerAction;
+}
+
+function parseMarkerDetails(value: unknown): MarkerDetails | null {
+	const record = asRecord(value);
+	if (!record || typeof record.snapshotId !== "string" || !record.snapshotId) return null;
+	if (record.action !== "start" && record.action !== "resume" && record.action !== "edit" && record.action !== "continue" && record.action !== "wrap" && record.action !== "restore") return null;
+	return { snapshotId: record.snapshotId, action: record.action };
+}
+
+function introFor(action: MarkerAction): string {
+	if (action === "start") return "Goal started. Pursue the objective below now.";
+	if (action === "resume") return "Goal resumed with a fresh blocked audit. Pursue the objective below now.";
+	if (action === "edit") return "Goal objective updated; this supersedes the previous objective. Pursue only the objective below now.";
+	return "Continue the active goal.";
+}
 
 type GoalStatus = (typeof STATUSES)[number];
 
@@ -37,6 +59,21 @@ function parseStoredGoal(data: unknown): GoalState | null {
 	};
 }
 
+function assistantUsage(entries: SessionEntry[], fromIndex: number): number {
+	let total = 0;
+	for (let i = fromIndex + 1; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
+		const usage = entry.message.usage;
+		total += usage.totalTokens ?? usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	}
+	return total;
+}
+
+function isExhausted(goal: GoalState): boolean {
+	return goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget;
+}
+
 function latestGoal(ctx: ExtensionContext): { goal: GoalState | null; index: number; entries: SessionEntry[] } {
 	const entries = ctx.sessionManager.getBranch();
 	let index = -1;
@@ -52,14 +89,7 @@ function latestGoal(ctx: ExtensionContext): { goal: GoalState | null; index: num
 	const stored = parseStoredGoal(snapshot?.type === "custom" ? snapshot.data : null);
 	if (!stored) return { goal: null, index, entries };
 	if (stored.status !== "active") return { goal: stored, index, entries };
-	let tokensUsed = stored.tokensUsed;
-	for (let i = index + 1; i < entries.length; i++) {
-		const entry = entries[i];
-		if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
-		const usage = entry.message.usage;
-		tokensUsed += usage.totalTokens ?? usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-	}
-	return { goal: { ...stored, tokensUsed: Math.floor(tokensUsed) }, index, entries };
+	return { goal: { ...stored, tokensUsed: Math.floor(stored.tokensUsed + assistantUsage(entries, index)) }, index, entries };
 }
 
 function identicalStreak(entries: SessionEntry[], snapshotIndex: number): number {
@@ -183,11 +213,21 @@ export default function (pi: ExtensionAPI) {
 		return state;
 	}
 
-	function steer(state: GoalState, intro: string): void {
+	function markerDetails(ctx: ExtensionContext, action: MarkerAction): MarkerDetails | undefined {
+		const { index, entries } = latestGoal(ctx);
+		const snapshotId = entries[index]?.id;
+		return snapshotId ? { snapshotId, action } : undefined;
+	}
+
+	function steer(ctx: ExtensionContext, action: "start" | "resume" | "edit"): void {
 		pi.sendMessage(
-			{ customType: MESSAGE_TYPE, content: continuationContent(state, intro), display: false },
+			{ customType: MESSAGE_TYPE, content: MARKER_CONTENT, display: false, details: markerDetails(ctx, action) },
 			{ triggerTurn: true },
 		);
+	}
+
+	function markerDraft(ctx: ExtensionContext, customType: string, action: MarkerAction) {
+		return { type: "custom_message" as const, customType, content: MARKER_CONTENT, display: false, details: markerDetails(ctx, action) };
 	}
 
 	function startGoal(ctx: ExtensionContext, objective: string, tokenBudget: number | null): GoalState | null {
@@ -205,20 +245,18 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	function budgetWrapUp(ctx: ExtensionContext, event: Pick<TurnEndEvent, "outcome" | "continue" | "entries" | "context">) {
+	function budgetWrapUp(ctx: ExtensionContext, event: TurnEndEvent | AgentBeforeSettleEvent) {
 		if (event.outcome !== "completed") return undefined;
 		const { goal } = latestGoal(ctx);
-		if (!goal || goal.status !== "active" || goal.tokenBudget === null || goal.tokensUsed < goal.tokenBudget) return undefined;
-		if (event.continue || ctx.hasPendingMessages() || event.context.pendingMessages.length > 0) return undefined;
-		if (!pi.getActiveTools().includes("update_goal")) return undefined;
+		if (!goal || goal.status !== "active" || !isExhausted(goal)) return undefined;
 		persist(ctx, { ...goal, status: "budget_limited" });
-		return {
-			entries: [
-				...event.entries,
-				{ type: "custom_message" as const, customType: WRAPUP_TYPE, content: wrapUpContent(goal), display: false },
-			],
-			continue: true,
-		};
+		if (!pi.getActiveTools().includes("update_goal")) return undefined;
+		const pending = ctx.hasPendingMessages() || event.context.pendingMessages.length > 0;
+		if (pending || event.continue) {
+			if (!("toolResults" in event) || event.toolResults.length === 0) return undefined;
+			return { entries: [...event.entries, markerDraft(ctx, WRAPUP_TYPE, "wrap")], continue: event.continue };
+		}
+		return { entries: [...event.entries, markerDraft(ctx, WRAPUP_TYPE, "wrap")], continue: true };
 	}
 
 	pi.registerTool({
@@ -311,7 +349,18 @@ export default function (pi: ExtensionAPI) {
 					if (goal.status !== "active") return fail(`Goal is ${goal.status}; nothing to pause.`);
 					persist(ctx, { ...goal, status: "paused" });
 					ctx.ui.notify(`Goal paused: ${goal.objective}`, "info");
-					if (!ctx.isIdle()) ctx.abort();
+					if (!ctx.isIdle()) {
+						const paused = latestGoal(ctx);
+						const snapshotId = paused.entries[paused.index]?.id;
+						const sessionId = ctx.sessionManager.getSessionId();
+						ctx.abort();
+						await ctx.waitForIdle();
+						const current = latestGoal(ctx);
+						if (current.goal?.status === "paused" && snapshotId !== undefined && current.entries[current.index]?.id === snapshotId && ctx.sessionManager.getSessionId() === sessionId) {
+							const extra = assistantUsage(current.entries, current.index);
+							if (extra > 0) persist(ctx, { ...current.goal, tokensUsed: current.goal.tokensUsed + extra });
+						}
+					}
 				} else {
 					const wasActive = goal.status === "active";
 					persist(ctx, null);
@@ -333,7 +382,7 @@ export default function (pi: ExtensionAPI) {
 				if (!goal) return fail("No goal to resume.");
 				if (goal.status === "complete") return fail("Goal is complete; create a new goal instead.");
 				if (budget !== undefined && budget <= goal.tokensUsed) return fail("New budget must exceed tokens already used.");
-				if (budget === undefined && goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget) return fail("Goal budget is exhausted; resume with a new total above tokens used via /goal resume --budget N.");
+				if (budget === undefined && isExhausted(goal)) return fail("Goal budget is exhausted; resume with a new total above tokens used via /goal resume --budget N.");
 				if (!ctx.isIdle()) {
 					return goal.status === "active"
 						? ctx.ui.notify("Goal is already active.", "info")
@@ -346,7 +395,7 @@ export default function (pi: ExtensionAPI) {
 					tokenBudget: budget ?? goal.tokenBudget,
 				};
 				persist(ctx, state);
-				steer(state, "Goal resumed with a fresh blocked audit. Pursue the objective below now.");
+				steer(ctx, "resume");
 				ctx.ui.notify(`Goal resumed: ${state.objective}`, "info");
 				return;
 			}
@@ -356,7 +405,7 @@ export default function (pi: ExtensionAPI) {
 				const { goal } = latestGoal(ctx);
 				if (!goal) return fail("No goal to edit.");
 				if (goal.status === "complete") return fail("Goal is complete; create a new goal instead.");
-				const intro = "Goal objective updated; this supersedes the previous objective. Pursue only the objective below now.";
+				let current = goal;
 				if (goal.status === "active" && !ctx.isIdle()) {
 					const before = latestGoal(ctx);
 					const snapshotId = before.entries[before.index]?.id;
@@ -378,15 +427,15 @@ export default function (pi: ExtensionAPI) {
 					) {
 						return fail("Goal changed while the edit was pending; edit discarded.");
 					}
-					const state: GoalState = { ...after.goal, objective: rest };
-					persist(ctx, state);
-					steer(state, intro);
-					ctx.ui.notify(`Goal updated: ${rest}`, "info");
-					return;
+					current = after.goal;
 				}
-				const state: GoalState = { ...goal, objective: rest };
+				if (current.status === "active" && isExhausted(current)) {
+					persist(ctx, { ...current, objective: rest, status: "budget_limited" });
+					return fail("Goal budget is exhausted; resume with a new total above tokens used via /goal resume --budget N.");
+				}
+				const state: GoalState = { ...current, objective: rest };
 				persist(ctx, state);
-				if (goal.status === "active") steer(state, intro);
+				if (current.status === "active") steer(ctx, "edit");
 				ctx.ui.notify(`Goal updated: ${rest}`, "info");
 				return;
 			}
@@ -407,7 +456,7 @@ export default function (pi: ExtensionAPI) {
 				const { goal } = latestGoal(ctx);
 				return fail(`An unfinished goal already exists (${goal?.status}): ${goal?.objective}. Use /goal edit to replace its objective.`);
 			}
-			steer(state, "Goal started. Pursue the objective below now.");
+			steer(ctx, "start");
 			ctx.ui.notify(`Goal started: ${state.objective}`, "info");
 		},
 	});
@@ -431,54 +480,73 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("context", (event, ctx) => {
-		const { goal } = latestGoal(ctx);
+		const { goal, index, entries } = latestGoal(ctx);
 		const messages = event.messages;
-		let keep = -1;
-		if (goal?.status === "active") {
-			const encoded = escapedJson(goal.objective);
-			messages.forEach((message, i) => {
-				if (
-					message.role === "custom" &&
-					message.customType === MESSAGE_TYPE &&
-					typeof message.content === "string" &&
-					message.content.includes(encoded)
-				) {
-					keep = i;
-				}
-			});
-		} else if (goal?.status === "budget_limited") {
-			messages.forEach((message, i) => {
-				if (message.role === "custom" && message.customType === WRAPUP_TYPE) keep = i;
-			});
-			if (keep >= 0 && messages.slice(keep + 1).some((message) => message.role === "user")) keep = -1;
-		}
+		const snapshotId = goal ? entries[index]?.id : undefined;
 		const isOwn = (message: (typeof messages)[number]): boolean =>
 			message.role === "custom" && (message.customType === MESSAGE_TYPE || message.customType === WRAPUP_TYPE);
-		const filtered = messages.filter((message, i) => !isOwn(message) || i === keep);
-		let next = filtered;
-		let changed = messages.some((message, i) => isOwn(message) && i !== keep);
+		let keep = -1;
+		let keepDetails: MarkerDetails | null = null;
+		if (goal && snapshotId) {
+			messages.forEach((message, i) => {
+				if (message.role !== "custom") return;
+				const details = parseMarkerDetails(message.details);
+				if (!details || details.snapshotId !== snapshotId) return;
+				if (goal.status === "active" && message.customType === MESSAGE_TYPE && details.action !== "wrap") {
+					keep = i;
+					keepDetails = details;
+				} else if (goal.status === "budget_limited" && message.customType === WRAPUP_TYPE && details.action === "wrap") {
+					keep = i;
+					keepDetails = details;
+				}
+			});
+			if (goal.status === "budget_limited" && keep >= 0 && messages.slice(keep + 1).some((message) => message.role === "user" || message.role === "assistant")) {
+				keep = -1;
+				keepDetails = null;
+			}
+		}
+		let changed = false;
+		let next: typeof messages = [];
+		messages.forEach((message, i) => {
+			if (!isOwn(message)) {
+				next.push(message);
+				return;
+			}
+			if (i !== keep) {
+				changed = true;
+				return;
+			}
+			if (!goal || !keepDetails || keepDetails.action === "restore" || message.role !== "custom") {
+				next.push(message);
+				return;
+			}
+			const content = goal.status === "budget_limited" ? wrapUpContent(goal) : continuationContent(goal, introFor(keepDetails.action));
+			if (content !== message.content) changed = true;
+			next.push({ ...message, content });
+		});
 		if (goal?.status === "active" && keep < 0) {
 			let compaction = -1;
-			filtered.forEach((message, i) => {
+			next.forEach((message, i) => {
 				if (message.role === "compactionSummary") compaction = i;
 			});
-			const firstUser = filtered.findIndex((message) => message.role === "user");
-			let at = compaction >= 0 ? compaction + 1 : firstUser >= 0 ? firstUser : filtered.length;
-			while (at < filtered.length && filtered[at]?.role === "toolResult") at += 1;
-			const previous = filtered[at - 1];
+			const firstUser = next.findIndex((message) => message.role === "user");
+			let at = compaction >= 0 ? compaction + 1 : firstUser >= 0 ? firstUser : next.length;
+			while (at < next.length && next[at]?.role === "toolResult") at += 1;
+			const previous = next[at - 1];
 			if (previous?.role === "assistant" && previous.content.some((block) => block.type === "toolCall")) at -= 1;
-			next = [...filtered];
+			const details: MarkerDetails | undefined = snapshotId ? { snapshotId, action: "restore" } : undefined;
 			next.splice(at, 0, {
 				role: "custom" as const,
 				customType: MESSAGE_TYPE,
 				content: shortContent(goal),
 				display: false,
 				timestamp: Date.now(),
+				details,
 			});
 			changed = true;
 		}
 		const first = messages[0];
-		if (first?.role === "custom" && (first.customType === MESSAGE_TYPE || first.customType === WRAPUP_TYPE) && next[0]?.role === "assistant") {
+		if (first?.role === "custom" && isOwn(first) && next[0]?.role === "assistant") {
 			next = [{ role: "user", content: "[Previous goal request]", timestamp: first.timestamp }, ...next];
 			changed = true;
 		}
@@ -498,17 +566,6 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify("Goal blocked: 3 consecutive identical no-progress replies.", "warning");
 			return;
 		}
-		return {
-			entries: [
-				...event.entries,
-				{
-					type: "custom_message" as const,
-					customType: MESSAGE_TYPE,
-					content: continuationContent(goal, "Continue the active goal."),
-					display: false,
-				},
-			],
-			continue: true,
-		};
+		return { entries: [...event.entries, markerDraft(ctx, MESSAGE_TYPE, "continue")], continue: true };
 	});
 }
