@@ -544,7 +544,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 			}
 		});
 
-		pi.on("context", (event, ctx) => {
+		pi.on("context_with_system", (event, ctx) => {
 			try {
 				const env = deps.env ?? process.env;
 				if (!isHerdrSession(env)) return;
@@ -565,14 +565,25 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 				const key = compactionKey(entries, eventEntryId, summary ?? undefined);
 				const content = contentFor(key, ctx, entries);
 				if (!content) return;
-				persistOnce(key, content);
 				const next = [...messages];
-				next.splice(compIdx + 1, 0, {
+				let at = compIdx + 1;
+				while (at < next.length && asRecord(next[at])?.role === "toolResult") at += 1;
+				const previous = asRecord(next[at - 1]);
+				if (
+					previous?.role === "assistant" &&
+					Array.isArray(previous.content) &&
+					previous.content.some((block) => asRecord(block)?.type === "toolCall")
+				) {
+					at -= 1;
+				}
+				const timestamp =
+					typeof summary?.timestamp === "number" && Number.isFinite(summary.timestamp) ? summary.timestamp : 0;
+				next.splice(at, 0, {
 					role: "custom",
 					customType: CUSTOM_TYPE,
 					content,
 					display: false,
-					timestamp: Date.now(),
+					timestamp,
 				});
 				return { messages: next };
 			} catch {

@@ -119,11 +119,11 @@ describe("herdr-on-compact", () => {
 		expect(api.sent.length).toBe(0);
 	});
 
-	test("R1 HC_TERMINAL_ID also activates the context handler", () => {
+	test("R1 HC_TERMINAL_ID also activates the context_with_system handler", () => {
 		const api = install({ env: { HC_TERMINAL_ID: "t2" }, runHdLs: () => ROSTER });
 		const ctx = makeCtx([{ id: "chc", type: "compaction", summary: "s", firstKeptEntryId: "m1" }]);
 		const messages = [{ role: "compactionSummary", summary: "s", timestamp: 1 }, { role: "user", content: "hi" }];
-		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		const patched = api.emit("context_with_system", { messages }, ctx) as { messages: Event[] };
 		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
 		expect(String(patched.messages[1]?.content)).toContain(ROSTER);
 	});
@@ -375,21 +375,15 @@ describe("herdr-on-compact", () => {
 			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
 			{ role: "toolResult", content: [{ type: "text", text: "output" }] },
 		];
-		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		const patched = api.emit("context_with_system", { messages }, ctx) as { messages: Event[] };
 		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "assistant", "toolResult"]);
 		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
 		expect(patched.messages[1]?.content).toBe(content);
 		expect(patched.messages[1]?.display).toBe(false);
-		expect(typeof patched.messages[1]?.timestamp).toBe("number");
+		expect(patched.messages[1]?.timestamp).toBe(1);
 		expect(api.sent.length).toBe(1);
 		expect(lsCalls).toBe(1);
-		expect(api.emit("context", { messages }, ctx)).toEqual({
-			messages: [
-				patched.messages[0],
-				{ ...patched.messages[1], timestamp: expect.any(Number) },
-				...patched.messages.slice(2),
-			],
-		});
+		expect(api.emit("context_with_system", { messages }, ctx)).toEqual(patched);
 		expect(lsCalls).toBe(1);
 	});
 
@@ -403,12 +397,12 @@ describe("herdr-on-compact", () => {
 		});
 		const ctx = makeCtx([{ id: "c2", type: "compaction", summary: "s", firstKeptEntryId: "m1" }]);
 		const messages = [{ role: "compactionSummary", summary: "s", timestamp: 1 }, { role: "user", content: "hi" }];
-		expect(api.emit("context", { messages }, ctx)).toBeUndefined();
-		expect(api.emit("context", { messages }, ctx)).toBeUndefined();
+		expect(api.emit("context_with_system", { messages }, ctx)).toBeUndefined();
+		expect(api.emit("context_with_system", { messages }, ctx)).toBeUndefined();
 		expect(lsCalls).toBe(1);
 		expect(api.sent.length).toBe(0);
 		api.emit("session_tree", {}, ctx);
-		expect(api.emit("context", { messages }, ctx)).toBeUndefined();
+		expect(api.emit("context_with_system", { messages }, ctx)).toBeUndefined();
 		expect(lsCalls).toBe(2);
 	});
 
@@ -417,11 +411,10 @@ describe("herdr-on-compact", () => {
 		const ctx = makeCtx([{ id: "c3", type: "compaction", summary: "s", firstKeptEntryId: "m1" }]);
 		const messages = [{ role: "compactionSummary", summary: "s", timestamp: 1 }, { role: "user", content: "continue" }];
 		expect(api.sent.length).toBe(0);
-		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		const patched = api.emit("context_with_system", { messages }, ctx) as { messages: Event[] };
 		expect(patched.messages[1]).toMatchObject({ role: "custom", customType: "herdr-on-compact", display: false });
 		expect(String(patched.messages[1]?.content)).toContain(ROSTER);
-		expect(api.sent.length).toBe(1);
-		expect(api.sent[0]?.options).toEqual({ triggerTurn: false });
+		expect(api.sent.length).toBe(0);
 	});
 
 	test("F3 unresolved skillDir fails closed without hd or a working-directory SKILL.md", () => {
@@ -720,5 +713,119 @@ describe("herdr-on-compact", () => {
 		expect(content.startsWith("herdr-delegate: you are the lead (no agents currently running). Keep following the delegation protocol below:\n\n")).toBe(true);
 		expect(content.endsWith(SKILL)).toBe(true);
 		expect(api.sent[0]?.message.customType).toBe("herdr-on-compact");
+	});
+
+	test("prompt-cache prefix: context_with_system preserves system messages and returns undefined when already injected", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		expect(api.handlers.get("context") ?? []).toEqual([]);
+		expect(api.handlers.get("context_with_system")?.length).toBe(1);
+		const sys0: Event = { role: "system", content: "sys-zero" };
+		const sysPatch: Event = { role: "system", content: "tools-patch" };
+		const summary: Event = { role: "compactionSummary", summary: "s", timestamp: 777 };
+		const user1: Event = { role: "user", content: "hi" };
+		const patched = api.emit("context_with_system", { messages: [sys0, summary, user1, sysPatch] }, makeCtx()) as { messages: Event[] };
+		expect(patched.messages.map((message) => message.role)).toEqual(["system", "compactionSummary", "custom", "user", "system"]);
+		expect(patched.messages[0]).toBe(sys0);
+		expect(patched.messages[4]).toBe(sysPatch);
+		expect(patched.messages[2]?.customType).toBe("herdr-on-compact");
+		expect(patched.messages[2]?.timestamp).toBe(777);
+
+		const existingHerdr: Event = { role: "custom", customType: "herdr-on-compact", content: "already", display: false, timestamp: 777 };
+		expect(api.emit("context_with_system", { messages: [sys0, summary, existingHerdr, user1, sysPatch] }, makeCtx())).toBeUndefined();
+	});
+
+	test("prompt-cache prefix: synthetic restore timestamp derives deterministically from summary", () => {
+		const scenarios: Array<{ summary: Event; expected: number }> = [
+			{ summary: { role: "compactionSummary", summary: "s", timestamp: 777 }, expected: 777 },
+			{ summary: { role: "compactionSummary", summary: "s" }, expected: 0 },
+			{ summary: { role: "compactionSummary", summary: "s", timestamp: Number.NaN }, expected: 0 },
+			{ summary: { role: "compactionSummary", summary: "s", timestamp: Number.POSITIVE_INFINITY }, expected: 0 },
+		];
+		for (const scenario of scenarios) {
+			const api = install({ runHdLs: () => ROSTER });
+			const patched = api.emit("context_with_system", { messages: [scenario.summary, { role: "user", content: "hi" }] }, makeCtx()) as { messages: Event[] };
+			expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
+			expect(patched.messages[1]?.timestamp).toBe(scenario.expected);
+		}
+	});
+
+	test("prompt-cache prefix: context_with_system replay keeps growing raw histories prefix-stable", () => {
+		let lsCalls = 0;
+		let branchCalls = 0;
+		const api = install({
+			runHdLs: () => {
+				lsCalls += 1;
+				return lsCalls === 1 ? "w1 worker working ctx=12k model=prov/m1" : "w2 worker working ctx=20k model=prov/m2";
+			},
+			getGitBranch: () => {
+				branchCalls += 1;
+				return branchCalls === 1 ? "feat/a" : "feat/b";
+			},
+		});
+		const sys0: Event = { role: "system", content: "sys-zero" };
+		const summary: Event = { role: "compactionSummary", summary: "s", timestamp: 777 };
+		const user1: Event = { role: "user", content: "one" };
+		const assistant1: Event = { role: "assistant", content: [{ type: "text", text: "a1" }] };
+		const toolResult1: Event = { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] };
+		const sysPatch: Event = { role: "system", content: "tools-patch" };
+		const user2: Event = { role: "user", content: "two" };
+		const assistant2: Event = { role: "assistant", content: [{ type: "text", text: "a2" }] };
+		const user3: Event = { role: "user", content: "three" };
+		const raw1: Event[] = [sys0, summary, user1];
+		const raw2: Event[] = [...raw1, assistant1, toolResult1, sysPatch, user2];
+		const raw3: Event[] = [...raw2, assistant2, user3];
+
+		const turn1 = api.emit("context_with_system", { messages: raw1 }, makeCtx()) as { messages: Event[] };
+		const turn2 = api.emit("context_with_system", { messages: raw2 }, makeCtx()) as { messages: Event[] };
+		const turn3 = api.emit("context_with_system", { messages: raw3 }, makeCtx()) as { messages: Event[] };
+		expect(turn2.messages.slice(0, turn1.messages.length)).toEqual(turn1.messages);
+		expect(turn3.messages.slice(0, turn2.messages.length)).toEqual(turn2.messages);
+		expect(turn1.messages[0]).toBe(sys0);
+		expect(turn2.messages[6]).toBe(sysPatch);
+		expect(lsCalls).toBe(1);
+		expect(branchCalls).toBe(1);
+		expect(api.sent.length).toBe(0);
+		expect(api.emit("context_with_system", { messages: turn1.messages }, makeCtx())).toBeUndefined();
+	});
+
+	test("prompt-cache prefix: post-compaction restore never splits toolCall/toolResult", () => {
+		const scenarios: Array<{ messages: Event[]; restoreIndex: number }> = [
+			{
+				messages: [
+					{ role: "compactionSummary", summary: "s", timestamp: 777 },
+					{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
+					{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+					{ role: "user", content: "keep going" },
+				],
+				restoreIndex: 1,
+			},
+			{
+				messages: [
+					{ role: "compactionSummary", summary: "s", timestamp: 777 },
+					{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+					{ role: "user", content: "keep going" },
+				],
+				restoreIndex: 2,
+			},
+		];
+		for (const scenario of scenarios) {
+			const api = install({ runHdLs: () => ROSTER });
+			const patched = api.emit("context_with_system", { messages: scenario.messages }, makeCtx()) as { messages: Event[] };
+			expect(patched.messages.length).toBe(scenario.messages.length + 1);
+			expect(patched.messages[scenario.restoreIndex]?.customType).toBe("herdr-on-compact");
+			expect(patched.messages[scenario.restoreIndex]?.timestamp).toBe(777);
+			const toolCallIdx = patched.messages.findIndex(
+				(message) =>
+					message.role === "assistant" &&
+					Array.isArray(message.content) &&
+					(message.content as Array<Record<string, unknown>>).some((block) => block.type === "toolCall"),
+			);
+			const toolResultIdx = patched.messages.findIndex((message) => message.role === "toolResult");
+			if (toolCallIdx >= 0 && toolResultIdx >= 0) {
+				expect(scenario.restoreIndex > toolCallIdx && scenario.restoreIndex < toolResultIdx).toBe(false);
+				expect(toolResultIdx).toBe(toolCallIdx + 1);
+			}
+			expect(api.emit("context_with_system", { messages: patched.messages }, makeCtx())).toBeUndefined();
+		}
 	});
 });

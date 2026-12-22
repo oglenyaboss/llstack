@@ -609,11 +609,12 @@ describe("context-prune", () => {
 			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
 			{ role: "toolResult", content: [{ type: "text", text: "output" }] },
 		];
-		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		const patched = api.emit("context_with_system", { messages }, ctx) as { messages: Event[] };
 		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "assistant", "toolResult"]);
 		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
+		expect(patched.messages[1]?.timestamp).toBe(1);
 		expect(String(patched.messages[1]?.content)).toContain("SKILL BODY");
-		expect(api.sent.length).toBe(1);
+		expect(api.sent.length).toBe(0);
 	});
 
 	test("R1 rejects a checkpoint saving ~71k tokens and queues one saving >=80k", async () => {
