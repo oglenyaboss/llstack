@@ -1038,9 +1038,21 @@ class RetroStore:
                 f"WHERE ({excluded_prec}) >= ({existing_prec})"
             )
         elif table == "lead_sessions":
+            normalized_cwd = "replace(lead_sessions.cwd, char(92), '/')"
             special: dict[str, str] = {
                 "role": (
-                    "CASE WHEN excluded.role='hd_worker' OR lead_sessions.role='hd_worker' "
+                    "CASE WHEN excluded.role='lead' "
+                    "AND excluded.harness IN ('pi', 'pi_rpc') "
+                    "AND lead_sessions.role='hd_worker' "
+                    f"AND (instr({normalized_cwd}, '/worktrees/') > 0 "
+                    f"OR instr({normalized_cwd}, '/-wt-') > 0 "
+                    f"OR substr(rtrim({normalized_cwd}, '/'), -10) = '/worktrees') "
+                    "AND NOT EXISTS (SELECT 1 FROM usage_entries "
+                    "WHERE usage_entries.host=lead_sessions.host "
+                    "AND usage_entries.session_id=lead_sessions.session_id "
+                    "AND usage_entries.source IN ('hd_pi_session', 'hd_journal')) "
+                    "THEN excluded.role "
+                    "WHEN excluded.role='hd_worker' OR lead_sessions.role='hd_worker' "
                     "THEN 'hd_worker' ELSE excluded.role END"
                 ),
                 "started_at": (
