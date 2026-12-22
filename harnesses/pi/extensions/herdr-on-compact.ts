@@ -489,6 +489,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 	return (pi: ExtensionAPI): void => {
 		const boundaryContent = new Map<string, string | null>();
 		const persistedKeys = new Set<string>();
+		const syntheticKeys = new Set<string>();
 
 		const buildContent = (ctx: ExtensionContext, entries?: unknown[]): string | null => {
 			try {
@@ -525,6 +526,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 		const clearBoundaryState = (): void => {
 			boundaryContent.clear();
 			persistedKeys.clear();
+			syntheticKeys.clear();
 		};
 
 		pi.on("session_start", () => clearBoundaryState());
@@ -557,27 +559,38 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 					}
 				}
 				if (compIdx < 0) return;
-				if (messages.slice(compIdx + 1).some(isHerdrContextMessage)) return;
 				const summary = asRecord(messages[compIdx]);
 				const eventEntry = (event as { compactionEntry?: unknown }).compactionEntry;
 				const eventEntryId = asRecord(eventEntry)?.id;
 				const entries = getSessionEntries(ctx);
 				const key = compactionKey(entries, eventEntryId, summary ?? undefined);
+				const alreadySynthetic = Boolean(key && syntheticKeys.has(key));
+				if (!alreadySynthetic && messages.slice(compIdx + 1).some(isHerdrContextMessage)) return;
 				const content = contentFor(key, ctx, entries);
 				if (!content) return;
-				const next = [...messages];
-				let at = compIdx + 1;
-				while (at < next.length && asRecord(next[at])?.role === "toolResult") at += 1;
-				const previous = asRecord(next[at - 1]);
-				if (
-					previous?.role === "assistant" &&
-					Array.isArray(previous.content) &&
-					previous.content.some((block) => asRecord(block)?.type === "toolCall")
-				) {
-					at -= 1;
-				}
 				const timestamp =
 					typeof summary?.timestamp === "number" && Number.isFinite(summary.timestamp) ? summary.timestamp : 0;
+				let rawAt = compIdx + 1;
+				while (rawAt < messages.length && asRecord(messages[rawAt])?.role === "toolResult") rawAt += 1;
+				if (alreadySynthetic) {
+					const rawAtMessage = asRecord(messages[rawAt]);
+					const exact =
+						rawAt < messages.length &&
+						isHerdrContextMessage(messages[rawAt]) &&
+						rawAtMessage?.content === content &&
+						rawAtMessage?.timestamp === timestamp;
+					const hasOther = messages
+						.slice(compIdx + 1)
+						.some((message, index) => compIdx + 1 + index !== rawAt && isHerdrContextMessage(message));
+					if (exact && !hasOther) return;
+				}
+				const next = messages.slice(0, compIdx + 1);
+				for (let i = compIdx + 1; i < messages.length; i++) {
+					if (alreadySynthetic && isHerdrContextMessage(messages[i])) continue;
+					next.push(messages[i]);
+				}
+				let at = compIdx + 1;
+				while (at < next.length && asRecord(next[at])?.role === "toolResult") at += 1;
 				next.splice(at, 0, {
 					role: "custom",
 					customType: CUSTOM_TYPE,
@@ -585,6 +598,7 @@ export function createHerdrOnCompactExtension(deps: HerdrOnCompactDeps = {}) {
 					display: false,
 					timestamp,
 				});
+				if (key) syntheticKeys.add(key);
 				return { messages: next };
 			} catch {
 				return;

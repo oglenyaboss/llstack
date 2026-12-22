@@ -731,7 +731,10 @@ describe("herdr-on-compact", () => {
 		expect(patched.messages[2]?.timestamp).toBe(777);
 
 		const existingHerdr: Event = { role: "custom", customType: "herdr-on-compact", content: "already", display: false, timestamp: 777 };
-		expect(api.emit("context_with_system", { messages: [sys0, summary, existingHerdr, user1, sysPatch] }, makeCtx())).toBeUndefined();
+		const persistedApi = install({ runHdLs: () => ROSTER });
+		expect(
+			persistedApi.emit("context_with_system", { messages: [sys0, summary, existingHerdr, user1, sysPatch] }, makeCtx()),
+		).toBeUndefined();
 	});
 
 	test("prompt-cache prefix: synthetic restore timestamp derives deterministically from summary", () => {
@@ -762,22 +765,42 @@ describe("herdr-on-compact", () => {
 				return branchCalls === 1 ? "feat/a" : "feat/b";
 			},
 		});
+		const makeTurnCtx = (branch: unknown[], tokens: number) => ({
+			...makeCtx(branch),
+			getContextUsage: () => ({ tokens, contextWindow: 500_000 }),
+		});
 		const sys0: Event = { role: "system", content: "sys-zero" };
 		const summary: Event = { role: "compactionSummary", summary: "s", timestamp: 777 };
 		const user1: Event = { role: "user", content: "one" };
-		const assistant1: Event = { role: "assistant", content: [{ type: "text", text: "a1" }] };
+		const assistant1: Event = {
+			role: "assistant",
+			content: [{ type: "text", text: "a1" }],
+			usage: { input: 10_000, output: 2_000, cacheRead: 0, cacheWrite: 0, totalTokens: 12_000 },
+		};
 		const toolResult1: Event = { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] };
 		const sysPatch: Event = { role: "system", content: "tools-patch" };
 		const user2: Event = { role: "user", content: "two" };
-		const assistant2: Event = { role: "assistant", content: [{ type: "text", text: "a2" }] };
+		const assistant2: Event = {
+			role: "assistant",
+			content: [{ type: "text", text: "a2" }],
+			usage: { input: 30_000, output: 4_000, cacheRead: 12_000, cacheWrite: 0, totalTokens: 46_000 },
+		};
 		const user3: Event = { role: "user", content: "three" };
+		const assistant3: Event = {
+			role: "assistant",
+			content: [{ type: "text", text: "a3" }],
+			usage: { input: 55_000, output: 6_000, cacheRead: 46_000, cacheWrite: 0, totalTokens: 107_000 },
+		};
+		const branch1 = [{ id: "c1", type: "compaction", summary: "s", firstKeptEntryId: "m1" }];
+		const branch2 = [...branch1, { id: "m2", type: "message", message: { role: "user", content: "two" } }];
+		const branch3 = [...branch2, { id: "m3", type: "message", message: { role: "user", content: "three" } }];
 		const raw1: Event[] = [sys0, summary, user1];
 		const raw2: Event[] = [...raw1, assistant1, toolResult1, sysPatch, user2];
 		const raw3: Event[] = [...raw2, assistant2, user3];
 
-		const turn1 = api.emit("context_with_system", { messages: raw1 }, makeCtx()) as { messages: Event[] };
-		const turn2 = api.emit("context_with_system", { messages: raw2 }, makeCtx()) as { messages: Event[] };
-		const turn3 = api.emit("context_with_system", { messages: raw3 }, makeCtx()) as { messages: Event[] };
+		const turn1 = api.emit("context_with_system", { messages: raw1 }, makeTurnCtx(branch1, 30_000)) as { messages: Event[] };
+		const turn2 = api.emit("context_with_system", { messages: raw2 }, makeTurnCtx(branch2, 55_000)) as { messages: Event[] };
+		const turn3 = api.emit("context_with_system", { messages: raw3 }, makeTurnCtx(branch3, 82_000)) as { messages: Event[] };
 		expect(turn2.messages.slice(0, turn1.messages.length)).toEqual(turn1.messages);
 		expect(turn3.messages.slice(0, turn2.messages.length)).toEqual(turn2.messages);
 		expect(turn1.messages[0]).toBe(sys0);
@@ -785,7 +808,71 @@ describe("herdr-on-compact", () => {
 		expect(lsCalls).toBe(1);
 		expect(branchCalls).toBe(1);
 		expect(api.sent.length).toBe(0);
-		expect(api.emit("context_with_system", { messages: turn1.messages }, makeCtx())).toBeUndefined();
+		expect(api.emit("context_with_system", { messages: turn1.messages }, makeTurnCtx(branch1, 30_000))).toBeUndefined();
+		const raw4: Event[] = [...raw3, assistant3];
+		const turn4 = api.emit("context_with_system", { messages: raw4 }, makeTurnCtx(branch3, 82_000)) as { messages: Event[] };
+		expect(turn4.messages.slice(0, turn3.messages.length)).toEqual(turn3.messages);
+	});
+
+	test("prompt-cache prefix: deferred session_compact flush stays prefix-stable across turns", () => {
+		const api = install({ runHdLs: () => ROSTER });
+		const branch = [{ id: "c1", type: "compaction", summary: "s", firstKeptEntryId: "m1" }];
+		const ctx = makeCtx(branch);
+		api.emit("session_compact", { compactionEntry: { id: "c1" } }, ctx);
+		expect(api.sent.length).toBe(1);
+		const content = api.sent[0]?.message.content;
+		const sys0: Event = { role: "system", content: "sys-zero" };
+		const summary: Event = { role: "compactionSummary", summary: "s", timestamp: 1 };
+		const keptAssistant: Event = { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] };
+		const keptToolResult: Event = { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] };
+		const raw1: Event[] = [sys0, summary, keptAssistant, keptToolResult];
+
+		const turn1 = api.emit("context_with_system", { messages: raw1 }, ctx) as { messages: Event[] };
+		expect(turn1.messages.map((message) => message.role)).toEqual([
+			"system",
+			"compactionSummary",
+			"custom",
+			"assistant",
+			"toolResult",
+		]);
+		expect(turn1.messages[2]).toMatchObject({ customType: "herdr-on-compact", content, display: false, timestamp: 1 });
+
+		const a2: Event = { role: "assistant", content: [{ type: "text", text: "a2" }] };
+		const tr2: Event = { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok2" }] };
+		const flushed: Event = { role: "custom", customType: "herdr-on-compact", content, display: false, timestamp: 9999 };
+		const raw2: Event[] = [...raw1, a2, tr2, flushed];
+		const turn2 = api.emit("context_with_system", { messages: raw2 }, ctx) as { messages: Event[] };
+		expect(turn2.messages.slice(0, turn1.messages.length)).toEqual(turn1.messages);
+		expect(turn2.messages.filter((message) => message.customType === "herdr-on-compact").length).toBe(1);
+
+		const a3: Event = { role: "assistant", content: [{ type: "text", text: "a3" }] };
+		const tr3: Event = { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok3" }] };
+		const raw3: Event[] = [...raw2, a3, tr3];
+		const turn3 = api.emit("context_with_system", { messages: raw3 }, ctx) as { messages: Event[] };
+		expect(turn3.messages.slice(0, turn2.messages.length)).toEqual(turn2.messages);
+		expect(turn3.messages.filter((message) => message.customType === "herdr-on-compact").length).toBe(1);
+
+		expect(api.emit("context_with_system", { messages: turn1.messages }, ctx)).toBeUndefined();
+		expect(api.emit("context_with_system", { messages: turn2.messages }, ctx)).toBeUndefined();
+
+		const user: Event = { role: "user", content: "hi" };
+		const atRawAt = api.emit("context_with_system", { messages: [sys0, summary, flushed, user] }, ctx) as { messages: Event[] };
+		expect(atRawAt.messages.map((message) => message.role)).toEqual(["system", "compactionSummary", "custom", "user"]);
+		expect(atRawAt.messages[2]).toMatchObject({ customType: "herdr-on-compact", content, timestamp: 1 });
+
+		const fresh = install({ runHdLs: () => ROSTER });
+		const persisted: Event = { role: "custom", customType: "herdr-on-compact", content: "already", display: false, timestamp: 500 };
+		const normalRaw: Event[] = [sys0, summary, persisted, user];
+		expect(fresh.emit("context_with_system", { messages: normalRaw }, ctx)).toBeUndefined();
+		expect(fresh.emit("context_with_system", { messages: normalRaw }, ctx)).toBeUndefined();
+
+		for (const resetEvent of ["session_tree", "session_start"]) {
+			const resetApi = install({ runHdLs: () => ROSTER });
+			resetApi.emit("session_compact", { compactionEntry: { id: "c1" } }, ctx);
+			resetApi.emit("context_with_system", { messages: raw1 }, ctx);
+			resetApi.emit(resetEvent, {}, ctx);
+			expect(resetApi.emit("context_with_system", { messages: normalRaw }, ctx)).toBeUndefined();
+		}
 	});
 
 	test("prompt-cache prefix: post-compaction restore never splits toolCall/toolResult", () => {
