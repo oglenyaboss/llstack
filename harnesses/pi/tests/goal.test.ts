@@ -156,7 +156,7 @@ function settleEvent(overrides: Record<string, unknown> = {}) {
 }
 
 async function contextMessages(api: ReturnType<typeof createHarness>, messages: Event[]): Promise<Event[]> {
-	const result = (await api.emit("context", { messages })) as { messages: Event[] } | undefined;
+	const result = (await api.emit("context_with_system", { messages })) as { messages: Event[] } | undefined;
 	return result?.messages ?? messages;
 }
 
@@ -397,11 +397,11 @@ describe("context restoration", () => {
 			{ role: "compactionSummary", summary: "s", timestamp: 1 },
 			{ role: "user", content: "hi" },
 		];
-		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
+		const patched = (await api.emit("context_with_system", { messages })) as { messages: Event[] };
 		expect(patched.messages.length).toBe(3);
 		expect(patched.messages[1]?.role).toBe("custom");
 		expect(String(patched.messages[1]?.content)).toContain("ALPHA");
-		const again = await api.emit("context", { messages: patched.messages });
+		const again = await api.emit("context_with_system", { messages: patched.messages });
 		expect(again).toBeUndefined();
 	});
 
@@ -413,7 +413,7 @@ describe("context restoration", () => {
 			{ role: "compactionSummary", summary: "s", timestamp: 1 },
 			{ role: "user", content: "hi" },
 		];
-		const patched = (await beta.emit("context", { messages })) as { messages: Event[] };
+		const patched = (await beta.emit("context_with_system", { messages })) as { messages: Event[] };
 		const joined = patched.messages.map((m) => String(m.content ?? "")).join("\n");
 		expect(joined).toContain("BETA");
 		expect(joined).not.toContain("ALPHA");
@@ -422,7 +422,7 @@ describe("context restoration", () => {
 		branchSeed(cleared, [goalSnapshot({ objective: "ALPHA" })]);
 		cleared.branch.push(goalEntry(null));
 		cleared.branch.push({ id: "c1", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
-		expect(await cleared.emit("context", { messages })).toBeUndefined();
+		expect(await cleared.emit("context_with_system", { messages })).toBeUndefined();
 	});
 
 	test("R4 session_start and session_tree refresh status without auto-starting", async () => {
@@ -530,7 +530,7 @@ describe("runaway guards", () => {
 			{ role: "compactionSummary", summary: "s", timestamp: 1 },
 			{ role: "user", content: "hi" },
 		];
-		expect(await api.emit("context", { messages })).toBeUndefined();
+		expect(await api.emit("context_with_system", { messages })).toBeUndefined();
 	});
 
 	test("R6 three identical tool-free replies block; resume resets the audit", async () => {
@@ -594,7 +594,7 @@ const CONTINUATION = "llstack-goal-continuation";
 const WRAPUP = "llstack-goal-wrapup";
 
 describe("context projection purity", () => {
-	test("R4 active keeps only most recent current steering, preserves unrelated, writes nothing", async () => {
+	test("R4 active keeps every current steering marker, strips superseded, preserves unrelated, writes nothing", async () => {
 		const api = createHarness();
 		branchSeed(api, [goalSnapshot({ objective: "ALPHA" })]);
 		const [snap] = snapshotIds(api);
@@ -608,17 +608,22 @@ describe("context projection purity", () => {
 			markerMessage(CONTINUATION, snap ?? "", "continue"),
 			{ role: "user", content: "next" },
 		];
-		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
+		const patched = (await api.emit("context_with_system", { messages })) as { messages: Event[] };
 		const own = patched.messages.filter((m) => m.role === "custom" && m.customType === CONTINUATION);
-		expect(own.length).toBe(1);
-		expect(patched.messages.indexOf(own[0] as Event)).toBe(3);
-		expect(String(own[0]?.content)).toContain("ALPHA");
-		expect(String(own[0]?.content)).toContain("Continue the active goal.");
+		expect(own.length).toBe(2);
+		expect(patched.messages.indexOf(own[0] as Event)).toBe(2);
+		expect(patched.messages.indexOf(own[1] as Event)).toBe(4);
+		for (const marker of own) {
+			expect(String(marker.content)).toContain("ALPHA");
+			expect(String(marker.content)).toContain("Continue the active goal.");
+		}
 		const joined = patched.messages.map((m) => String(m.content ?? "")).join("\n");
 		expect(joined).toContain("keep me");
+		expect(joined).not.toContain("old-snapshot");
 		expect(patched.messages[0]).toEqual(messages[0]);
 		expect(api.sent.length).toBe(0);
 		expect(api.branch.length).toBe(branchBefore);
+		expect(await api.emit("context_with_system", { messages: patched.messages })).toBeUndefined();
 		expect(await contextMessages(api, patched.messages)).toEqual(patched.messages);
 	});
 
@@ -631,7 +636,7 @@ describe("context projection purity", () => {
 			customMsg("other-ext", "keep"),
 			markerMessage(CONTINUATION, betaSnap ?? "", "edit"),
 		];
-		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
+		const patched = (await api.emit("context_with_system", { messages })) as { messages: Event[] };
 		const joined = patched.messages.map((m) => String(m.content ?? "")).join("\n");
 		expect(joined).toContain("BETA");
 		expect(joined).not.toContain("ALPHA");
@@ -650,7 +655,7 @@ describe("context projection purity", () => {
 				customMsg("other-ext", "keep"),
 				{ role: "user", content: "hi" },
 			];
-			const patched = (await api.emit("context", { messages })) as { messages: Event[] };
+			const patched = (await api.emit("context_with_system", { messages })) as { messages: Event[] };
 			const joined = patched.messages.map((m) => String(m.content ?? "")).join("\n");
 			expect(joined).not.toContain("ALPHA");
 			expect(joined).not.toContain("wrap");
@@ -662,7 +667,7 @@ describe("context projection purity", () => {
 		const [clearedSnap] = snapshotIds(cleared);
 		cleared.branch.push(goalEntry(null));
 		const messages: Event[] = [markerMessage(CONTINUATION, clearedSnap ?? "", "continue"), { role: "user", content: "hi" }];
-		const patched = (await cleared.emit("context", { messages })) as { messages: Event[] };
+		const patched = (await cleared.emit("context_with_system", { messages })) as { messages: Event[] };
 		expect(patched.messages.map((m) => String(m.content ?? "")).join("\n")).not.toContain("ALPHA");
 	});
 
@@ -687,26 +692,57 @@ describe("context projection purity", () => {
 		expect(api.sent.length).toBe(0);
 	});
 
-	test("R4 transient objective is short, pure, and never splits a tool call/result pair", async () => {
+	test("R4 transient objective is short, pure, deterministic, and never splits a tool call/result pair", async () => {
 		const api = createHarness();
 		branchSeed(api, [goalSnapshot({ objective: "ALPHA" })]);
 		const branchBefore = api.branch.length;
-		const messages: Event[] = [
+		const withoutCompaction: Event[] = [
 			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
 			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
 			{ role: "user", content: "keep going" },
 		];
-		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
-		expect(patched.messages.length).toBe(4);
-		expect(patched.messages[1]?.role).toBe("toolResult");
-		expect(patched.messages[2]?.role).toBe("custom");
-		expect(String(patched.messages[2]?.content)).toContain("ALPHA");
-		expect(String(patched.messages[2]?.content).length).toBeLessThan(400);
+		expect(await api.emit("context_with_system", { messages: withoutCompaction })).toBeUndefined();
 		expect(api.sent.length).toBe(0);
 		expect(api.branch.length).toBe(branchBefore);
+
+		api.branch.push({ id: "c-transient", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
+		const branchBeforeRestore = api.branch.length;
+		const withToolPair: Event[] = [
+			{ role: "compactionSummary", summary: "s", timestamp: 42 },
+			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+			{ role: "user", content: "keep going" },
+		];
+		const patched = (await api.emit("context_with_system", { messages: withToolPair })) as { messages: Event[] };
+		expect(patched.messages.length).toBe(5);
+		expect(patched.messages[1]?.role).toBe("custom");
+		expect(patched.messages[1]?.timestamp).toBe(42);
+		expect(patched.messages[2]?.role).toBe("assistant");
+		expect(patched.messages[3]?.role).toBe("toolResult");
+		expect(String(patched.messages[1]?.content)).toContain("ALPHA");
+		expect(String(patched.messages[1]?.content).length).toBeLessThan(400);
+		expect(String(patched.messages[1]?.content)).not.toContain("Tokens used");
+		expect(await api.emit("context_with_system", { messages: patched.messages })).toBeUndefined();
+		expect(await contextMessages(api, patched.messages)).toEqual(patched.messages);
+
+		const withImmediateResult: Event[] = [
+			{ role: "compactionSummary", summary: "s", timestamp: 42 },
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+			{ role: "user", content: "keep going" },
+		];
+		const patchedImmediate = (await api.emit("context_with_system", { messages: withImmediateResult })) as { messages: Event[] };
+		expect(patchedImmediate.messages.length).toBe(4);
+		expect(patchedImmediate.messages[1]?.role).toBe("toolResult");
+		expect(patchedImmediate.messages[2]?.role).toBe("custom");
+		expect(patchedImmediate.messages[2]?.timestamp).toBe(42);
+		expect(String(patchedImmediate.messages[2]?.content)).toContain("ALPHA");
+		expect(String(patchedImmediate.messages[2]?.content).length).toBeLessThan(400);
+		expect(await api.emit("context_with_system", { messages: patchedImmediate.messages })).toBeUndefined();
+		expect(api.sent.length).toBe(0);
+		expect(api.branch.length).toBe(branchBeforeRestore);
 	});
 
-	test("R4 leading assistant after stripping first goal message gets a neutral user boundary", async () => {
+	test("R4 active leading marker stays in place; stripped leading marker before assistant gets a neutral user boundary", async () => {
 		const api = createHarness();
 		await api.runCommand("ALPHA");
 		const sentMessage = api.sent[0]?.message;
@@ -716,8 +752,10 @@ describe("context projection purity", () => {
 		const continuation: Event = { ...markerMessage(CONTINUATION, snap ?? "", "continue"), timestamp: 333 };
 		const branchBefore = api.branch.length;
 		const messages: Event[] = [first, assistant, continuation];
-		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
-		expect(patched.messages[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
+		const patched = (await api.emit("context_with_system", { messages })) as { messages: Event[] };
+		expect(patched.messages[0]?.role).toBe("custom");
+		expect(String(patched.messages[0]?.content)).toContain("ALPHA");
+		expect(String(patched.messages[0]?.content)).toContain("Goal started.");
 		expect(patched.messages[1]?.role).toBe("assistant");
 		expect(String(patched.messages[2]?.content)).toContain("ALPHA");
 		expect(String(patched.messages[2]?.content)).toContain("Continue the active goal.");
@@ -726,17 +764,23 @@ describe("context projection purity", () => {
 		expect(api.branch.length).toBe(branchBefore);
 		expect(messages[0]?.role).toBe("custom");
 
+		await api.runCommand("edit BETA");
+		const afterEdit = (await api.emit("context_with_system", { messages: [first, assistant] })) as { messages: Event[] };
+		expect(afterEdit.messages[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
+		expect(afterEdit.messages[1]?.role).toBe("assistant");
+		expect(api.sent.length).toBe(2);
+
 		await api.runTool("update_goal", { status: "complete" });
 		const toolAssistant: Event = { role: "assistant", content: [{ type: "toolCall", name: "update_goal", arguments: { status: "complete" } }], timestamp: 444 };
 		const toolResult: Event = { role: "toolResult", toolName: "update_goal", content: [{ type: "text", text: "complete" }], timestamp: 555 };
 		const completedHistory: Event[] = [first, assistant, continuation, toolAssistant, toolResult];
-		const afterComplete = (await api.emit("context", { messages: completedHistory })) as { messages: Event[] };
+		const afterComplete = (await api.emit("context_with_system", { messages: completedHistory })) as { messages: Event[] };
 		expect(afterComplete.messages[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
 		const joined = afterComplete.messages.map((m) => String(m.content ?? "")).join("\n");
 		expect(joined).not.toContain("ALPHA");
 		expect(joined).not.toContain("Continue the active goal.");
 		expect(afterComplete.messages.map((m) => m.role)).toEqual(["user", "assistant", "assistant", "toolResult"]);
-		expect(api.sent.length).toBe(1);
+		expect(api.sent.length).toBe(2);
 	});
 
 	test("R4 literal closing tag in objective cannot break out; status strips control chars", async () => {
@@ -750,7 +794,7 @@ describe("context projection purity", () => {
 			{ role: "compactionSummary", summary: "s", timestamp: 1 },
 			{ role: "user", content: "hi" },
 		];
-		const patched = (await api.emit("context", { messages })) as { messages: Event[] };
+		const patched = (await api.emit("context_with_system", { messages })) as { messages: Event[] };
 		const inserted = patched.messages.find((m) => m.role === "custom");
 		if (inserted) expect(String(inserted.content).split("</goal_objective>").length - 1).toBe(1);
 
@@ -970,8 +1014,261 @@ describe("review repairs", () => {
 			{ role: "toolResult", toolName: "create_goal", content: created.content },
 		];
 		const rendered = await contextMessages(api, messages);
-		const joined = rendered.map((m) => String(m.content ?? "")).join("\n");
-		expect(joined).toContain("token budget: 1000");
+		const textOf = (list: Event[]) =>
+			list
+				.map((m) =>
+					Array.isArray(m.content)
+						? (m.content as Array<Record<string, unknown>>).map((block) => (block.type === "text" ? String(block.text ?? "") : "")).join("")
+						: String(m.content ?? ""),
+				)
+				.join("\n");
+		const joined = textOf(rendered);
+		expect(joined).toContain("Token budget: 1000");
 		expect(joined).not.toContain("token budget: 10.");
+		expect(joined).not.toContain("Token budget: 10.");
+		expect(rendered.some((m) => m.role === "custom" && m.customType === CONTINUATION)).toBe(false);
+
+		api.branch.push({ id: "c-recreated", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
+		const compacted: Event[] = [
+			{ role: "compactionSummary", summary: "s", timestamp: 9 },
+			{ role: "user", content: "hi" },
+		];
+		const restored = (await api.emit("context_with_system", { messages: compacted })) as { messages: Event[] };
+		const restore = restored.messages.find((m) => m.role === "custom" && m.customType === CONTINUATION);
+		expect(restore).toBeDefined();
+		expect(String(restore?.content)).toContain("Token budget: 1000.");
+		expect(String(restore?.content)).not.toContain("10.");
+		expect(String(restore?.content)).not.toContain("Tokens used");
+	});
+});
+
+describe("prompt-cache prefix stability", () => {
+	test("prompt-cache prefix: active goal omits live Tokens used from context", async () => {
+		const api = createHarness();
+		await api.runCommand("--budget 5000 ALPHA");
+		const sentMessage = api.sent[0]?.message ?? {};
+		api.branch.push(assistantEntry("turn one unique", 1000));
+		const firstRender = await renderedContent(api, sentMessage);
+		expect(firstRender).toContain("Token budget: 5000.");
+		expect(firstRender).not.toContain("Tokens used");
+		api.branch.push(assistantEntry("turn two unique", 2500));
+		const secondRender = await renderedContent(api, sentMessage);
+		expect(secondRender).toContain("Token budget: 5000.");
+		expect(secondRender).not.toContain("Tokens used");
+		expect(secondRender).toBe(firstRender);
+		const got = await api.runTool("get_goal", {});
+		expect(got.details).toMatchObject({ tokensUsed: 3500, tokenBudget: 5000 });
+		await api.emit("session_start", {});
+		expect(String(api.statuses.at(-1)?.[1])).toContain("3500/5000");
+
+		api.branch.push({ id: "c-r1", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
+		const patched = (await api.emit("context_with_system", {
+			messages: [
+				{ role: "compactionSummary", summary: "s", timestamp: 777 },
+				{ role: "user", content: "hi" },
+			],
+		})) as { messages: Event[] };
+		const restore = patched.messages.find((m) => m.role === "custom");
+		expect(restore?.timestamp).toBe(777);
+		expect(String(restore?.content)).toContain("Token budget: 5000.");
+		expect(String(restore?.content)).not.toContain("Tokens used");
+	});
+
+	test("prompt-cache prefix: active markers remain byte-identical across turns and continue appends", async () => {
+		const api = createHarness();
+		await api.runCommand("ALPHA");
+		const startMsg = asMessage(api.sent[0]?.message ?? {});
+		let rawHistory: Event[] = [{ role: "user", content: "first" }, markerMessage(CONTINUATION, "old-snapshot", "continue"), startMsg];
+		let prevRendered = await contextMessages(api, rawHistory);
+		expect(prevRendered.length).toBe(2);
+		for (const m of prevRendered) if (m.role === "custom") expect(m.details).not.toMatchObject({ snapshotId: "old-snapshot" });
+		expect(await api.emit("context_with_system", { messages: prevRendered })).toBeUndefined();
+
+		const turns = [
+			{ text: "turn-one", tokens: 1000, settle: true },
+			{ text: "turn-two", tokens: 5000, settle: true },
+			{ text: "turn-three", tokens: 20000, settle: false },
+		];
+		for (const turn of turns) {
+			api.branch.push(assistantEntry(turn.text, turn.tokens));
+			const additions: Event[] = [{ role: "assistant", content: [{ type: "text", text: turn.text }] }];
+			if (turn.settle) {
+				const result = await api.emit("agent_before_settle", settleEvent());
+				expect(result).toBeDefined();
+				api.commitBoundaries(result);
+				const draft = (result as { entries: Event[] }).entries.at(-1) ?? {};
+				additions.push(asMessage(draft));
+			}
+			rawHistory = [...rawHistory, ...additions];
+			const rendered = await contextMessages(api, rawHistory);
+			expect(rendered.slice(0, prevRendered.length)).toEqual(prevRendered);
+			prevRendered = rendered;
+		}
+		const own = prevRendered.filter((m) => m.role === "custom" && m.customType === CONTINUATION);
+		expect(own.length).toBe(3);
+		for (const marker of own) {
+			expect(String(marker.content)).toContain("ALPHA");
+			expect(String(marker.content)).toContain("Token budget: none.");
+			expect(String(marker.content)).not.toContain("Tokens used");
+		}
+		const withOld = await contextMessages(api, [...rawHistory, markerMessage(CONTINUATION, "old-snapshot", "continue")]);
+		expect(withOld.slice(0, prevRendered.length)).toEqual(prevRendered);
+		expect(withOld.length).toBe(prevRendered.length);
+
+		const api2 = createHarness();
+		await api2.runCommand("ALPHA");
+		const first2: Event = { ...asMessage(api2.sent[0]?.message ?? {}), timestamp: 111 };
+		const assistant2: Event = { role: "assistant", content: [{ type: "text", text: "working" }], timestamp: 222 };
+		await api2.runCommand("edit BETA");
+		const afterEdit = await contextMessages(api2, [first2, assistant2]);
+		expect(afterEdit[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
+		await api2.runTool("update_goal", { status: "complete" });
+		const afterComplete = await contextMessages(api2, [first2, assistant2]);
+		expect(afterComplete[0]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
+	});
+
+	test("prompt-cache prefix: create_goal and compaction restoration keep prefix stable", async () => {
+		const apiA = createHarness();
+		const createdA = await apiA.runTool("create_goal", { objective: "ALPHA" });
+		const baseA: Event[] = [
+			{ role: "user", content: "before" },
+			{ role: "assistant", content: [{ type: "text", text: "prior" }] },
+			{ role: "assistant", content: [{ type: "toolCall", name: "create_goal", arguments: { objective: "ALPHA" } }] },
+			{ role: "toolResult", toolName: "create_goal", content: createdA.content },
+		];
+		expect(await apiA.emit("context_with_system", { messages: baseA })).toBeUndefined();
+		apiA.branch.push(assistantEntry("after-create-one", 1000));
+		const turn1A: Event[] = [...baseA, { role: "assistant", content: [{ type: "text", text: "after-create-one" }] }];
+		expect(await apiA.emit("context_with_system", { messages: turn1A })).toBeUndefined();
+		apiA.branch.push(assistantEntry("after-create-two", 3000));
+		const turn2A: Event[] = [...turn1A, { role: "assistant", content: [{ type: "text", text: "after-create-two" }] }];
+		expect(await apiA.emit("context_with_system", { messages: turn2A })).toBeUndefined();
+
+		const apiB = createHarness();
+		branchSeed(apiB, [goalSnapshot({ objective: "ALPHA" })]);
+		apiB.branch.push({ id: "c-r3", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
+		let rawB: Event[] = [
+			{ role: "compactionSummary", summary: "s", timestamp: 777 },
+			{ role: "user", content: "hi" },
+		];
+		const patchedB = (await apiB.emit("context_with_system", { messages: rawB })) as { messages: Event[] };
+		expect(patchedB.messages.length).toBe(3);
+		expect(patchedB.messages[1]?.role).toBe("custom");
+		expect(patchedB.messages[1]?.timestamp).toBe(777);
+		expect(patchedB.messages[1]?.details).toMatchObject({ action: "restore" });
+		expect(String(patchedB.messages[1]?.content)).toContain("ALPHA");
+		let prevRenderedB = patchedB.messages;
+		expect(await apiB.emit("context_with_system", { messages: prevRenderedB })).toBeUndefined();
+		apiB.branch.push(assistantEntry("post-compaction-one", 1000));
+		const settleB = await apiB.emit("agent_before_settle", settleEvent());
+		apiB.commitBoundaries(settleB);
+		const draftB = (settleB as { entries: Event[] }).entries.at(-1) ?? {};
+		rawB = [...rawB, { role: "assistant", content: [{ type: "text", text: "post-compaction-one" }] }, asMessage(draftB)];
+		const renderedB = await contextMessages(apiB, rawB);
+		expect(renderedB.slice(0, prevRenderedB.length)).toEqual(prevRenderedB);
+		expect(renderedB[1]?.role).toBe("custom");
+		expect(renderedB[1]?.details).toMatchObject({ action: "restore" });
+		prevRenderedB = renderedB;
+		apiB.branch.push(assistantEntry("post-compaction-two", 9000));
+		rawB = [...rawB, { role: "assistant", content: [{ type: "text", text: "post-compaction-two" }] }];
+		const renderedB2 = await contextMessages(apiB, rawB);
+		expect(renderedB2.slice(0, prevRenderedB.length)).toEqual(prevRenderedB);
+		expect(renderedB2[1]?.role).toBe("custom");
+
+		const apiC = createHarness();
+		apiC.branch.push({ id: "c-r3c", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
+		await apiC.runTool("create_goal", { objective: "ALPHA" });
+		expect(
+			await apiC.emit("context_with_system", {
+				messages: [
+					{ role: "compactionSummary", summary: "s", timestamp: 5 },
+					{ role: "user", content: "hi" },
+				],
+			}),
+		).toBeUndefined();
+	});
+
+	test("prompt-cache prefix: post-compaction restore never splits toolCall/toolResult", async () => {
+		const scenarios: Array<{ messages: Event[]; restoreIndex: number }> = [
+			{
+				messages: [
+					{ role: "compactionSummary", summary: "s", timestamp: 777 },
+					{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
+					{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+					{ role: "user", content: "keep going" },
+				],
+				restoreIndex: 1,
+			},
+			{
+				messages: [
+					{ role: "compactionSummary", summary: "s", timestamp: 777 },
+					{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+					{ role: "user", content: "keep going" },
+				],
+				restoreIndex: 2,
+			},
+		];
+		for (const scenario of scenarios) {
+			const api = createHarness();
+			branchSeed(api, [goalSnapshot({ objective: "ALPHA" })]);
+			api.branch.push({ id: "c-trap", type: "compaction", summary: "s", firstKeptEntryId: "m1" });
+			const patched = (await api.emit("context_with_system", { messages: scenario.messages })) as { messages: Event[] };
+			expect(patched.messages.length).toBe(scenario.messages.length + 1);
+			const restoreIdx = patched.messages.findIndex((m) => m.role === "custom" && m.customType === CONTINUATION);
+			expect(restoreIdx).toBe(scenario.restoreIndex);
+			expect(patched.messages[restoreIdx]?.timestamp).toBe(777);
+			const toolCallIdx = patched.messages.findIndex(
+				(m) => m.role === "assistant" && Array.isArray(m.content) && (m.content as Array<Record<string, unknown>>).some((block) => block.type === "toolCall"),
+			);
+			const toolResultIdx = patched.messages.findIndex((m) => m.role === "toolResult");
+			if (toolCallIdx >= 0 && toolResultIdx >= 0) {
+				expect(restoreIdx > toolCallIdx && restoreIdx < toolResultIdx).toBe(false);
+				expect(toolResultIdx).toBe(toolCallIdx + 1);
+			}
+			expect(await api.emit("context_with_system", { messages: patched.messages })).toBeUndefined();
+		}
+	});
+
+	test("prompt-cache prefix: context_with_system preserves mid-conversation system patches and leading system message", async () => {
+		const api = createHarness();
+		expect(api.handlers.get("context") ?? []).toEqual([]);
+		expect(api.handlers.get("context_with_system")?.length).toBe(1);
+		const created = await api.runTool("create_goal", { objective: "ALPHA" });
+		const sys0: Event = { role: "system", content: "sys-zero" };
+		const sysPatch: Event = { role: "system", content: "tools-patch" };
+		const rawBeforeContinue: Event[] = [
+			sys0,
+			{ role: "user", content: "before" },
+			{ role: "assistant", content: [{ type: "text", text: "prior" }] },
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "ok" }] },
+			sysPatch,
+			{ role: "assistant", content: [{ type: "toolCall", name: "create_goal", arguments: { objective: "ALPHA" } }] },
+			{ role: "toolResult", toolName: "create_goal", content: created.content },
+		];
+		expect(await api.emit("context_with_system", { messages: rawBeforeContinue })).toBeUndefined();
+		expect(rawBeforeContinue[0]).toBe(sys0);
+		expect(rawBeforeContinue[4]).toBe(sysPatch);
+
+		api.branch.push(assistantEntry("after-create-system", 1000));
+		const settle = await api.emit("agent_before_settle", settleEvent());
+		expect(settle).toBeDefined();
+		api.commitBoundaries(settle);
+		const draft = (settle as { entries: Event[] }).entries.at(-1) ?? {};
+		const rawContinue = asMessage(draft);
+		expect(rawContinue.content).toBe("[Goal request]");
+		const rendered = await contextMessages(api, [...rawBeforeContinue, { role: "assistant", content: [{ type: "text", text: "after-create-system" }] }, rawContinue]);
+		expect(rendered[0]).toBe(sys0);
+		expect(rendered[4]).toBe(sysPatch);
+		expect(rendered.slice(0, rawBeforeContinue.length)).toEqual(rawBeforeContinue);
+		expect(rendered.length).toBe(rawBeforeContinue.length + 2);
+		expect(String(rendered.at(-1)?.content)).toContain("ALPHA");
+		expect(String(rendered.at(-1)?.content)).not.toContain("Tokens used");
+
+		const oldGoalMarker: Event = { ...markerMessage(CONTINUATION, "old-snapshot", "continue"), timestamp: 111 };
+		const assistant: Event = { role: "assistant", content: [{ type: "text", text: "working" }], timestamp: 222 };
+		const stripped = await contextMessages(api, [sys0, oldGoalMarker, assistant]);
+		expect(stripped[0]).toBe(sys0);
+		expect(stripped[1]).toEqual({ role: "user", content: "[Previous goal request]", timestamp: 111 });
+		expect(stripped[2]?.role).toBe("assistant");
 	});
 });
