@@ -609,11 +609,12 @@ describe("context-prune", () => {
 			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
 			{ role: "toolResult", content: [{ type: "text", text: "output" }] },
 		];
-		const patched = api.emit("context", { messages }, ctx) as { messages: Event[] };
+		const patched = api.emit("context_with_system", { messages }, ctx) as { messages: Event[] };
 		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "assistant", "toolResult"]);
 		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
+		expect(patched.messages[1]?.timestamp).toBe(1);
 		expect(String(patched.messages[1]?.content)).toContain("SKILL BODY");
-		expect(api.sent.length).toBe(1);
+		expect(api.sent.length).toBe(0);
 	});
 
 	test("R1 rejects a checkpoint saving ~71k tokens and queues one saving >=80k", async () => {
@@ -707,6 +708,57 @@ describe("context-prune", () => {
 		const last = metrics[metrics.length - 1];
 		expect(last?.turnIndex).toBe(4);
 		expect(last?.cumCost).toBe(0.5);
+	});
+
+	test("calibration: checkpoint base overhead clamps at 24k and queues at 108k", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-overhead-24k-")));
+		const result = await callTool(
+			api,
+			"context_checkpoint",
+			{ handoff: HANDOFF },
+			makeCtx({ tokens: 108_000, projection: projection("p".repeat(200_000)) }),
+		);
+		expect(result.isError).toBeFalsy();
+		expect(result.details?.ok).toBe(true);
+		expect(result.details?.estRetainedTokens).toBe(26_010);
+		expect(result.details?.estSavedTokens).toBe(81_990);
+	});
+
+	test("calibration: low-ceiling meter requires 80k tokens except for context_checkpoint", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-low-ceiling-meter-")));
+		api.setSettings({ compaction: { modelOverrides: { "openai-codex/gpt-6.2-sol": { reserveTokens: 240_000 } } } });
+		const event = (toolName: string) => ({ toolName, content: [{ type: "text", text: "x" }] });
+		expect(
+			api.emit(
+				"tool_result",
+				event("bash"),
+				makeCtx({ tokens: 50_000, contextWindow: 300_000, modelId: "gpt-6.2-sol" }),
+			),
+		).toBeUndefined();
+		const high = api.emit(
+			"tool_result",
+			event("bash"),
+			makeCtx({ tokens: 80_000, contextWindow: 300_000, modelId: "gpt-6.2-sol" }),
+		) as Record<string, unknown>;
+		expect(lastText(high)).toContain("[ctx: 80k/60k (133% of compact limit)]");
+		const checkpoint = api.emit(
+			"tool_result",
+			event("context_checkpoint"),
+			makeCtx({ tokens: 50_000, contextWindow: 300_000, modelId: "gpt-6.2-sol" }),
+		) as Record<string, unknown>;
+		expect(lastText(checkpoint)).toContain("[ctx: 50k/60k (83% of compact limit)]");
+	});
+
+	test("calibration: tool guidance frames checkpointing around phase-boundary ROI", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-roi-guidance-")));
+		const tool = api.tools.get("context_checkpoint") ?? {};
+		const description = String(tool.description);
+		const guidelines = (tool.promptGuidelines as string[]).join("\n");
+		for (const text of [description, guidelines]) {
+			expect(text).toContain("phase boundary");
+			expect(text).toContain("5–10");
+			expect(text).toContain("do not wait for compact limit pressure");
+		}
 	});
 
 	test("R5 session_compact discards a pending checkpoint and stays quiet without one", async () => {
