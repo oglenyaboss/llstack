@@ -623,12 +623,7 @@ def _parse_pi_file(
                 or "OUTPUT_FILE:" in first_user_text
             )
             or cwd
-            and (
-                "/.cache/herdr-delegate/" in cwd.replace("\\", "/")
-                or "/worktrees/" in cwd.replace("\\", "/")
-                or "/-wt-" in cwd.replace("\\", "/")
-                or cwd.replace("\\", "/").rstrip("/").endswith("/worktrees")
-            )
+            and "/.cache/herdr-delegate/" in cwd.replace("\\", "/")
         )
     ):
         role = "hd_worker"
