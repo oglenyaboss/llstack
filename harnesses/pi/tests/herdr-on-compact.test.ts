@@ -10,6 +10,7 @@ type Handler = (event: Event, ctx: Ctx) => unknown;
 
 const SKILL = "# Herdr delegate\nUse hd to brief workers.";
 const ROSTER = "w1 worker working ctx=12k model=prov/m1";
+const ROSTER_HEADER = "herdr-delegate: you are the lead; these agents are still running (name role status ctx model):";
 
 function createApi() {
 	const handlers = new Map<string, Handler[]>();
@@ -183,46 +184,30 @@ describe("herdr-on-compact", () => {
 		expect(content.endsWith(SKILL)).toBe(true);
 	});
 
-	test("R3 no session health warning for compactions 1-3", () => {
-		for (const n of [1, 2, 3]) {
-			const api = install({ runHdLs: () => ROSTER });
+	test("R1 eligible fourth and fifth compactions inject normal guidance without a count-based warning", () => {
+		for (const n of [4, 5]) {
+			const api = install({ runHdLs: () => ROSTER, getGitBranch: () => "feat/demo" });
 			const entries = Array.from({ length: n }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
-			api.emit("session_compact", {}, makeCtx(entries));
+			api.emit("session_compact", { compactionEntry: entries[n - 1] }, makeCtx(entries));
 			expect(api.sent.length).toBe(1);
 			const content = api.sent[0]?.message.content as string;
-			expect(content).not.toContain("Session health:");
+			expect(content).toBe(`${ROSTER_HEADER}\n${ROSTER}\nBranch: feat/demo\n\n${SKILL}`);
 		}
 	});
 
-	test("R3 session health warning starts at compaction #4", () => {
-		const api = install({ runHdLs: () => ROSTER });
-		const entries = Array.from({ length: 4 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
-		api.emit("session_compact", {}, makeCtx(entries));
-		expect(api.sent.length).toBe(1);
-		const content = api.sent[0]?.message.content as string;
-		expect(content).toContain("Session health: compaction #4 — finish the current PR/task cleanly, then suggest starting a fresh lead session for the next phase or batch.");
-	});
-
-	test("R3 session health warning counts compaction #5 and above", () => {
-		const api = install({ runHdLs: () => ROSTER });
-		const entries = Array.from({ length: 5 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
-		api.emit("session_compact", { compactionEntry: entries[4] }, makeCtx(entries));
-		expect(api.sent.length).toBe(1);
-		const content = api.sent[0]?.message.content as string;
-		expect(content).toContain("Session health: compaction #5");
-	});
-
-	test("F1 turn_end counts saved branch compactions plus draft compaction to #4", () => {
-		const api = install({ runHdLs: () => ROSTER });
+	test("R1 turn_end pending draft ahead of saved history injects normal guidance", () => {
+		const api = install({ runHdLs: () => ROSTER, getGitBranch: () => "feat/demo" });
 		const saved = Array.from({ length: 3 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
 		const draft = { id: "c4", type: "compaction", summary: "s", firstKeptEntryId: "m1" };
 		const result = api.emit("turn_end", { outcome: "completed", entries: [draft] }, makeCtx(saved)) as { entries: Record<string, unknown>[] };
 		expect(result.entries.length).toBe(2);
-		expect(String(result.entries[1]?.content)).toContain("Session health: compaction #4");
+		expect(String(result.entries[1]?.content)).toBe(`${ROSTER_HEADER}\n${ROSTER}\nBranch: feat/demo\n\n${SKILL}`);
 	});
 
-	test("R1 five sequential context-prune drafts with a shared summary prefix keep distinct health lines", () => {
-		const api = install({ runHdLs: () => ROSTER });
+	test("Trap five sequential context-prune drafts with a shared summary prefix each inject normal guidance", () => {
+		let lsCalls = 0;
+		const rosters = [1, 2, 3, 4, 5].map((i) => `w${i} worker working ctx=${i}k model=prov/m${i}`);
+		const api = install({ runHdLs: () => rosters[lsCalls++] ?? "" });
 		const branch: Record<string, unknown>[] = [];
 		const ctx = makeCtx(branch);
 		const summary = "x".repeat(150);
@@ -243,12 +228,13 @@ describe("herdr-on-compact", () => {
 			contents.push(String(result.entries[1]?.content));
 			branch.push(...result.entries);
 		}
-		for (const content of contents.slice(0, 3)) expect(content).not.toContain("Session health:");
-		expect(contents[3]).toContain("Session health: compaction #4");
-		expect(contents[4]).toContain("Session health: compaction #5");
+		contents.forEach((content, idx) => {
+			expect(content).toBe(`${ROSTER_HEADER}\n${rosters[idx]}\n\n${SKILL}`);
+		});
+		expect(lsCalls).toBe(5);
 	});
 
-	test("F3 session_compact pending c4 while branch ends at c3 sends second message with #4", () => {
+	test("Trap session_compact pending c4 while branch ends at c3 sends a distinct second message", () => {
 		const api = install({ runHdLs: () => ROSTER });
 		const branch = Array.from({ length: 3 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
 		const ctx = makeCtx(branch);
@@ -256,15 +242,11 @@ describe("herdr-on-compact", () => {
 		expect(api.sent.length).toBe(1);
 		api.emit("session_compact", { compactionEntry: { id: "c4", type: "compaction", summary: "s", firstKeptEntryId: "m1" } }, ctx);
 		expect(api.sent.length).toBe(2);
-		expect(String(api.sent[1]?.message.content)).toContain("Session health: compaction #4");
-	});
-
-	test("R3 turn_end counts compactions from event entries", () => {
-		const api = install({ runHdLs: () => ROSTER });
-		const entries = Array.from({ length: 4 }, (_, i) => ({ id: `c${i + 1}`, type: "compaction", summary: "s", firstKeptEntryId: "m1" }));
-		const result = api.emit("turn_end", { outcome: "completed", entries }, makeCtx([])) as { entries: Record<string, unknown>[] };
-		expect(result.entries.length).toBe(5);
-		expect(String(result.entries[4]?.content)).toContain("Session health: compaction #4");
+		api.emit("session_compact", { compactionEntry: { id: "c4", type: "compaction", summary: "s", firstKeptEntryId: "m1" } }, ctx);
+		expect(api.sent.length).toBe(2);
+		for (const sent of api.sent) {
+			expect(String(sent.message.content)).toBe(`${ROSTER_HEADER}\n${ROSTER}\n\n${SKILL}`);
+		}
 	});
 
 	test("R2 an existing herdr-on-compact entry marks the session as a lead session", () => {

@@ -294,6 +294,123 @@ def test_r2b_brief_first_and_r2c_manual_tmp(tmp_path: Path) -> None:
         store_obj.close()
 
 
+def test_r1_human_worktree_session_is_lead_not_hd_worker(tmp_path: Path) -> None:
+    worktree_cwd = "/home/u/.herdr/worktrees/repo/w1"
+    ordinary = [
+        _pi_message("u1", "2026-01-01T00:01:00Z", "user", "hello real prompt"),
+        _pi_message("a1", "2026-01-01T00:02:00Z", "assistant", "hi", model="m1"),
+    ]
+    brief = [
+        _pi_message(
+            "u1",
+            "2026-01-01T00:01:00Z",
+            "user",
+            "Goal: ship it\nContext: details\nOUTPUT_FILE: out.md",
+        ),
+        _pi_message("a1", "2026-01-01T00:02:00Z", "assistant", "done", model="m1"),
+    ]
+    cases = [
+        ("human-sess", worktree_cwd, ordinary),
+        ("human-wt-sess", "/home/u/repos/-wt-/repo", ordinary),
+        ("human-trailing-sess", "/home/u/repo/worktrees", ordinary),
+        ("known-sess", worktree_cwd, ordinary),
+        ("brief-sess", worktree_cwd, brief),
+    ]
+    pi_root = tmp_path / "pi-sessions"
+    for session_id, cwd, messages in cases:
+        _write_jsonl(
+            pi_root / "proj" / f"{session_id}.jsonl",
+            _pi_session_rows(session_id, cwd, "2026-01-01T00:00:00Z", messages),
+        )
+    parsed = adapters.parse_pi(pi_root, host="test-host", hd_session_ids={"known-sess"})
+    session_roles = {row["session_id"]: row["role"] for row in parsed["lead_sessions"]}
+    usage_roles = {row["session_id"]: row["role"] for row in parsed["usage_entries"]}
+    assert session_roles == {
+        "human-sess": "lead",
+        "human-wt-sess": "lead",
+        "human-trailing-sess": "lead",
+        "known-sess": "hd_worker",
+        "brief-sess": "hd_worker",
+    }
+    assert usage_roles == session_roles
+
+
+def test_r1_stale_worktree_hd_worker_becomes_lead_on_resync(tmp_path: Path) -> None:
+    worktree_cwd = "/home/u/.herdr/worktrees/repo/w1"
+    cases = [
+        ("stale-sess", worktree_cwd, None, "lead"),
+        ("plain-sess", "/work/org/repo", None, "hd_worker"),
+        ("hdpi-sess", worktree_cwd, "hd_pi_session", "hd_worker"),
+        ("hdjournal-sess", worktree_cwd, "hd_journal", "hd_worker"),
+    ]
+    pi_root = tmp_path / "pi-sessions"
+    for session_id, cwd, _persisted, _expected in cases:
+        _write_jsonl(
+            pi_root / f"{session_id}.jsonl",
+            _pi_session_rows(
+                session_id,
+                cwd,
+                "2026-01-01T00:00:00Z",
+                [
+                    _pi_message("u1", "2026-01-01T00:01:00Z", "user", "hello real prompt"),
+                    _pi_message("e1", "2026-01-01T00:02:00Z", "assistant", "hi", model="m1"),
+                    _pi_message("e2", "2026-01-01T00:03:00Z", "assistant", "again", model="m1"),
+                ],
+            ),
+        )
+    store_obj = _open_store(tmp_path)
+    try:
+        session_base = {"host": "test-host", "harness": "pi", "role": "hd_worker"}
+        usage_base = {**session_base, "source": "pi_session"}
+        for session_id, cwd, persisted, _expected in cases:
+            store_obj.upsert_lead_sessions([{**session_base, "session_id": session_id, "cwd": cwd}])
+            rows = [{**usage_base, "session_id": session_id, "entry_id": "e1"}]
+            if persisted:
+                rows.append(
+                    {**usage_base, "session_id": session_id, "entry_id": "e0", "source": persisted}
+                )
+            store_obj.upsert_usage_entries(rows)
+        store_obj.upsert_usage_entries(
+            [
+                {
+                    **usage_base,
+                    "host": "other-host",
+                    "session_id": "stale-sess",
+                    "entry_id": "x1",
+                    "source": "hd_journal",
+                }
+            ]
+        )
+        fresh = adapters.parse_pi(pi_root, host="test-host")
+        assert {row["session_id"]: row["role"] for row in fresh["lead_sessions"]} == {
+            case[0]: "lead" for case in cases
+        }
+        sync.sync_local(store_obj, _cfg(tmp_path), "2025-12-01T00:00:00+00:00")
+        assert dict(
+            _query(store_obj, "SELECT session_id, role FROM lead_sessions WHERE host='test-host'")
+        ) == {case[0]: case[3] for case in cases}
+        expected_usage = [
+            (sid, entry, source, expected if source == "pi_session" else "hd_worker")
+            for sid, _cwd, persisted, expected in cases
+            for entry, source in (
+                [("e0", persisted), ("e1", "pi_session"), ("e2", "pi_session")]
+                if persisted
+                else [("e1", "pi_session"), ("e2", "pi_session")]
+            )
+        ]
+        assert _query(
+            store_obj,
+            "SELECT session_id, entry_id, source, role FROM usage_entries "
+            "WHERE host='test-host' ORDER BY session_id, entry_id",
+        ) == sorted(expected_usage)
+        assert _query(
+            store_obj,
+            "SELECT session_id, entry_id, role FROM usage_entries WHERE host='other-host'",
+        ) == [("stale-sess", "x1", "hd_worker")]
+    finally:
+        store_obj.close()
+
+
 def test_r2d_week_boundary_gate_feedback_and_models(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     pi_file = tmp_path / "pi-sessions" / "a" / "week.jsonl"

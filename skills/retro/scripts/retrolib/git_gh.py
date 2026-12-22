@@ -721,30 +721,48 @@ def _fetch_git_commits(
     since_epoch: float | None,
     until_epoch: float | None,
 ) -> list[_GitCommit]:
-    argv = [
-        "git",
-        "-C",
-        str(repo_path),
-        "log",
-        "--all",
-        "--pretty=format:%x1e%H%x1f%P%x1f%ct%x1f%s",
-        "--numstat",
-        "-z",
-        "--cc",
-    ]
-    try:
-        completed = _call_runner(runner, argv, cwd=str(repo_path))
-    except Exception:
-        return []
+    pretty = "--pretty=format:%x1e%H%x1f%P%x1f%ct%x1f%s"
+    completed = _run_git(runner, repo_path, "log", "--all", pretty)
     if completed.returncode != 0:
         return []
     commits = _parse_git_log(completed.stdout)
+    in_window = {
+        commit.sha: commit
+        for commit in commits
+        if commit.sha
+        and (since_epoch is None or commit.ts_epoch >= since_epoch)
+        and (until_epoch is None or commit.ts_epoch <= until_epoch)
+    }
+    for commit in commits:
+        if commit.sha not in in_window:
+            commit.files = {}
+    shas = list(in_window)
+    for start in range(0, len(shas), 256):
+        batch = shas[start : start + 256]
+        completed = _run_git(
+            runner,
+            repo_path,
+            "log",
+            "--no-walk",
+            pretty,
+            "--numstat",
+            "-z",
+            "--cc",
+            "--end-of-options",
+            *batch,
+        )
+        if completed.returncode != 0:
+            return []
+        parsed = {
+            parsed_commit.sha: parsed_commit for parsed_commit in _parse_git_log(completed.stdout)
+        }
+        if any(sha not in parsed for sha in batch):
+            return []
+        for sha in batch:
+            in_window[sha].files = parsed[sha].files
     for commit in commits:
         if len(commit.parents) >= 2:
-            in_window = (since_epoch is None or commit.ts_epoch >= since_epoch) and (
-                until_epoch is None or commit.ts_epoch <= until_epoch
-            )
-            if in_window:
+            if commit.sha in in_window:
                 commit.files = _merge_only_files(repo_path, runner, commit)
             else:
                 commit.files = {}
