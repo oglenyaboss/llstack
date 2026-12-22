@@ -50,7 +50,11 @@ def print_result(name: str, *, transport: WorkerTransport, show_unsettled: bool 
     text = ""
     if session and Path(session).is_file():
         mark = reply.read_mark_file(state.path(name, "mark"))
-        text = reply.reply_text(reply.new_entries(session, mark))
+        entries = reply.new_entries(session, mark)
+        if reply.provider_error(entries):
+            text = "STATUS: provider_error"
+        else:
+            text = reply.reply_text(entries)
     if not text:
         text = state.read_reply_text(name)
     unsettled = (

@@ -1774,8 +1774,9 @@ def settle_autofix_turn(
     return finish_agent(paths, fake)
 
 
+@pytest.mark.parametrize("stop_reason", ["length", "stop"])
 def test_settle_ask_empty_autofix_reply_fails_closed_with_terminal_time(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, stop_reason: str
 ) -> None:
     result = settle_autofix_turn(
         paths,
@@ -1788,7 +1789,7 @@ def test_settle_ask_empty_autofix_reply_fails_closed_with_terminal_time(
             {
                 "role": "assistant",
                 "content": [{"type": "thinking", "thinking": "still stuck"}],
-                "stopReason": "length",
+                "stopReason": stop_reason,
             },
         ),
         fix=False,
@@ -1837,8 +1838,9 @@ def test_settle_ask_autofix_final_reply_wins_over_tool_commentary(
     assert event["model_s"] == 10
 
 
-def test_settle_ask_first_turn_whitespace_length_reply_fails_closed(
-    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stop_reason", ["length", "stop"])
+def test_settle_ask_first_turn_whitespace_terminal_reply_fails_closed(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, stop_reason: str
 ) -> None:
     session = setup_agent(paths, fake, "w1", role="reviewer")
     write_session(
@@ -1850,7 +1852,7 @@ def test_settle_ask_first_turn_whitespace_length_reply_fails_closed(
             {
                 "role": "assistant",
                 "content": [{"type": "text", "text": "  \n"}],
-                "stopReason": "length",
+                "stopReason": stop_reason,
             },
         ),
     )
@@ -1880,6 +1882,26 @@ def test_settle_ask_first_turn_whitespace_length_reply_fails_closed(
     assert "STATUS: failed" in waited
     assert "working" not in waited
     assert state.read_mark("w1") == (str(session), 0)
+
+
+def test_repeated_wait_after_exhausted_provider_retry_reports_provider_error(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    err = pi_error("stream closed")
+    err["timestamp"] = iso_ts(140)
+    err["message"]["content"] = [{"type": "text", "text": "still fixing"}]
+    result = settle_autofix_turn(paths, fake, monkeypatch, err, fix=False)
+    assert "--- autofix 1/2" in result
+    assert "STATUS: provider_error" in result
+    event = journal_events(paths)[-1]
+    assert event["status"] == "STATUS: provider_error"
+    assert event["final_outcome"] == "provider_error"
+    waited = finish_agent(paths, fake)
+    assert "STATUS: provider_error" in waited
+    assert "STATUS: done" not in waited
+    assert "still broken" not in waited
+    assert "still fixing" not in waited
+    assert "stream closed" not in waited
 
 
 def test_settle_ask_retry_excludes_idle_wait_before_redispatch(
