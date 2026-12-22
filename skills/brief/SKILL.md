@@ -16,6 +16,7 @@ Goal: one sentence, the observable result.
 Context:
 - pointers: `path:line-range` for every fact that lives in a file, a pattern to copy
   ("as in `foo.ts:40-60`"), payload paths to read first, exact names of new functions and files
+- shared state: its readers and writers (`path` reads/writes it) and the invariants that state must keep
 - any existing test the change breaks, named here
 Decisions:
 - D1: what you chose where the files leave a choice open
@@ -28,6 +29,7 @@ Removes: what the change takes away or replaces (a screen, a key, a route, a fla
 Traps:
 - where a plausible implementation goes wrong, with the correct shape: the check and the write it guards
   in one transaction (`SELECT … FOR UPDATE`), a second concurrent caller, the first/last/empty index
+- invariant-breaking failure paths: the input or state that breaks an invariant from `Context:` and the wrong outcome it produces
 - `"none — <reason>"` when no extra trap applies
 Acceptance:
 - Seam: the seam under test (public function, endpoint, component)
@@ -38,7 +40,7 @@ Done when: the observable result `Check:` must prove (expected exit and output, 
 Check: `one shell command proving Done when`
 ```
 
-A brief is an executable spec, not a summary: every Decision, Requirement, Trap, and Acceptance case gets its own line with concrete literals (UI strings, keys, status codes, payloads), never shorthand such as "tests for R1–Rn", and an existing test that blocks the change is named explicitly in `Context`, `Decisions`, and `Scope`. `Done when:` is not executed and not validated by `hd validate`; it names the observable result that `Check:` must prove, so keep `Done when:` and `Check:` on the same command and expected output — only `Check:` runs, and a `Done when:` naming a different command drifts from the gate. For worker briefs, `Scope` lists specific repo-relative paths in backticks, on one line or across lines inside the first `Scope:` section; for designer briefs, `Scope` stays on the single `Scope:` header line, because `hd` reads only that line for designers. A directory only when the task owns the whole directory. Use a fast targeted package/test/lint command (10–30 s) as `Check:` and a backticked new acceptance test as `Red:` for `hd`'s red gate and worker iteration; heavy repo-wide full-suite, integration, and build gates run once before the PR, not inside every intermediate worker's `Check:`: standalone installs run the configured command directly or through their executor, and Herdr users run it through `sk`. Use `Red: skip` for behavior-preserving refactors. Before submitting any brief, confirm every file authorized for edits in `Decisions`/`Requirements` is explicitly listed in `Scope:`.
+A brief is an executable spec, not a summary: every Decision, Requirement, Trap, and Acceptance case gets its own line with concrete literals (UI strings, keys, status codes, payloads), never shorthand such as "tests for R1–Rn", and an existing test that blocks the change is named explicitly in `Context`, `Decisions`, and `Scope`. `Done when:` is not executed and not validated by `hd validate`; it names the observable result that `Check:` must prove, so keep `Done when:` and `Check:` on the same command and expected output — only `Check:` runs, and a `Done when:` naming a different command drifts from the gate. For worker briefs, `Scope` lists specific repo-relative paths in backticks, on one line or across lines inside the first `Scope:` section; for designer briefs, `Scope` stays on the single `Scope:` header line, because `hd` reads only that line for designers. A directory only when the task owns the whole directory. `Check:` is strictly a fast targeted test command (10–30 s) — never repo-wide full suites, e2e, or pre-push hooks — and a backticked new acceptance test as `Red:` for `hd`'s red gate and worker iteration; heavy repo-wide full-suite, e2e, integration, and build gates run once after review fixes before the PR, not inside every intermediate worker's `Check:` and not before every review round: standalone installs run the configured command directly or through their executor, and Herdr users run it through `sk`. Use `Red: skip` for behavior-preserving refactors. Before submitting any brief, confirm every file authorized for edits in `Decisions`/`Requirements` is explicitly listed in `Scope:`.
 
 Done when an executor with zero context could carry out the brief without guessing.
 

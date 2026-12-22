@@ -31,11 +31,11 @@ For every changed export, enum value, and string key (event, route, query/cache 
 ## Evidence
 
 Each finding carries:
-- its location and the offending line, on one line: `path:line` — `offending line`, the path relative to your cwd and the quote copied verbatim from that line with no backticks, backslash escapes, or `...` elisions inside the quote (when a line contains backticks, quote a clean contiguous substring beside them). Example — bad: `ask.py:35` — `DEFAULT_TIMEOUT` (shorthand path and summarized name); good: `skills/herdr-delegate/hdlib/ask.py:35` — `DEFAULT_TIMEOUT_MS = 540000`. `hd` checks the quote against the file within three lines of the cited line (`±3`, whitespace ignored) and sends mismatches back to you.
+- its location and the offending line, on one line: `path:line` — `offending line`, the full cwd-relative path and the quote copied verbatim from that line with no backslash escapes inside the quote. Tolerated by `hd`: double-backtick quotes embedding single backticks; backtick-stripped matching (at least 4 characters) when the quote omits inline backticks on the source line — quote a clean contiguous substring beside them or omit the backticks; and leading or trailing `...`/`…` (a leading ellipsis needs at least 4 remaining characters), with internal `...`/`…` elisions verified in order. Example — bad: `ask.py:35` — `DEFAULT_TIMEOUT` (shorthand path and summarized name); good: `skills/herdr-delegate/hdlib/ask.py:35` — `DEFAULT_TIMEOUT_MS = 540000`. `hd` checks the quote against the file within three lines of the cited line (`±3`, whitespace ignored) and sends mismatches back to you.
 - a failure scenario: the input or state, and the wrong result it produces. When the scenario is cheap to run (a pure function, a test, a short script), run it and quote the output.
 - `Confidence: high` or `Confidence: medium`. A defect you rate below medium stays out of the report.
 
-Severity follows the brief's scale. Without one: high (data loss, wrong behavior users hit, security, a broken contract), medium, low.
+Severity follows the brief's scale. Without one: high (data loss, wrong behavior users hit, security, a broken contract), medium (a real defect reachable in normal usage or documented inputs), low (exotic fuzzing/edge cases unlikely in normal usage, minor hardening, or non-blocking polish).
 
 State an absence as ABSENT: `string`, where the string occurs nowhere in the repository. hd searches for it and sends any match back to you.
 

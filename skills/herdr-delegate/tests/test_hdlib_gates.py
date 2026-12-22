@@ -1154,6 +1154,49 @@ def test_run_claims_elided_quote_does_not_count_discarded_punctuation(tmp_path: 
     assert (elided_semi.cited, elided_semi.bad) == (1, 1)
 
 
+def test_run_claims_backtick_stripped_match(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "doc.md").write_text(
+        "(`hd` matches it literally against `start-end \u00b1 3`)\n`a` `b`\n",
+        encoding="utf-8",
+    )
+    commit(repo, "doc")
+    local = verify.run_claims("- `doc.md:1` \u2014 `hd matches it literally against`", cwd=repo)
+    assert (local.cited, local.bad) == (1, 0)
+    ref = verify.run_claims("- `HEAD:doc.md:1` \u2014 `hd matches it literally against`", cwd=repo)
+    assert (ref.cited, ref.bad) == (1, 0)
+    elided = verify.run_claims("- `doc.md:1` \u2014 `hd matches ... start-end \u00b1 3`", cwd=repo)
+    assert (elided.cited, elided.bad) == (1, 0)
+    short = verify.run_claims("- `doc.md:2` \u2014 `ab`", cwd=repo)
+    assert (short.cited, short.bad) == (1, 1)
+    fabricated = verify.run_claims("- `doc.md:1` \u2014 `hd matches something else`", cwd=repo)
+    assert (fabricated.cited, fabricated.bad) == (1, 1)
+
+
+def test_run_claims_leading_ellipsis(tmp_path: Path) -> None:
+    repo = init_repo(tmp_path)
+    (repo / "code.py").write_text(
+        "DEFAULT_TIMEOUT_MS = 540000\n"
+        "def handle_request(req: Request, ctx: Context) -> Response:\n",
+        encoding="utf-8",
+    )
+    plain = verify.run_claims("- `code.py:1` \u2014 `...DEFAULT_TIMEOUT_MS = 540000`", cwd=repo)
+    assert (plain.cited, plain.bad) == (1, 0)
+    punct = verify.run_claims("- `code.py:1` \u2014 `\u2026DEFAULT_TIMEOUT_MS = 540000;`", cwd=repo)
+    assert (punct.cited, punct.bad) == (1, 0)
+    internal = verify.run_claims(
+        "- `code.py:2` \u2014 `...handle_request(...) -> Response:`", cwd=repo
+    )
+    assert (internal.cited, internal.bad) == (1, 0)
+    short = verify.run_claims("- `code.py:1` \u2014 `...540`", cwd=repo)
+    assert (short.cited, short.bad) == (1, 1)
+    only = verify.run_claims("- `code.py:1` \u2014 `......`", cwd=repo)
+    assert (only.cited, only.bad) == (1, 1)
+    (repo / "spread.ts").write_text("const out = { ...id };\n", encoding="utf-8")
+    spread = verify.run_claims("- `spread.ts:1` \u2014 `...id`", cwd=repo)
+    assert (spread.cited, spread.bad) == (1, 0)
+
+
 def test_run_claims_unterminated_quote_counts_and_resumes_scanning(tmp_path: Path) -> None:
     repo = init_repo(tmp_path)
     (repo / "x").write_text("first\n", encoding="utf-8")
