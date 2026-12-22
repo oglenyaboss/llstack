@@ -968,21 +968,49 @@ def test_keep_rate_numstat_only_in_window_through_skewed_parent(tmp_path: Path) 
 
 def test_failed_numstat_returns_no_commits(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "failedstats")
-    _write(repo / "f", "orig1\norig2\n")
+    _write(repo / "f", "orig1\n")
     _commit(repo, "cohort", 0)
+    shas = [f"{i:040x}" for i in range(257)]
+    index = {sha: position for position, sha in enumerate(shas)}
+    metadata = "".join(
+        f"\x1e{sha}\x1f{shas[position - 1] if position else ''}"
+        f"\x1f{1704067200 + position}\x1fsubject{position}\n"
+        for position, sha in enumerate(shas)
+    )
+    for mode in ("nonzero", "missing"):
+        batch_sizes: list[int] = []
 
-    def recording(argv: list[str]) -> subprocess.CompletedProcess[str]:
-        if "--numstat" in argv:
-            return _completed("", returncode=1, stderr="numstat failed")
-        return subprocess.run(argv, capture_output=True, text=True)
+        def fake(
+            argv: list[str], mode: str = mode, batch_sizes: list[int] = batch_sizes
+        ) -> subprocess.CompletedProcess[str]:
+            if "--numstat" in argv:
+                requested = argv[argv.index("--end-of-options") + 1 :]
+                batch_sizes.append(len(requested))
+                if len(batch_sizes) > 1:
+                    if mode == "nonzero":
+                        return _completed("", returncode=1, stderr="numstat failed")
+                    return _completed("")
+                return _completed(
+                    "".join(
+                        f"\x1e{sha}\x1f{shas[index[sha] - 1] if index[sha] else ''}"
+                        f"\x1f{1704067200 + index[sha]}\x1fsubject\n1\t0\tf\n"
+                        for sha in requested
+                    )
+                )
+            if "log" in argv:
+                return _completed(metadata)
+            return subprocess.run(argv, capture_output=True, text=True)
 
-    assert git_gh._fetch_git_commits(repo, recording, None, None) == []
-    conn = _db()
-    try:
-        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(1), as_of=iso_at(16), runner=recording)
-        assert conn.execute("SELECT COUNT(*) FROM git_commits").fetchone()[0] == 0
-    finally:
-        conn.close()
+        assert git_gh._fetch_git_commits(repo, fake, None, None) == []
+        assert batch_sizes == [256, 1]
+        batch_sizes.clear()
+        conn = _db()
+        try:
+            git_gh.collect_git(conn, [repo], iso_at(0), iso_at(1), as_of=iso_at(16), runner=fake)
+            assert conn.execute("SELECT COUNT(*) FROM git_commits").fetchone()[0] == 0
+            assert batch_sizes == [256, 1]
+        finally:
+            conn.close()
 
 
 def test_keep_rate_200_linear_commits_fast() -> None:
