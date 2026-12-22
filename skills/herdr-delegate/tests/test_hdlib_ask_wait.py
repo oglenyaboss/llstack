@@ -296,6 +296,12 @@ def write_session(path: Path, *records: dict[str, Any]) -> None:
     path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
 
 
+def append_session(path: Path, *records: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record) + "\n")
+
+
 def setup_agent(
     paths: Paths,
     fake: FakeHerdr,
@@ -1697,6 +1703,205 @@ def test_settle_ask_accumulates_model_and_gate_time_across_autofix(
     event = journal_events(paths)[-1]
     assert event["model_s"] == 10
     assert event["gates_s"] == 60
+
+
+def session_record(timestamp: int, message: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "message", "timestamp": iso_ts(timestamp), "message": message}
+
+
+def user_record(timestamp: int) -> dict[str, Any]:
+    return session_record(
+        timestamp,
+        {"role": "user", "content": [{"type": "text", "text": "fix the gate failure"}]},
+    )
+
+
+def tool_call_record(timestamp: int, text: str) -> dict[str, Any]:
+    return session_record(
+        timestamp,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}},
+            ],
+            "stopReason": "toolUse",
+        },
+    )
+
+
+def tool_result_record(timestamp: int) -> dict[str, Any]:
+    return session_record(
+        timestamp,
+        {
+            "role": "toolResult",
+            "toolCallId": "c1",
+            "content": [{"type": "text", "text": "exit=1"}],
+        },
+    )
+
+
+def settle_autofix_turn(
+    paths: Paths,
+    fake: FakeHerdr,
+    monkeypatch: pytest.MonkeyPatch,
+    *records: dict[str, Any],
+    fix: bool,
+) -> str:
+    session = setup_agent(paths, fake)
+    write_session(session, timestamped_reply("still broken\nSTATUS: done", iso_ts(105)))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    state.write_check("w1", "test -f fixed")
+    clock = Clock(105)
+    monkeypatch.setattr(ask, "time", clock)
+    original = verify.run_check
+
+    def run_check(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        clock.now += 30
+        return original(*args, **kwargs)
+
+    def respond(target: str, message: str, index: int) -> subprocess.CompletedProcess[str]:
+        if fix:
+            (paths.repo / "fixed").touch()
+        clock.now += 5
+        append_session(session, user_record(128), *records)
+        return completed()
+
+    monkeypatch.setattr(verify, "run_check", run_check)
+    fake.prompt_handler = respond
+    return finish_agent(paths, fake)
+
+
+@pytest.mark.parametrize("stop_reason", ["length", "stop"])
+def test_settle_ask_empty_autofix_reply_fails_closed_with_terminal_time(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, stop_reason: str
+) -> None:
+    result = settle_autofix_turn(
+        paths,
+        fake,
+        monkeypatch,
+        tool_call_record(132, "checking the gate output"),
+        tool_result_record(135),
+        session_record(
+            140,
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "still stuck"}],
+                "stopReason": stop_reason,
+            },
+        ),
+        fix=False,
+    )
+    assert "--- autofix 1/2" in result
+    assert "STATUS: failed" in result
+    assert "STATUS: done" not in result
+    assert "still broken" not in result
+    assert "checking the gate output" not in result
+    assert "--- timing: model=10s gates=60s" in result
+    assert state.read_reply_ts("w1") == 140
+    assert state.read_model_s("w1") == 10
+    event = journal_events(paths)[-1]
+    assert event["status"] == "STATUS: failed"
+    assert event["final_outcome"] == "fail"
+    assert event["reply_ts"] == 140
+    assert event["model_s"] == 10
+    waited = finish_agent(paths, fake)
+    assert "STATUS: failed" in waited
+    assert "still broken" not in waited
+
+
+def test_settle_ask_autofix_final_reply_wins_over_tool_commentary(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = settle_autofix_turn(
+        paths,
+        fake,
+        monkeypatch,
+        tool_call_record(132, "checking the gate output"),
+        tool_result_record(135),
+        timestamped_reply("fixed now\nSTATUS: done", iso_ts(140)),
+        fix=True,
+    )
+    assert "--- autofix 1/2" in result
+    assert "fixed now" in result
+    assert "STATUS: done" in result
+    assert "still broken" not in result
+    assert "--- timing: model=10s gates=60s" in result
+    assert state.read_reply_ts("w1") == 140
+    assert state.read_model_s("w1") == 10
+    event = journal_events(paths)[-1]
+    assert event["status"] == "STATUS: done"
+    assert event["final_outcome"] == "ok"
+    assert event["reply_ts"] == 140
+    assert event["model_s"] == 10
+
+
+@pytest.mark.parametrize("stop_reason", ["length", "stop"])
+def test_settle_ask_first_turn_whitespace_terminal_reply_fails_closed(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, stop_reason: str
+) -> None:
+    session = setup_agent(paths, fake, "w1", role="reviewer")
+    write_session(
+        session,
+        tool_call_record(103, "working\nSTATUS: done"),
+        tool_result_record(106),
+        session_record(
+            110,
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "  \n"}],
+                "stopReason": stop_reason,
+            },
+        ),
+    )
+    state.write_mark("w1", str(session), 0)
+    state.write_review_id("w1", "r1")
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("findings\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    monkeypatch.setattr(ask, "time", Clock(160))
+    result = finish_agent(paths, fake)
+    assert "STATUS: failed" in result
+    assert "STATUS: done" not in result
+    assert "working" not in result
+    assert "--- timing: model=10s gates=0s" in result
+    assert state.read_reply_ts("w1") == 110
+    assert state.read_model_s("w1") == 10
+    assert not (paths.run_root / "review-done" / "r1").exists()
+    event = journal_events(paths)[-1]
+    assert event["status"] == "STATUS: failed"
+    assert event["final_outcome"] == "fail"
+    assert event["reply_ts"] == 110
+    assert event["model_s"] == 10
+    waited = finish_agent(paths, fake)
+    assert "STATUS: failed" in waited
+    assert "working" not in waited
+    assert state.read_mark("w1") == (str(session), 0)
+
+
+def test_repeated_wait_after_exhausted_provider_retry_reports_provider_error(
+    paths: Paths, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    err = pi_error("stream closed")
+    err["timestamp"] = iso_ts(140)
+    err["message"]["content"] = [{"type": "text", "text": "still fixing"}]
+    result = settle_autofix_turn(paths, fake, monkeypatch, err, fix=False)
+    assert "--- autofix 1/2" in result
+    assert "STATUS: provider_error" in result
+    event = journal_events(paths)[-1]
+    assert event["status"] == "STATUS: provider_error"
+    assert event["final_outcome"] == "provider_error"
+    waited = finish_agent(paths, fake)
+    assert "STATUS: provider_error" in waited
+    assert "STATUS: done" not in waited
+    assert "still broken" not in waited
+    assert "still fixing" not in waited
+    assert "stream closed" not in waited
 
 
 def test_settle_ask_retry_excludes_idle_wait_before_redispatch(
@@ -3358,10 +3563,58 @@ def test_exhausted_provider_error_journals_redacted_rpc_error(
     assert event["final_outcome"] == "provider_error"
     assert event["provider_errors"] == ["Bearer [REDACTED]"]
     assert "secret99" not in json.dumps(event)
+    state.write_ask_end("w1", int(time.time()))
+    waited = finish_agent(paths, fake)
+    assert waited.startswith("STATUS: provider_error")
+    assert "STATUS: done" not in waited
+    assert "working" not in waited
+    assert "secret99" not in waited
+    assert state.read_reply_text("w1") == "STATUS: provider_error"
+
+
+@pytest.mark.parametrize("failing", [True, False])
+def test_finish_reviewer_marks_done_only_for_settled_success(
+    paths: Paths, fake: FakeHerdr, failing: bool
+) -> None:
+    session = setup_agent(paths, fake, "w1", role="reviewer")
+    write_session(session, pi_reply("findings\nSTATUS: done"))
+    if failing:
+        state.touch_retried("w1")
+    state.write_review_id("w1", "r1")
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("findings\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    turn = TurnResult(
+        turn_id=9,
+        generation=1,
+        status="provider_error" if failing else "done",
+        text="" if failing else "findings\nSTATUS: done",
+        error="Bearer secret99" if failing else None,
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+    )
+    result = ask.finish("w1", 600000, transport=client_of(fake), turn=turn)
+    marker = paths.run_root / "review-done" / "r1"
+    if failing:
+        assert result.startswith("STATUS: provider_error")
+        assert not marker.exists()
+        waited = finish_agent(paths, fake)
+        assert waited.startswith("STATUS: provider_error")
+        assert not marker.exists()
+    else:
+        assert "STATUS: done" in result
+        assert marker.exists()
 
 
 def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: FakeHerdr) -> None:
     session = setup_agent(paths, fake)
+    err = pi_error("429 rate limited")
+    err["timestamp"] = iso_ts(104)
+    write_session(session, pi_reply("working\nSTATUS: done"), err)
     state.write_ask_start("w1", 100)
     state.write_submit_ts("w1", 100)
     turn = TurnResult(
@@ -3381,6 +3634,13 @@ def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: Fak
     assert result.output.startswith("STATUS: cancelled")
     event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
     assert event["final_outcome"] == "cancelled"
+    state.write_ask_end("w1", int(time.time()))
+    waited = finish_agent(paths, fake)
+    assert waited.startswith("STATUS: cancelled")
+    assert "STATUS: provider_error" not in waited
+    assert "STATUS: done" not in waited
+    assert "429" not in waited
+    assert state.read_reply_text("w1") == "STATUS: cancelled"
 
 
 def test_stop_journals_stopped_and_note_carries_ask_id(paths: Paths, fake: FakeHerdr) -> None:

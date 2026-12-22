@@ -155,6 +155,17 @@ def _reply_text(name: str, transport: WorkerTransport) -> str:
     return _turn_text_and_errors(name, transport)[0]
 
 
+def _terminal_empty(name: str, transport: WorkerTransport) -> bool:
+    session = state.agent_session(name, transport)
+    if not session or not Path(session).is_file():
+        return False
+    try:
+        entries = _session_entries(name, transport)
+    except HdError:
+        return False
+    return reply.terminal_empty_reply(entries)
+
+
 def _provider_error(name: str, transport: WorkerTransport) -> str:
     session = state.agent_session(name, transport)
     if not session or not Path(session).is_file():
@@ -1318,6 +1329,7 @@ def _settle_ask_inner(
             if not state.exists(name, "model-s"):
                 submit_ts = state.read_submit_ts(name)
                 state.write_model_s(name, max(0, ended - submit_ts) if submit_ts is not None else 0)
+            state.write_reply_text(name, "STATUS: cancelled")
             state.archive_ask_attempt(name, transport)
             journal.journal_ask(
                 name,
@@ -1377,6 +1389,8 @@ def _settle_ask_inner(
         error = turn.error or _provider_error(name, transport) or "provider error"
     else:
         error = ""
+        if _terminal_empty(name, transport):
+            text = "STATUS: failed\nno final text in the reply (empty terminal response)"
     if error:
         if state.retried(name):
             skip = ""
@@ -1433,6 +1447,7 @@ def _settle_ask_inner(
                 merged_errors.append(reply.sanitize_provider_error(error))
             state.write_provider_errors(name, merged_errors)
             state.archive_ask_attempt(name, transport)
+            state.write_reply_text(name, "STATUS: provider_error")
             if state.read_role(name) == "ui-critic":
                 critic_kind_p: str | None = None
                 critic_reason_p = ""
@@ -2104,7 +2119,7 @@ def _write_review_done(
         return
     if Path(out_file).stat().st_size == 0:
         return
-    if not reply.reply_done(_reply_text(name, transport)):
+    if not reply.reply_done(state.read_reply_text(name)):
         return
     if _provider_error(name, transport):
         return

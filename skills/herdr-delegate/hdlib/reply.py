@@ -81,13 +81,15 @@ def _entries(values: Sequence[Entry]) -> list[dict[str, Any]]:
     return [_entry(value) for value in values]
 
 
-def reply_text(entries: Sequence[Entry]) -> str:
-    message = ""
+def _selected_reply(entries: Sequence[Entry]) -> tuple[str, int | None] | None:
+    selected: tuple[str, int | None] | None = None
     for record in _entries(entries):
         if record.get("type") != "message":
             continue
         body = record.get("message")
         if not isinstance(body, dict) or body.get("role") != "assistant":
+            continue
+        if body.get("stopReason") == "error":
             continue
         content = body.get("content")
         parts: list[str] = []
@@ -98,9 +100,24 @@ def reply_text(entries: Sequence[Entry]) -> str:
                 text = item.get("text")
                 parts.append(text if isinstance(text, str) else "")
         joined = "\n".join(parts)
-        if joined:
-            message = joined
-    return message
+        stamp = parse_timestamp(record.get("timestamp"))
+        if stamp is None:
+            stamp = parse_timestamp(body.get("timestamp"))
+        if body.get("stopReason") in ("stop", "length"):
+            selected = (joined if joined.strip() else "", stamp)
+        elif joined:
+            selected = (joined, stamp)
+    return selected
+
+
+def reply_text(entries: Sequence[Entry]) -> str:
+    selected = _selected_reply(entries)
+    return selected[0] if selected is not None else ""
+
+
+def terminal_empty_reply(entries: Sequence[Entry]) -> bool:
+    selected = _selected_reply(entries)
+    return selected is not None and selected[0] == ""
 
 
 def status_line(text: str) -> str:
@@ -198,24 +215,5 @@ def error_ts(entries: Sequence[Entry]) -> int | None:
 
 
 def reply_ts(entries: Sequence[Entry]) -> int | None:
-    for record in reversed(_entries(entries)):
-        if record.get("type") != "message":
-            continue
-        body = record.get("message")
-        if not isinstance(body, dict) or body.get("role") != "assistant":
-            continue
-        content = body.get("content")
-        parts: list[str] = []
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    text = item.get("text")
-                    if isinstance(text, str):
-                        parts.append(text)
-        if not "\n".join(parts):
-            continue
-        resolved = parse_timestamp(record.get("timestamp"))
-        if resolved is None:
-            resolved = parse_timestamp(body.get("timestamp"))
-        return resolved
-    return None
+    selected = _selected_reply(entries)
+    return selected[1] if selected is not None else None

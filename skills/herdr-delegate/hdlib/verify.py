@@ -23,7 +23,7 @@ from .errors import HdError
 
 CHECK_TIMEOUT_S = 600.0
 KILL_GRACE_S = 0.5
-TEST_DIRS = ("test", "tests", "__tests__", "spec", "testdata")
+TEST_DIRS = ("test", "tests", "__tests__", "spec", "testdata", "e2e")
 TEST_PATTERNS = (
     "*_test.*",
     "*.test.*",
