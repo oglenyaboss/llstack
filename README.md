@@ -173,6 +173,7 @@ A merged PR closes its issues; owner acceptance is a later, separate event. Anyt
 | [unslop](skills/unslop/SKILL.md) | Removes AI writing tells from outward-facing prose | any agent |
 | [github-projects-api](skills/github-projects-api/SKILL.md) | GitHub Projects v2 through `gh`, with the API limits I ran into | any agent |
 | [rules/AGENTS.md](rules/AGENTS.md) | My global rules: look for an existing solution first, change only what the task needs, prove the result, ask before anything irreversible | any agent |
+| [goal.ts](harnesses/pi/extensions/goal.ts) | [`/goal`](harnesses/pi/INSTALL.md#session-goals) keeps an explicit objective across compaction and gives the lead another turn when it stops early | pi |
 | [harnesses/pi/extensions](harnesses/pi/extensions) | Model-specific guidance ([astra-guidance.ts](harnesses/pi/extensions/astra-guidance.ts), [sol-guidance.ts](harnesses/pi/extensions/sol-guidance.ts)) that fixes GPT quirks: stopping halfway, asking unnecessary questions, hiding gaps, plus [herdr-on-compact.ts](harnesses/pi/extensions/herdr-on-compact.ts) which restores the Herdr lead protocol and live roster after compaction | pi |
 
 Experimental pieces live under `experimental/` folders while I test them in daily work, such as [context-prune.ts](harnesses/pi/experimental/context-prune.ts) for checkpoint-based context management in pi: a structured handoff becomes a native compaction entry at turn end.

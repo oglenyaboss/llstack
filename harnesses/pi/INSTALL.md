@@ -37,11 +37,22 @@ Link the chosen extensions from `<llstack dir>/harnesses/pi/extensions/` into `$
 | --- | --- |
 | `astra-guidance.ts` | GPT-6.2 Astra (colleague-style writing, removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`) and GPT-6.3 Astra (independent-judgment/task-completion `working_style`: user intent over skill ceremony, proportional verification, building vs activating, concise replies without internal deliberations; leaves pi's `Be concise` line and `text.verbosity` unchanged) |
 | `sol-guidance.ts` | GPT Sol prompt rules: removes pi's `Be concise` line, raises `text.verbosity` from `low` to `medium`, suppresses unsolicited "what I didn't touch" disclaimers and invented blockers while keeping real obstacle disclosure |
+| `goal.ts` | [Session goals](#session-goals) for manual tasks and explicit whole-epic requests through `delivery`. Requires Pi's `agent_before_settle` hook. Tested with Pi 1.11.0. |
 | `herdr-on-compact.ts` | In Herdr 1 (`HERDR_ENV=1`), Herdr 2 (`HC_TERMINAL_ID`), or explicit `HD_SESSION` lead sessions, re-injects the delegation protocol (`SKILL.md`) and the live `hd ls` roster after native or draft compactions; no-op in worker sessions and outside all three |
 
 If a file with the same name already exists in `${PI_DIR}/extensions/`, show what it is and ask whether to move it to `${PI_DIR}/llstack-backup/` before linking.
 
 Done when `ls -l ${PI_DIR}/extensions/` shows each chosen link resolving into `<llstack dir>/harnesses/pi/extensions/`.
+
+### Session goals
+
+After linking `goal.ts`, run `/reload`. Use `/goal Fix the import and verify it on the sample file` to start work. With [delivery](../../skills/delivery/SKILL.md), asking the lead to implement an entire epic also starts a goal. A single issue does not.
+
+- `/goal` shows the objective, status and usage. `/goal edit <text>` replaces the objective.
+- `/goal pause` stops work. `/goal resume` continues a paused or blocked goal. `/goal clear` removes it from the current branch.
+- `/goal --budget 50000 <text>` sets a soft limit on the lead's tokens, excluding workers. An in-flight turn and the wrap-up can exceed it. Use `/goal resume --budget 80000` to raise the total. No budget applies by default.
+
+Pi stores the goal on the session branch, so it survives compaction. When the lead would go idle with work left, Pi requests another turn. The lead checks the evidence and marks completion itself. This does not start a background process or grant permission to deploy.
 
 ## 4. Settings, MCP and web-search
 
