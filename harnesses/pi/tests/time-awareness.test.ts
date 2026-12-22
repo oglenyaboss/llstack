@@ -73,6 +73,21 @@ function tempLogDir(): string {
 	return mkdtempSync(join(tmpdir(), "time-awareness-"));
 }
 
+function withCleanWorkerEnv<T>(fn: () => T): T {
+	const prevAgent = process.env.HD_AGENT;
+	const prevWorktree = process.env.HD_WORKTREE_NAME;
+	delete process.env.HD_AGENT;
+	delete process.env.HD_WORKTREE_NAME;
+	try {
+		return fn();
+	} finally {
+		if (prevAgent === undefined) delete process.env.HD_AGENT;
+		else process.env.HD_AGENT = prevAgent;
+		if (prevWorktree === undefined) delete process.env.HD_WORKTREE_NAME;
+		else process.env.HD_WORKTREE_NAME = prevWorktree;
+	}
+}
+
 function install(logDir: string, now: () => Date) {
 	const api = createApi();
 	createTimeAwarenessExtension({ logDir, now })(api as never);
@@ -384,30 +399,31 @@ describe("time-awareness extension", () => {
 	});
 
 	test("R7: telemetry records timeout/cache/model and write errors do not break patching", () => {
-		const logDir = tempLogDir();
-		const clock = makeClock("2026-12-22T00:00:00.000Z");
-		const api = install(logDir, clock.now);
-		const ctx = makeCtx({ modelId: "gpt-6.3-astra", modelProvider: "openai-codex" });
-		api.emit("agent_start", {}, ctx);
-		api.emit(
+		withCleanWorkerEnv(() => {
+			const logDir = tempLogDir();
+			const clock = makeClock("2026-12-22T00:00:00.000Z");
+			const api = install(logDir, clock.now);
+			const ctx = makeCtx({ modelId: "gpt-6.3-astra", modelProvider: "openai-codex" });
+			api.emit("agent_start", {}, ctx);
+			api.emit(
 			"message_end",
 			{ message: { role: "assistant", usage: { input: 1000, cacheRead: 9000, cacheWrite: 0, output: 100 } } },
 			ctx,
-		);
-		clock.advance(20_000);
-		const patch = api.emit(
+			);
+			clock.advance(20_000);
+			const patch = api.emit(
 			"tool_result",
 			bashResult({
-				toolCallId: "telemetry-1",
-				input: { command: "pytest", timeout: 120 },
-				structuredContent: { exit_code: 0, wall_time_seconds: 20, truncated: false },
+			toolCallId: "telemetry-1",
+			input: { command: "pytest", timeout: 120 },
+			structuredContent: { exit_code: 0, wall_time_seconds: 20, truncated: false },
 			}),
 			ctx,
-		);
-		expect(lastText(patch)).toBe("output\n[time: cmd 20s | run 20s]");
-		const records = logs(logDir);
-		expect(records).toHaveLength(1);
-		expect(records[0]).toMatchObject({
+			);
+			expect(lastText(patch)).toBe("output\n[time: cmd 20s | run 20s]");
+			const records = logs(logDir);
+			expect(records).toHaveLength(1);
+			expect(records[0]).toMatchObject({
 			cacheHitPct: 90,
 			hadExplicitTimeout: true,
 			model: "openai-codex/gpt-6.3-astra",
@@ -417,27 +433,29 @@ describe("time-awareness extension", () => {
 			gapMs: null,
 			isHdWait: false,
 			nudgeSent: false,
-		});
+			});
 
-		const dir = tempLogDir();
-		const file = join(dir, "not-a-directory");
-		writeFileSync(file, "x");
-		const clock2 = makeClock("2026-12-22T00:00:00.000Z");
-		const api2 = install(file, clock2.now);
-		api2.emit("agent_start", {}, makeCtx());
-		clock2.advance(20_000);
-		let unwritable: unknown;
-		expect(() => {
+			const dir = tempLogDir();
+			const file = join(dir, "not-a-directory");
+			writeFileSync(file, "x");
+			const clock2 = makeClock("2026-12-22T00:00:00.000Z");
+			const api2 = install(file, clock2.now);
+			api2.emit("agent_start", {}, makeCtx());
+			clock2.advance(20_000);
+			let unwritable: unknown;
+			expect(() => {
 			unwritable = api2.emit(
-				"tool_result",
-				bashResult({
-					toolCallId: "unwritable-1",
-					structuredContent: { exit_code: 0, wall_time_seconds: 20, truncated: false },
-				}),
-				makeCtx(),
+			"tool_result",
+			bashResult({
+			toolCallId: "unwritable-1",
+			structuredContent: { exit_code: 0, wall_time_seconds: 20, truncated: false },
+			}),
+			makeCtx(),
 			);
-		}).not.toThrow();
-		expect(lastText(unwritable)).toBe("output\n[time: cmd 20s | run 20s]");
+			}).not.toThrow();
+			expect(lastText(unwritable)).toBe("output\n[time: cmd 20s | run 20s]");
+
+		});
 	});
 
 	test("R8: experiment note documents issue, sources, baseline numbers and criteria", () => {
@@ -502,6 +520,142 @@ describe("time-awareness extension", () => {
 			isWorker: true,
 			cmdMs: 20_000,
 			runElapsedMs: 20_000,
+		});
+	});
+
+	test("F1: quoted hd commands and comments are classified correctly", () => {
+		for (const command of ['"$HD" wait a', '"./skills/herdr-delegate/hd" ask a @brief.md']) {
+			const logDir = tempLogDir();
+			const clock = makeClock("2026-12-22T00:00:00.000Z");
+			const api = install(logDir, clock.now);
+			const ctx = makeCtx();
+			api.emit("agent_start", {}, ctx);
+			clock.advance(90_000);
+			const patch = api.emit(
+				"tool_result",
+				bashResult({
+					toolCallId: "hd-quoted-1",
+					input: { command },
+					structuredContent: { exit_code: 0, wall_time_seconds: 90, truncated: false },
+				}),
+				ctx,
+			);
+			expect(lastText(patch)).toBe("output\n[time: cmd 1m30s | run 1m30s]");
+			expect(lastText(patch)).not.toContain("Note:");
+			expect(logs(logDir)[0]).toMatchObject({ isHdWait: true, nudgeSent: false });
+		}
+
+		const logDir = tempLogDir();
+		const clock = makeClock("2026-12-22T00:00:00.000Z");
+		const api = install(logDir, clock.now);
+		const ctx = makeCtx();
+		api.emit("agent_start", {}, ctx);
+		clock.advance(90_000);
+		const patch = api.emit(
+			"tool_result",
+			bashResult({
+				toolCallId: "comment-1",
+				input: { command: "just check # hd wait next" },
+				structuredContent: { exit_code: 0, wall_time_seconds: 90, truncated: false },
+			}),
+			ctx,
+		);
+		expect(lastText(patch)).toContain("Note:");
+		expect(logs(logDir)[0]).toMatchObject({ isHdWait: false, nudgeSent: true });
+
+		for (const [command, expected] of [
+			["FOO=1 hd wait x", true],
+			['cd /repo && "./hd" wait a', true],
+			['echo "hd wait"', false],
+			["pytest", false],
+		] as Array<[string, boolean]>) {
+			const dir = tempLogDir();
+			const clock = makeClock("2026-12-22T00:00:00.000Z");
+			const api = install(dir, clock.now);
+			const ctx = makeCtx();
+			api.emit("agent_start", {}, ctx);
+			clock.advance(90_000);
+			api.emit(
+				"tool_result",
+				bashResult({
+					toolCallId: "hd-matrix-1",
+					input: { command },
+					structuredContent: { exit_code: 0, wall_time_seconds: 90, truncated: false },
+				}),
+				ctx,
+			);
+			expect(logs(dir)[0]).toMatchObject({ isHdWait: expected });
+		}
+	});
+
+	test("F2: usage metadata entries do not seed lastActivityMs", () => {
+		const logDir = tempLogDir();
+		const clock = makeClock("2026-12-22T12:04:00.000Z");
+		const api = install(logDir, clock.now);
+		const ctx = makeCtx({
+			branch: [
+				{ type: "message", message: { timestamp: "2026-12-22T12:00:00.000Z" } },
+				{ type: "usage", kind: "cache_warm", timestamp: "2026-12-22T12:04:00.000Z" },
+			],
+		});
+		api.emit("session_start", { reason: "startup" }, ctx);
+		clock.set("2026-12-22T12:31:00.000Z");
+		api.emit("agent_start", {}, ctx);
+		const patch = api.emit(
+			"tool_result",
+			{
+				toolName: "read",
+				toolCallId: "usage-read-1",
+				input: { path: "README.md" },
+				content: [{ type: "text", text: "data" }],
+			},
+			ctx,
+		);
+		expect(lastText(patch)).toBe("data\n[time: gap 31m00s | 2026-12-22 12:31 UTC]");
+	});
+
+	test("F3: empty getBranch does not fall back to getEntries", () => {
+		const logDir = tempLogDir();
+		const clock = makeClock("2026-12-22T12:31:00.000Z");
+		const api = install(logDir, clock.now);
+		const ctx = makeCtx({
+			branch: [],
+			entries: [{ type: "message", message: { timestamp: "2026-12-22T12:00:00.000Z" } }],
+		});
+		api.emit("session_start", { reason: "startup" }, ctx);
+		api.emit("agent_start", {}, ctx);
+		const patch = api.emit(
+			"tool_result",
+			{
+				toolName: "read",
+				toolCallId: "empty-branch-1",
+				input: { path: "README.md" },
+				content: [{ type: "text", text: "data" }],
+			},
+			ctx,
+		);
+		expect(patch).toBeUndefined();
+	});
+
+	test("F4: rpc mode counts as worker even with a custom session path", () => {
+		withCleanWorkerEnv(() => {
+			const logDir = tempLogDir();
+			const clock = makeClock("2026-12-22T00:00:00.000Z");
+			const api = install(logDir, clock.now);
+			const ctx = {
+				...makeCtx({ sessionId: "rpc-1", sessionFile: "/tmp/custom-worker.jsonl" }),
+				mode: "rpc",
+			};
+			clock.advance(20_000);
+			api.emit(
+				"tool_result",
+				bashResult({
+					toolCallId: "rpc-1",
+					structuredContent: { exit_code: 0, wall_time_seconds: 20, truncated: false },
+				}),
+				ctx,
+			);
+			expect(logs(logDir)[0]).toMatchObject({ isWorker: true });
 		});
 	});
 

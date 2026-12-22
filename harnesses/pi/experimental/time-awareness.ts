@@ -34,7 +34,7 @@ const MIN_CMD_MS = 10_000;
 const NUDGE_CMD_MS = 60_000;
 const NUDGE_THROTTLE_MS = 5 * 60_000;
 const GAP_THRESHOLD_MS = 30 * 60_000;
-const HD_WAIT_OR_ASK = /(?:^|[\s;&|()])(?:\S*\/)?(?:hd|\$HD|\$\{HD\})\s+(?:wait|ask)\b/;
+const HD_WAIT_OR_ASK = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*["']?(?:\S*\/)?(?:hd|\$HD|\$\{HD\})["']?\s+(?:wait|ask)\b/;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -62,8 +62,52 @@ function formatUtc(date: Date): string {
 	return `${year}-${month}-${day} ${hours}:${minutes} UTC`;
 }
 
+function shellSegments(command: string): string[] {
+	const segments: string[] = [];
+	let current = "";
+	let quote: string | null = null;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (quote !== null) {
+			current += ch;
+			if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+				current += command[++i];
+			} else if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < command.length) {
+			current += ch + command[++i];
+			continue;
+		}
+		if (ch === "#" && (i === 0 || /[\s;&|(]/.test(command[i - 1]))) {
+			while (i < command.length && command[i] !== "\n") i++;
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		if (ch === "\n" || ch === ";" || ch === "|" || ch === "&" || ch === "(") {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	segments.push(current);
+	return segments;
+}
+
 function isHdWaitOrAsk(command: string): boolean {
-	return HD_WAIT_OR_ASK.test(command);
+	for (const segment of shellSegments(command)) {
+		if (HD_WAIT_OR_ASK.test(segment.trim())) return true;
+	}
+	return false;
 }
 
 function parseTimestamp(value: unknown): number | null {
@@ -79,7 +123,7 @@ function latestEntryTimestampMs(entries: unknown[]): number | null {
 	let latest: number | null = null;
 	for (const entry of entries) {
 		const record = asRecord(entry) as SessionEntry | null;
-		if (!record) continue;
+		if (!record || record.type !== "message") continue;
 		const candidates = [parseTimestamp(record.timestamp), parseTimestamp(record.message?.timestamp)];
 		for (const ts of candidates) {
 			if (ts !== null && (latest === null || ts > latest)) latest = ts;
@@ -141,7 +185,7 @@ export function createTimeAwarenessExtension(deps: TimeAwarenessDeps = {}) {
 			try {
 				if (typeof manager.getBranch === "function") {
 					const branch = manager.getBranch();
-					if (Array.isArray(branch) && branch.length > 0) return branch;
+					return Array.isArray(branch) ? branch : [];
 				}
 				if (typeof manager.getEntries === "function") {
 					const entries = manager.getEntries();
@@ -294,7 +338,7 @@ export function createTimeAwarenessExtension(deps: TimeAwarenessDeps = {}) {
 					ts: nowDate.toISOString(),
 					sessionId: currentSessionId,
 					event: "injected",
-					isWorker: Boolean(process.env.HD_AGENT || currentSessionFile.includes("/pi-sessions/")),
+					isWorker: Boolean(process.env.HD_AGENT || process.env.HD_WORKTREE_NAME || (ctx as { mode?: string }).mode === "rpc" || currentSessionFile.includes("/pi-sessions/")),
 					model: modelLabel(ctx),
 					toolName,
 					toolCallId,
