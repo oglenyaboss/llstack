@@ -2119,7 +2119,7 @@ def _write_review_done(
         return
     if Path(out_file).stat().st_size == 0:
         return
-    if not reply.reply_done(_reply_text(name, transport)):
+    if not reply.reply_done(state.read_reply_text(name)):
         return
     if _provider_error(name, transport):
         return

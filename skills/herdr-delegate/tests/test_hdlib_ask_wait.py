@@ -3572,6 +3572,44 @@ def test_exhausted_provider_error_journals_redacted_rpc_error(
     assert state.read_reply_text("w1") == "STATUS: provider_error"
 
 
+@pytest.mark.parametrize("failing", [True, False])
+def test_finish_reviewer_marks_done_only_for_settled_success(
+    paths: Paths, fake: FakeHerdr, failing: bool
+) -> None:
+    session = setup_agent(paths, fake, "w1", role="reviewer")
+    write_session(session, pi_reply("findings\nSTATUS: done"))
+    if failing:
+        state.touch_retried("w1")
+    state.write_review_id("w1", "r1")
+    out = paths.run_dir / "w1-01.md"
+    out.write_text("findings\n", encoding="utf-8")
+    state.write_out("w1", str(out))
+    state.write_ask_start("w1", 100)
+    state.write_submit_ts("w1", 100)
+    state.write_turn_start("w1", 100)
+    turn = TurnResult(
+        turn_id=9,
+        generation=1,
+        status="provider_error" if failing else "done",
+        text="" if failing else "findings\nSTATUS: done",
+        error="Bearer secret99" if failing else None,
+        ctx="",
+        blocked_ui=None,
+        session_file=str(session),
+    )
+    result = ask.finish("w1", 600000, transport=client_of(fake), turn=turn)
+    marker = paths.run_root / "review-done" / "r1"
+    if failing:
+        assert result.startswith("STATUS: provider_error")
+        assert not marker.exists()
+        waited = finish_agent(paths, fake)
+        assert waited.startswith("STATUS: provider_error")
+        assert not marker.exists()
+    else:
+        assert "STATUS: done" in result
+        assert marker.exists()
+
+
 def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: FakeHerdr) -> None:
     session = setup_agent(paths, fake)
     err = pi_error("429 rate limited")
