@@ -2200,3 +2200,320 @@ def test_collect_sync_remote_timeout_forwarded(
     )
     assert exit_code == 0
     assert "timeout" not in captured[-1]
+
+
+def _review_row(
+    review_key: str,
+    *,
+    branch: str,
+    head: str,
+    review_id: str = "",
+    ts: str | None = None,
+    repo_key: str = "org/repo",
+) -> dict[str, Any]:
+    return {
+        "host": "test-host",
+        "review_key": review_key,
+        "review_id": review_id,
+        "repo_key": repo_key,
+        "branch": branch,
+        "head": head,
+        "model": "rev-model",
+        "name": "review-a",
+        "target": "review-a",
+        "ts": ts,
+    }
+
+
+def test_loop_reviews_windowing_and_r2_rate() -> None:
+    store = RetroStore(":memory:")
+    try:
+        ask_r2a = _ask("loop-r2a-ask", "2026-12-12T10:00:00+05:00", final_outcome="ok", ask_id="a1")
+        ask_r2a.update(branch="feat/r2", review_id="r2a")
+        ask_r2_fallback = _ask(
+            "loop-r2-fallback-ask",
+            "2026-12-12T11:00:00+05:00",
+            final_outcome="ok",
+            ask_id="a2",
+        )
+        ask_r2_fallback.update(branch="feat/r2", review_id="")
+        ask_old = _ask(
+            "loop-r-old-ask", "2026-12-01T10:00:00+05:00", final_outcome="ok", ask_id="a3"
+        )
+        ask_old.update(branch="feat/r2", review_id="r-old")
+        ask_id_only = _ask(
+            "loop-id-only-ask", "2026-12-12T13:00:00+05:00", final_outcome="ok", ask_id="a4"
+        )
+        ask_id_only.update(branch="", review_id="id-only")
+        note_old = _ask(
+            "loop-r-old-note-event", "2026-12-01T11:00:00+05:00", final_outcome="", ask_id="a5"
+        )
+        note_old.update(event="note", branch="feat/r2", review_id="r-old-note")
+        store.upsert_hd_events([ask_r2a, ask_r2_fallback, ask_old, ask_id_only, note_old])
+        store.upsert_hd_reviews(
+            [
+                _review_row(
+                    "k-r1a",
+                    branch="feat/r1",
+                    head="aaa111",
+                    review_id="rid-r1a",
+                    ts="2026-12-12T10:00:00+05:00",
+                ),
+                _review_row(
+                    "k-r1b",
+                    branch="feat/r1",
+                    head="aaa111",
+                    review_id="rid-r1b",
+                    ts="2026-12-12T12:00:00+05:00",
+                ),
+                _review_row("k-r2a", branch="feat/r2", head="bbb111", review_id="r2a"),
+                _review_row("k-r2b", branch="feat/r2", head="bbb222", review_id="r2b"),
+                _review_row("k-r-old", branch="feat/r2", head="bbb999", review_id="r-old"),
+                _review_row(
+                    "k-r-old-note", branch="feat/r2", head="bbb888", review_id="r-old-note"
+                ),
+                _review_row("k-id-only", branch="feat/id-only", head="ddd111", review_id="id-only"),
+                _review_row(
+                    "k-r2-dated-old",
+                    branch="feat/r2",
+                    head="bbb000",
+                    review_id="rid-old",
+                    ts="2026-12-01T10:00:00+05:00",
+                ),
+                _review_row("k-stale", branch="feat/stale", head="stale111", review_id="stale-1"),
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        reviews = report["loop"]["reviews"]
+        assert reviews["total_reviews"] == 5
+        assert reviews["reviewed_branches"] == 3
+        assert reviews["r2_plus_branches"] == 1
+        assert reviews["r2_rate"] == pytest.approx(1 / 3)
+        assert reviews["rounds_per_branch"]["total"] == 4
+        assert reviews["rounds_per_branch"]["median"] == pytest.approx(1.0)
+    finally:
+        store.close()
+
+
+def test_loop_branches_wall_clock_and_role_counts() -> None:
+    store = RetroStore(":memory:")
+    try:
+        one_worker = _ask(
+            "loop-one-worker",
+            "2026-12-12T10:02:00Z",
+            final_outcome="ok",
+            ask_id="b1",
+            raw={
+                "submit_ts": "2026-12-12T10:00:00Z",
+                "gate_end_ts": "2026-12-12T10:05:00Z",
+            },
+        )
+        one_worker.update(branch="feat/one", role="worker")
+        one_sidekick = _ask(
+            "loop-one-sidekick",
+            "2026-12-12T10:07:00Z",
+            final_outcome="ok",
+            ask_id="b2",
+            raw={
+                "submit_ts": "2026-12-12T10:06:00Z",
+                "gate_end_ts": "2026-12-12T10:08:00Z",
+            },
+        )
+        one_sidekick.update(branch="feat/one", role="sidekick")
+        two_first = _ask(
+            "loop-two-first",
+            "2026-12-12T11:02:00Z",
+            final_outcome="ok",
+            ask_id="b3",
+            raw={"model_s": 60, "gates_s": 0},
+        )
+        two_first.update(branch="feat/two", role="worker")
+        two_second = _ask(
+            "loop-two-second",
+            "2026-12-12T11:05:00Z",
+            final_outcome="ok",
+            ask_id="b4",
+            raw={"model_s": 60, "gates_s": 0},
+        )
+        two_second.update(branch="feat/two", role="worker")
+        unbranched = _ask(
+            "loop-unbranched", "2026-12-12T12:00:00Z", final_outcome="ok", ask_id="b5"
+        )
+        unbranched.update(branch="", role="worker")
+        store.upsert_hd_events([one_worker, one_sidekick, two_first, two_second, unbranched])
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        branches = report["loop"]["branches"]
+        assert branches["branches_count"] == 2
+        assert branches["unbranched_asks"] == 1
+        assert branches["wall_clock_s"]["total_s"] == pytest.approx(720.0)
+        assert branches["wall_clock_s"]["median_s"] == pytest.approx(360.0)
+        assert branches["worker_asks_per_branch"]["total"] == 3
+        assert branches["worker_asks_per_branch"]["median"] == pytest.approx(1.5)
+        assert branches["sidekick_asks_per_branch"]["total"] == 1
+        assert branches["branches_with_workers"] == 2
+        assert branches["multi_worker_branches"] == 1
+        assert branches["multi_worker_branch_rate"] == pytest.approx(0.5)
+    finally:
+        store.close()
+
+
+def test_loop_metrics_compare_prev_deltas() -> None:
+    store = RetroStore(":memory:")
+    try:
+        prev_ask = _ask(
+            "loop-prev-ask",
+            "2026-12-05T10:00:00Z",
+            final_outcome="ok",
+            ask_id="p1",
+            raw={
+                "submit_ts": "2026-12-05T10:00:00Z",
+                "gate_end_ts": "2026-12-05T10:01:40Z",
+                "model_s": 100,
+            },
+        )
+        prev_ask.update(branch="feat/prev", role="worker")
+        cur_first = _ask(
+            "loop-cur-first",
+            "2026-12-12T10:00:00Z",
+            final_outcome="ok",
+            ask_id="c1",
+            raw={
+                "submit_ts": "2026-12-12T10:00:00Z",
+                "gate_end_ts": "2026-12-12T10:02:00Z",
+            },
+        )
+        cur_first.update(branch="feat/cur", role="worker")
+        cur_second = _ask(
+            "loop-cur-second",
+            "2026-12-12T10:03:00Z",
+            final_outcome="ok",
+            ask_id="c2",
+            raw={
+                "submit_ts": "2026-12-12T10:03:00Z",
+                "gate_end_ts": "2026-12-12T10:04:10Z",
+            },
+        )
+        cur_second.update(branch="feat/cur", role="worker")
+        store.upsert_hd_events([prev_ask, cur_first, cur_second])
+        store.upsert_hd_reviews(
+            [
+                _review_row(
+                    "k-prev",
+                    branch="feat/prev",
+                    head="p111",
+                    review_id="prev-rid",
+                    ts="2026-12-05T12:00:00Z",
+                ),
+                _review_row(
+                    "k-cur1",
+                    branch="feat/cur",
+                    head="c111",
+                    review_id="cur-rid1",
+                    ts="2026-12-12T12:00:00Z",
+                ),
+                _review_row(
+                    "k-cur2",
+                    branch="feat/cur",
+                    head="c222",
+                    review_id="cur-rid2",
+                    ts="2026-12-13T12:00:00Z",
+                ),
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF, compare_prev=True)
+        assert report["deltas"]["review_r2_rate"] == pytest.approx(1.0)
+        assert report["deltas"]["branch_wall_clock_median_s"] == pytest.approx(150.0)
+        assert report["deltas"]["branch_worker_asks_median"] == pytest.approx(1.0)
+    finally:
+        store.close()
+    reviews_only_store = RetroStore(":memory:")
+    try:
+        reviews_only_store.upsert_hd_reviews(
+            [
+                _review_row(
+                    "k-prev-only",
+                    branch="feat/prev-only",
+                    head="p111",
+                    review_id="prev-only-rid",
+                    ts="2026-12-05T12:00:00Z",
+                ),
+                _review_row(
+                    "k-cur-only1",
+                    branch="feat/cur-only",
+                    head="c111",
+                    review_id="cur-only-rid1",
+                    ts="2026-12-12T12:00:00Z",
+                ),
+                _review_row(
+                    "k-cur-only2",
+                    branch="feat/cur-only",
+                    head="c222",
+                    review_id="cur-only-rid2",
+                    ts="2026-12-13T12:00:00Z",
+                ),
+            ]
+        )
+        reviews_only_report = metrics.compute_report(
+            reviews_only_store, SINCE, UNTIL, as_of=AS_OF, compare_prev=True
+        )
+        assert reviews_only_report["prev_window_coverage"] != "missing"
+        assert reviews_only_report["deltas"]["review_r2_rate"] == pytest.approx(1.0)
+    finally:
+        reviews_only_store.close()
+
+
+def test_loop_metrics_render_markdown_and_empty_tolerance() -> None:
+    store = RetroStore(":memory:")
+    try:
+        ask = _ask(
+            "loop-render-ask",
+            "2026-12-12T10:00:00Z",
+            final_outcome="ok",
+            ask_id="m1",
+            raw={
+                "submit_ts": "2026-12-12T10:00:00Z",
+                "gate_end_ts": "2026-12-12T10:05:00Z",
+            },
+        )
+        ask.update(branch="feat/render", role="worker")
+        store.upsert_hd_events([ask])
+        store.upsert_hd_reviews(
+            [
+                _review_row(
+                    "k-render1",
+                    branch="feat/render",
+                    head="h111",
+                    review_id="render-rid1",
+                    ts="2026-12-12T12:00:00Z",
+                ),
+                _review_row(
+                    "k-render2",
+                    branch="feat/render",
+                    head="h222",
+                    review_id="render-rid2",
+                    ts="2026-12-13T12:00:00Z",
+                ),
+            ]
+        )
+        report = metrics.compute_report(store, SINCE, UNTIL, as_of=AS_OF)
+        markdown = metrics.render_markdown(report)
+        assert "## Loop Efficiency" in markdown
+        assert "R2+ branches" in markdown
+        assert "branch wall_clock_s median/p90" in markdown
+        assert "R2 rate 1" in markdown
+        assert "300/300" in markdown
+        assert "1/1" in markdown
+        assert "0/0" in markdown
+    finally:
+        store.close()
+    empty_store = RetroStore(":memory:")
+    try:
+        empty_report = metrics.compute_report(empty_store, SINCE, UNTIL, as_of=AS_OF)
+        assert empty_report["loop"]["reviews"]["r2_rate"] is None
+        assert empty_report["loop"]["branches"]["multi_worker_branch_rate"] is None
+        assert empty_report["loop"]["reviews"]["rounds_per_branch"]["median"] is None
+        assert empty_report["loop"]["branches"]["wall_clock_s"]["median_s"] is None
+    finally:
+        empty_store.close()
+    legacy_markdown = metrics.render_markdown({})
+    assert "## Loop Efficiency" in legacy_markdown

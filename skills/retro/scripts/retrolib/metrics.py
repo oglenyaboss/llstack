@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -168,6 +169,19 @@ _COLUMNS: dict[str, tuple[str, ...]] = {
         "repo_path",
         "updated_at",
     ),
+    "hd_reviews": (
+        "host",
+        "review_key",
+        "review_id",
+        "repo_key",
+        "branch",
+        "head",
+        "model",
+        "name",
+        "target",
+        "ts",
+        "raw_json",
+    ),
     "git_commits": (
         "repo_key",
         "sha",
@@ -312,6 +326,27 @@ def _timing_stats(values: list[float]) -> dict[str, Any]:
         "median_s": _median(values),
         "p90_s": _p90(values),
     }
+
+
+def _count_stats(values: Sequence[int | float]) -> dict[str, Any]:
+    numeric = [float(value) for value in values]
+    total: int | float = sum(values) if values else 0
+    return {
+        "count": len(values),
+        "total": total,
+        "mean": (float(total) / len(values)) if values else None,
+        "median": _median(numeric),
+        "p90": _p90(numeric),
+    }
+
+
+def _loop_repo_key(row: dict[str, Any]) -> str:
+    repo_key = row.get("repo_key")
+    return (
+        schema.normalize_repo_key(str(repo_key or ""))
+        or str(repo_key or "").strip()
+        or str(row.get("repo_root") or "").strip()
+    )
 
 
 def _sorted_counts(counter: Counter[str]) -> dict[str, int]:
@@ -1258,6 +1293,132 @@ def _compute_window(
         "cost_usd_known": float(overall_bucket["cost_usd_known"]),
     }
 
+    in_window_review_ids: set[tuple[str, str]] = set()
+    out_of_window_review_ids: set[tuple[str, str]] = set()
+    in_window_host_repo_branches: set[tuple[str, str, str]] = set()
+    for row in hd_events:
+        is_ask_event = str(row.get("event") or "").strip().lower() == "ask"
+        review_id_value = str(row.get("review_id") or "").strip()
+        host_value = str(row.get("host") or "")
+        branch_value = str(row.get("branch") or "").strip()
+        if _in_window(row.get("ts"), since_dt, until_dt):
+            if is_ask_event and review_id_value:
+                in_window_review_ids.add((host_value, review_id_value))
+            if is_ask_event and branch_value:
+                in_window_host_repo_branches.add((host_value, _loop_repo_key(row), branch_value))
+        elif review_id_value:
+            out_of_window_review_ids.add((host_value, review_id_value))
+    out_of_window_review_ids -= in_window_review_ids
+    hd_reviews = tables.get("hd_reviews") or []
+    in_window_reviews: list[dict[str, Any]] = []
+    for row in hd_reviews:
+        ts_value = row.get("ts")
+        if ts_value is not None and str(ts_value).strip() != "":
+            if _in_window(ts_value, since_dt, until_dt):
+                in_window_reviews.append(row)
+            continue
+        host_value = str(row.get("host") or "")
+        review_id_value = str(row.get("review_id") or "").strip()
+        branch_value = str(row.get("branch") or "").strip()
+        if review_id_value and (host_value, review_id_value) in in_window_review_ids:
+            in_window_reviews.append(row)
+        elif review_id_value and (host_value, review_id_value) in out_of_window_review_ids:
+            continue
+        elif (
+            branch_value
+            and (
+                host_value,
+                _loop_repo_key(row),
+                branch_value,
+            )
+            in in_window_host_repo_branches
+        ):
+            in_window_reviews.append(row)
+    review_rounds_by_branch: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for row in in_window_reviews:
+        branch_value = str(row.get("branch") or "").strip()
+        if not branch_value:
+            continue
+        head_value = str(row.get("head") or "").strip()
+        round_key = head_value or f"key:{row.get('review_key') or ''}"
+        review_rounds_by_branch[(_loop_repo_key(row), branch_value)].add(round_key)
+    round_counts = [len(rounds) for rounds in review_rounds_by_branch.values()]
+    reviewed_branches = len(review_rounds_by_branch)
+    r2_plus_branches = sum(1 for count in round_counts if count >= 2)
+    reviews_block: dict[str, Any] = {
+        "total_reviews": len(in_window_reviews),
+        "reviewed_branches": reviewed_branches,
+        "r2_plus_branches": r2_plus_branches,
+        "r2_rate": _rate(float(r2_plus_branches), float(reviewed_branches)),
+        "rounds_per_branch": _count_stats(round_counts),
+    }
+    branch_starts: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+    branch_ends: dict[tuple[str, str], list[datetime]] = defaultdict(list)
+    branch_worker_counts: dict[tuple[str, str], int] = defaultdict(int)
+    branch_sidekick_counts: dict[tuple[str, str], int] = defaultdict(int)
+    branch_keys: dict[tuple[str, str], None] = {}
+    unbranched_asks = 0
+    for row, raw in zip(asks, ask_raws):
+        branch_value = str(row.get("branch") or "").strip()
+        if not branch_value:
+            unbranched_asks += 1
+            continue
+        loop_branch_key = (_loop_repo_key(row), branch_value)
+        branch_keys.setdefault(loop_branch_key, None)
+        end_dt = (
+            parse_ts(raw.get("gate_end_ts"))
+            or parse_ts(raw.get("reply_ts"))
+            or parse_ts(row.get("ts"))
+        )
+        start_dt = parse_ts(raw.get("submit_ts"))
+        if start_dt is None and end_dt is not None:
+            dur = max(
+                0.0,
+                (_as_float(raw.get("model_s")) or 0.0) + (_as_float(raw.get("gates_s")) or 0.0),
+            )
+            if dur > 0:
+                try:
+                    start_dt = end_dt - timedelta(seconds=dur)
+                except OverflowError:
+                    start_dt = end_dt
+            else:
+                start_dt = end_dt
+        if start_dt is not None:
+            branch_starts[loop_branch_key].append(start_dt)
+        if end_dt is not None:
+            branch_ends[loop_branch_key].append(end_dt)
+        role_value = str(row.get("role") or raw.get("role") or "").strip().lower()
+        if role_value == "worker":
+            branch_worker_counts[loop_branch_key] += 1
+        elif role_value == "sidekick":
+            branch_sidekick_counts[loop_branch_key] += 1
+        else:
+            branch_worker_counts.setdefault(loop_branch_key, 0)
+            branch_sidekick_counts.setdefault(loop_branch_key, 0)
+    branch_wall_values: list[float] = []
+    for wall_key in branch_keys:
+        starts = branch_starts.get(wall_key) or []
+        ends = branch_ends.get(wall_key) or []
+        if starts and ends:
+            branch_wall_values.append(max(0.0, (max(ends) - min(starts)).total_seconds()))
+    worker_counts = [int(branch_worker_counts.get(wall_key, 0)) for wall_key in branch_keys]
+    sidekick_counts = [int(branch_sidekick_counts.get(wall_key, 0)) for wall_key in branch_keys]
+    branches_with_workers = sum(1 for count in worker_counts if count >= 1)
+    multi_worker_branches = sum(1 for count in worker_counts if count > 1)
+    branches_block: dict[str, Any] = {
+        "branches_count": len(branch_keys),
+        "unbranched_asks": unbranched_asks,
+        "wall_clock_s": _timing_stats(branch_wall_values),
+        "worker_asks_per_branch": _count_stats(worker_counts),
+        "sidekick_asks_per_branch": _count_stats(sidekick_counts),
+        "branches_with_workers": branches_with_workers,
+        "multi_worker_branches": multi_worker_branches,
+        "multi_worker_branch_rate": _rate(
+            float(multi_worker_branches), float(branches_with_workers)
+        ),
+    }
+    loop_block: dict[str, Any] = {"reviews": reviews_block, "branches": branches_block}
+
     return {
         "since": since_text,
         "until": until_text,
@@ -1265,6 +1426,7 @@ def _compute_window(
         "outcomes": outcomes_block,
         "human_attention": human_block,
         "gates": gates_block,
+        "loop": loop_block,
         "economics": economics_block,
         "health": health_block,
         "leads": leads_bucket,
@@ -1327,6 +1489,11 @@ def _prev_coverage(
     )
     total += sum(
         1 for row in tables["git_commits"] if _in_window(row.get("ts"), prev_since, prev_until)
+    )
+    total += sum(
+        1
+        for row in (tables.get("hd_reviews") or [])
+        if _in_window(row.get("ts"), prev_since, prev_until)
     )
     if total <= 0:
         return "missing"
@@ -1397,6 +1564,9 @@ _DELTA_PATHS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("cost_usd_known", ("cost_usd_known",)),
     ("total_entries", ("total_entries",)),
     ("priced_entries", ("priced_entries",)),
+    ("review_r2_rate", ("loop", "reviews", "r2_rate")),
+    ("branch_wall_clock_median_s", ("loop", "branches", "wall_clock_s", "median_s")),
+    ("branch_worker_asks_median", ("loop", "branches", "worker_asks_per_branch", "median")),
 )
 
 
@@ -1488,6 +1658,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     leads: dict[str, Any] = _as_dict(economics.get("leads"))
     workers: dict[str, Any] = _as_dict(economics.get("hd_workers"))
     health: dict[str, Any] = _as_dict(economics.get("health"))
+    loop: dict[str, Any] = _as_dict(report.get("loop"))
+    loop_reviews: dict[str, Any] = _as_dict(loop.get("reviews"))
+    loop_branches: dict[str, Any] = _as_dict(loop.get("branches"))
     lines: list[str] = []
     lines.append("# Retro metrics")
     lines.append("")
@@ -1571,6 +1744,44 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"gates_s median {_fmt_num(bucket_gates_s.get('median_s'))}"
                 + (f", red_skip {red_text}" if red_text else "")
             )
+    rounds_stats: dict[str, Any] = _as_dict(loop_reviews.get("rounds_per_branch"))
+    wall_clock: dict[str, Any] = _as_dict(loop_branches.get("wall_clock_s"))
+    worker_asks_stats: dict[str, Any] = _as_dict(loop_branches.get("worker_asks_per_branch"))
+    sidekick_asks_stats: dict[str, Any] = _as_dict(loop_branches.get("sidekick_asks_per_branch"))
+    lines.append("")
+    lines.append("## Loop Efficiency")
+    lines.append("")
+    lines.append(f"- reviewed branches: {_fmt_num(loop_reviews.get('reviewed_branches'))}")
+    lines.append(
+        f"- R2+ branches: {_fmt_num(loop_reviews.get('r2_plus_branches'))} "
+        f"(R2 rate {_fmt_num(loop_reviews.get('r2_rate'))})"
+    )
+    lines.append(f"- total reviews: {_fmt_num(loop_reviews.get('total_reviews'))}")
+    lines.append(
+        f"- review rounds per branch median/p90: {_fmt_num(rounds_stats.get('median'))}/"
+        f"{_fmt_num(rounds_stats.get('p90'))}"
+    )
+    lines.append(
+        f"- branches: {_fmt_num(loop_branches.get('branches_count'))}, "
+        f"unbranched asks: {_fmt_num(loop_branches.get('unbranched_asks'))}"
+    )
+    lines.append(
+        f"- multi-worker branch rate: {_fmt_num(loop_branches.get('multi_worker_branch_rate'))} "
+        f"({_fmt_num(loop_branches.get('multi_worker_branches'))}/"
+        f"{_fmt_num(loop_branches.get('branches_with_workers'))})"
+    )
+    lines.append(
+        f"- branch wall_clock_s median/p90: {_fmt_num(wall_clock.get('median_s'))}/"
+        f"{_fmt_num(wall_clock.get('p90_s'))}"
+    )
+    lines.append(
+        f"- worker asks per branch median/p90: {_fmt_num(worker_asks_stats.get('median'))}/"
+        f"{_fmt_num(worker_asks_stats.get('p90'))}"
+    )
+    lines.append(
+        f"- sidekick asks per branch median/p90: {_fmt_num(sidekick_asks_stats.get('median'))}/"
+        f"{_fmt_num(sidekick_asks_stats.get('p90'))}"
+    )
     lines.append("")
     lines.append("## Economics & Health")
     lines.append("")
