@@ -915,6 +915,76 @@ def test_keep_rate_requires_valid_as_of(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_keep_rate_numstat_only_in_window_through_skewed_parent(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "repo")
+
+    def head_sha() -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _write(repo / "old.txt", "old\n")
+    _commit(repo, "old history", -30)
+    old_sha = head_sha()
+    _write(repo / "f", "orig1\norig2\n")
+    _commit(repo, "cohort", 0)
+    day0_sha = head_sha()
+    _write(repo / "other.txt", "other\n")
+    _commit(repo, "skewed intervening", -5)
+    skewed_sha = head_sha()
+    _write(repo / "f", "orig1\n")
+    _commit(repo, "delete one", 2)
+    day2_sha = head_sha()
+    known = {old_sha, day0_sha, skewed_sha, day2_sha}
+    calls: list[list[str]] = []
+
+    def recording(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return subprocess.run(argv, capture_output=True, text=True)
+
+    result = git_gh.compute_keep_rate(
+        repo, iso_at(0), iso_at(1), as_of=iso_at(16), runner=recording
+    )
+    assert result["mature_7d_added"] == 2
+    assert result["keep_rate_7d_pct"] == pytest.approx(50.0)
+    assert result["keep_rate_14d_pct"] == pytest.approx(50.0)
+    log_calls = [argv for argv in calls if "log" in argv]
+    assert any("--all" in argv and "--numstat" not in argv for argv in log_calls)
+    numstat_calls = [argv for argv in log_calls if "--numstat" in argv]
+    assert numstat_calls
+    assert all("--all" not in argv for argv in numstat_calls)
+    assert all(
+        "--end-of-options" in argv
+        and argv.index("--end-of-options")
+        < min(argv.index(token) for token in argv if token in known)
+        for argv in numstat_calls
+    )
+    requested = {token for argv in numstat_calls for token in argv if token in known}
+    assert requested == {day0_sha, day2_sha}
+
+
+def test_failed_numstat_returns_no_commits(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "failedstats")
+    _write(repo / "f", "orig1\norig2\n")
+    _commit(repo, "cohort", 0)
+
+    def recording(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if "--numstat" in argv:
+            return _completed("", returncode=1, stderr="numstat failed")
+        return subprocess.run(argv, capture_output=True, text=True)
+
+    assert git_gh._fetch_git_commits(repo, recording, None, None) == []
+    conn = _db()
+    try:
+        git_gh.collect_git(conn, [repo], iso_at(0), iso_at(1), as_of=iso_at(16), runner=recording)
+        assert conn.execute("SELECT COUNT(*) FROM git_commits").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_keep_rate_200_linear_commits_fast() -> None:
     log = "".join(
         f"\x1e{i}\x1f{i - 1}\x1f{1704067200 + i}\x1fsubject\n1\t1\tsrc/app.py\n" for i in range(200)
