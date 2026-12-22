@@ -3563,10 +3563,20 @@ def test_exhausted_provider_error_journals_redacted_rpc_error(
     assert event["final_outcome"] == "provider_error"
     assert event["provider_errors"] == ["Bearer [REDACTED]"]
     assert "secret99" not in json.dumps(event)
+    state.write_ask_end("w1", int(time.time()))
+    waited = finish_agent(paths, fake)
+    assert waited.startswith("STATUS: provider_error")
+    assert "STATUS: done" not in waited
+    assert "working" not in waited
+    assert "secret99" not in waited
+    assert state.read_reply_text("w1") == "STATUS: provider_error"
 
 
 def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: FakeHerdr) -> None:
     session = setup_agent(paths, fake)
+    err = pi_error("429 rate limited")
+    err["timestamp"] = iso_ts(104)
+    write_session(session, pi_reply("working\nSTATUS: done"), err)
     state.write_ask_start("w1", 100)
     state.write_submit_ts("w1", 100)
     turn = TurnResult(
@@ -3586,6 +3596,13 @@ def test_cancelled_settlement_journals_cancelled_outcome(paths: Paths, fake: Fak
     assert result.output.startswith("STATUS: cancelled")
     event = [e for e in journal_events(paths) if e["event"] == "ask"][-1]
     assert event["final_outcome"] == "cancelled"
+    state.write_ask_end("w1", int(time.time()))
+    waited = finish_agent(paths, fake)
+    assert waited.startswith("STATUS: cancelled")
+    assert "STATUS: provider_error" not in waited
+    assert "STATUS: done" not in waited
+    assert "429" not in waited
+    assert state.read_reply_text("w1") == "STATUS: cancelled"
 
 
 def test_stop_journals_stopped_and_note_carries_ask_id(paths: Paths, fake: FakeHerdr) -> None:

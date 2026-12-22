@@ -1329,6 +1329,7 @@ def _settle_ask_inner(
             if not state.exists(name, "model-s"):
                 submit_ts = state.read_submit_ts(name)
                 state.write_model_s(name, max(0, ended - submit_ts) if submit_ts is not None else 0)
+            state.write_reply_text(name, "STATUS: cancelled")
             state.archive_ask_attempt(name, transport)
             journal.journal_ask(
                 name,
@@ -1446,6 +1447,7 @@ def _settle_ask_inner(
                 merged_errors.append(reply.sanitize_provider_error(error))
             state.write_provider_errors(name, merged_errors)
             state.archive_ask_attempt(name, transport)
+            state.write_reply_text(name, "STATUS: provider_error")
             if state.read_role(name) == "ui-critic":
                 critic_kind_p: str | None = None
                 critic_reason_p = ""
