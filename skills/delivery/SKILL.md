@@ -14,6 +14,8 @@ Read the project's Workflow for label mapping, base, checks and permissions. For
 - **Single task or batch:** take only the authorized `ready-for-agent` work.
 - **Epic:** check the approved revision, locked decisions, non-goals, scenarios, coverage, dependencies and acceptance mode. For a new epic require a verified plan matching the approval and `ready-for-delivery`. If they disagree, identify the gap before dispatch. For a legacy epic use its existing contract without demanding new labels or registration.
 
+In Pi with goal tools, only when the user explicitly asks to **implement the whole epic**, call `get_goal` after checking the contract and before dispatch. Reuse a matching active goal. If none is unfinished, call `create_goal` with the epic reference, agreed outcome, exclusions, user constraints and exact stopping point. Never replace or resume an unfinished goal on your own. A label, individual task, batch, plan or review does not start a goal. Without these tools, follow the same workflow below.
+
 Never claim a container. Select only open, unassigned, executable children of this epic with no open blockers. Verify membership and native dependencies; a failed lookup is not zero blockers. For assembled branches and concurrent work follow [parallel waves](references/parallel-waves.md).
 
 ## Claim and check
@@ -32,4 +34,4 @@ Keep significant decisions in the parent or task: author, change, reason and con
 
 ## Prove the result
 
-Use [verification and acceptance](references/verification.md) for implementation checks, PRs, integration and closure. Test the original journey on the assembled build, including how it could appear to pass while broken. Report what now works, evidence, remaining gaps, exclusions and significant decisions. Green child PRs alone never close an epic.
+Use [verification and acceptance](references/verification.md) for implementation checks, PRs, integration and closure. Test the original journey on the assembled build, including how it could appear to pass while broken. Report what now works, evidence, remaining gaps, exclusions and significant decisions. Green child PRs alone never close an epic. For a matching active goal, call `update_goal` with `complete` only when the evidence covers the requested endpoint. Reuse valid checks and respect review limits. If only an owner decision, permission or access remains, report what is missing and mark the matching goal `blocked`.
