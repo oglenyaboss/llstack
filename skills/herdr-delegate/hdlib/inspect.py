@@ -48,11 +48,14 @@ def apply_critic_disposition(name: str, text: str) -> str:
 def print_result(name: str, *, transport: WorkerTransport, show_unsettled: bool = True) -> str:
     session = state.agent_session(name, transport)
     text = ""
-    if state.exists(name, "ask-end"):
-        text = state.read_reply_text(name)
-    if not text and session and Path(session).is_file():
+    session_text = ""
+    if session and Path(session).is_file():
         mark = reply.read_mark_file(state.path(name, "mark"))
-        text = reply.reply_text(reply.new_entries(session, mark))
+        session_text = reply.reply_text(reply.new_entries(session, mark))
+    if state.exists(name, "ask-end"):
+        text = state.read_reply_text(name) or session_text
+    else:
+        text = session_text
     if not text:
         text = state.read_reply_text(name)
     unsettled = (
