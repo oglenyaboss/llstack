@@ -180,7 +180,8 @@ query($id: ID!) {
 """
 
 TIMESTAMP_RE = re.compile(r"[ \t]*·[ \t]*\*обновлено [^*\n]+\*")
-ISSUE_NUMBER_RE = re.compile(r"(?:^|[-_/ #])(\d{1,6})(?:$|[-_/])")
+ISSUE_NUMBER_RE = re.compile(r"(?:^|(?<=[-_/ #]))(\d{1,6})(?=$|[-_/])")
+_BRANCH_ID_SEP_RE = re.compile(r"^[-_/]+(?:(?:issue|task|sub|pr)[-_/ #]*)?$")
 REPO_HTTPS_RE = re.compile(r"^https?://github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
 REPO_SSH_RE = re.compile(r"^(?:ssh://)?git@github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
 PREFIX_RE = re.compile(r"^([^·—:|/]{2,28}\s*(?:·|—|:|\||/)\s*)")
@@ -841,8 +842,7 @@ def discover_live_workers(
             basename = Path(cwd).name if cwd else ""
             for candidate in (branch or "", basename):
                 found = False
-                for match in ISSUE_NUMBER_RE.finditer(candidate):
-                    number = int(match.group(1))
+                for number in _extract_branch_issue_numbers(candidate, epic_num=epic_num):
                     if number in issue_set:
                         linked = True
                         linked_issue = str(number)
@@ -938,6 +938,45 @@ def _display_ref(repo: str, num: int, local_repo: str) -> str:
     return f"#{num}" if repo == local_repo else f"{repo}#{num}"
 
 
+def _extract_branch_issue_numbers(branch: str, *, epic_num: int) -> tuple[int, ...]:
+    matches = list(ISSUE_NUMBER_RE.finditer(branch))
+    if not matches:
+        return ()
+    idx = 0
+    if int(matches[0].group(1)) == epic_num and len(matches) > 1:
+        gap = branch[matches[0].end() : matches[1].start()]
+        if _BRANCH_ID_SEP_RE.match(gap):
+            idx = 1
+        else:
+            return (int(matches[0].group(1)),)
+    result: list[int] = [int(matches[idx].group(1))]
+    previous = matches[idx]
+    for match in matches[idx + 1 :]:
+        gap = branch[previous.end() : match.start()]
+        if not _BRANCH_ID_SEP_RE.match(gap):
+            break
+        number = int(match.group(1))
+        if number not in result:
+            result.append(number)
+        previous = match
+    return tuple(result)
+
+
+def _pr_target_issues(
+    pr: Mapping[str, Any], *, local_repo: str, epic_num: int
+) -> set[tuple[str, int]]:
+    targets: set[tuple[str, int]] = set()
+    closing = _require_conn_nodes(pr, "closingIssuesReferences", required=False)
+    if closing:
+        for ref in closing:
+            targets.add((_repo_name(ref, local_repo), int(ref["number"])))
+    else:
+        head = str(pr.get("headRefName") or "")
+        for number in _extract_branch_issue_numbers(head, epic_num=epic_num):
+            targets.add((local_repo, number))
+    return targets
+
+
 def render_epic_markdown(
     owner: str,
     repo: str,
@@ -1005,61 +1044,101 @@ def render_epic_markdown(
             leaf_to_parent[(leaf_node["repo"], leaf_node["num"])] = key
 
     prs_by_node: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    open_prs_by_target: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for pr in open_prs:
-        targets: set[tuple[str, int]] = set()
-        closing = _require_conn_nodes(pr, "closingIssuesReferences", required=False)
-        if closing:
-            for ref in closing:
-                targets.add((_repo_name(ref, local_repo), int(ref["number"])))
-        else:
-            head = str(pr.get("headRefName") or "")
-            for match in ISSUE_NUMBER_RE.finditer(head):
-                targets.add((local_repo, int(match.group(1))))
-        for target in targets:
+        for target in _pr_target_issues(pr, local_repo=local_repo, epic_num=epic_num):
             parent = leaf_to_parent.get(target)
-            if parent is not None:
-                prs_by_node.setdefault(parent, []).append(pr)
+            if parent is None:
+                continue
+            open_prs_by_target.setdefault(target, []).append(pr)
+            prs_by_node.setdefault(parent, []).append(pr)
 
     merged_prs = _require_conn_nodes(data, "mergedPullRequests", required=False)
     merged_prs_by_node: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    merged_prs_by_target: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for pr in merged_prs:
         if not str(pr.get("baseRefName") or "").startswith("epic/"):
             continue
-        targets = set()
-        closing = _require_conn_nodes(pr, "closingIssuesReferences", required=False)
-        if closing:
-            for ref in closing:
-                targets.add((_repo_name(ref, local_repo), int(ref["number"])))
-        else:
-            head = str(pr.get("headRefName") or "")
-            for match in ISSUE_NUMBER_RE.finditer(head):
-                targets.add((local_repo, int(match.group(1))))
-        for target in targets:
+        for target in _pr_target_issues(pr, local_repo=local_repo, epic_num=epic_num):
             parent = leaf_to_parent.get(target)
-            if parent is not None:
-                linked = merged_prs_by_node.setdefault(parent, [])
-                if all(int(item["number"]) != int(pr["number"]) for item in linked):
-                    linked.append(pr)
+            if parent is None:
+                continue
+            exact = merged_prs_by_target.setdefault(target, [])
+            if all(int(item["number"]) != int(pr["number"]) for item in exact):
+                exact.append(pr)
+            linked = merged_prs_by_node.setdefault(parent, [])
+            if all(int(item["number"]) != int(pr["number"]) for item in linked):
+                linked.append(pr)
 
     workers_by_node: dict[tuple[str, int], list[LiveWorker]] = {}
+    workers_by_target: dict[tuple[str, int], list[LiveWorker]] = {}
     for worker in workers:
         issue_num = _parse_optional_int(worker.issue)
         if issue_num is not None:
-            parent = leaf_to_parent.get((local_repo, issue_num))
+            target = (local_repo, issue_num)
+            parent = leaf_to_parent.get(target)
             if parent is not None:
+                workers_by_target.setdefault(target, []).append(worker)
                 workers_by_node.setdefault(parent, []).append(worker)
 
     in_branch_keys: set[tuple[str, int]] = set()
     in_branch_prs: dict[tuple[str, int], dict[str, Any]] = {}
+    in_branch_leaves: dict[tuple[str, int], dict[str, Any]] = {}
     for key in order:
         node = nodes[key]
-        if node["state"] != "OPEN" or node["sub_total"] != 0:
+        if node["state"] != "OPEN":
             continue
-        merged = merged_prs_by_node.get(key, [])
-        if not merged or prs_by_node.get(key) or workers_by_node.get(key):
-            continue
-        in_branch_keys.add(key)
-        in_branch_prs[key] = max(merged, key=lambda item: int(item["number"]))
+        if node["sub_total"] > 0:
+            for leaf_node in node["leaves"]:
+                leaf_key = (leaf_node["repo"], leaf_node["num"])
+                if leaf_node["state"] != "OPEN":
+                    continue
+                merged = merged_prs_by_target.get(leaf_key, [])
+                if (
+                    not merged
+                    or open_prs_by_target.get(leaf_key)
+                    or workers_by_target.get(leaf_key)
+                ):
+                    continue
+                in_branch_leaves[leaf_key] = max(merged, key=lambda item: int(item["number"]))
+        else:
+            merged = merged_prs_by_node.get(key, [])
+            if not merged or prs_by_node.get(key) or workers_by_node.get(key):
+                continue
+            in_branch_keys.add(key)
+            in_branch_prs[key] = max(merged, key=lambda item: int(item["number"]))
+
+    for key in order:
+        node = nodes[key]
+        if node["state"] == "OPEN" and node["sub_total"] > 0:
+            node_in_branch_count = min(
+                max(0, node["sub_total"] - node["sub_done"]),
+                sum(
+                    1
+                    for item in node["leaves"]
+                    if item["state"] == "OPEN" and (item["repo"], item["num"]) in in_branch_leaves
+                ),
+            )
+        else:
+            node_in_branch_count = 0
+        node["in_branch_count"] = node_in_branch_count
+        node["effective_sub_done"] = node["sub_done"] + node_in_branch_count
+        if (
+            node["state"] == "OPEN"
+            and node["sub_total"] > 0
+            and node_in_branch_count > 0
+            and node["effective_sub_done"] == node["sub_total"]
+            and not prs_by_node.get(key)
+            and not workers_by_node.get(key)
+        ):
+            leaf_prs = [
+                in_branch_leaves[(item["repo"], item["num"])]
+                for item in node["leaves"]
+                if (item["repo"], item["num"]) in in_branch_leaves
+            ]
+            if leaf_prs:
+                in_branch_keys.add(key)
+                in_branch_prs[key] = max(leaf_prs, key=lambda item: int(item["number"]))
 
     wave_memo: dict[tuple[str, int], int] = {}
 
@@ -1088,7 +1167,12 @@ def render_epic_markdown(
         int(node["sub_done"]) if node["sub_total"] else (1 if node["state"] == "CLOSED" else 0)
         for node in nodes.values()
     )
-    in_branch_count = len(in_branch_keys)
+    in_branch_count = sum(
+        (1 if key in in_branch_keys else 0)
+        if node["sub_total"] == 0
+        else int(node["in_branch_count"])
+        for key, node in nodes.items()
+    )
     done_or_branch = (task_done if has_nested else top_done) + in_branch_count
     task_pct = round(100 * done_or_branch / task_total) if task_total else 0
     open_set = {key for key, node in nodes.items() if node["state"] == "OPEN"}
@@ -1111,9 +1195,16 @@ def render_epic_markdown(
         open_external = [
             (blocker["repo"], blocker["num"])
             for blocker in node["blocked_by"]
-            if (blocker["repo"], blocker["num"]) not in nodes and blocker["state"] == "OPEN"
+            if (blocker["repo"], blocker["num"]) not in nodes
+            and blocker["state"] == "OPEN"
+            and (blocker["repo"], blocker["num"]) not in in_branch_leaves
         ]
-        open_leaves = [leaf_node for leaf_node in node["leaves"] if leaf_node["state"] == "OPEN"]
+        open_leaves = [
+            leaf_node
+            for leaf_node in node["leaves"]
+            if leaf_node["state"] == "OPEN"
+            and (leaf_node["repo"], leaf_node["num"]) not in in_branch_leaves
+        ]
         linked_prs = prs_by_node.get(key, [])
         linked_workers = workers_by_node.get(key, [])
 
@@ -1198,8 +1289,8 @@ def render_epic_markdown(
             active_rows.append((3, 0, node, stage, prog, note))
         elif open_internal or open_external:
             status_of[key] = "blocked"
-        elif node["sub_total"] > 0 and node["sub_done"] > 0:
-            pct = round(100 * node["sub_done"] / node["sub_total"])
+        elif node["sub_total"] > 0 and node["effective_sub_done"] > 0:
+            pct = round(100 * node["effective_sub_done"] / node["sub_total"])
             status_of[key] = "in_progress"
             stage = "в работе"
             remaining = ", ".join(
@@ -1207,7 +1298,7 @@ def render_epic_markdown(
             )
             if len(open_leaves) > 3:
                 remaining += f" +{len(open_leaves) - 3}"
-            prog = f"`{node['sub_done']}/{node['sub_total']}` · **{pct}%**"
+            prog = f"`{node['effective_sub_done']}/{node['sub_total']}` · **{pct}%**"
             note = f"осталось: {remaining}"
             active_rows.append((3, pct, node, stage, prog, note))
         elif "needs-info" in node["labels"] or "ready-for-human" in node["labels"]:
@@ -1285,7 +1376,7 @@ def render_epic_markdown(
             blocks = ", ".join(
                 _display_ref(blocked[0], blocked[1], local_repo)
                 for blocked in anomaly["blocks"]
-                if blocked in open_set
+                if blocked in open_set and blocked not in in_branch_keys
             )
             extra = f" (держит {blocks})" if blocks else ""
             anomaly_ref = _display_ref(anomaly["repo"], anomaly["num"], local_repo)
@@ -1309,13 +1400,16 @@ def render_epic_markdown(
         exts = [
             (blocker["repo"], blocker["num"])
             for blocker in node["blocked_by"]
-            if (blocker["repo"], blocker["num"]) not in nodes and blocker["state"] == "OPEN"
+            if (blocker["repo"], blocker["num"]) not in nodes
+            and blocker["state"] == "OPEN"
+            and (blocker["repo"], blocker["num"]) not in in_branch_leaves
         ]
         if exts:
             ext_by_target[key] = exts
     edge_count = len(internal_edges) + len(ext_by_target)
+    has_blockers = any(node["blocked_by"] for node in nodes.values())
 
-    if edge_count > 0:
+    if edge_count > 0 or has_blockers:
         compact_done = top_total > 18
         task_word = ru_plural(top_total, "задача", "задачи", "задач")
         lines.append(f"#### Граф эпика ({top_total} {task_word})")
@@ -1346,7 +1440,11 @@ def render_epic_markdown(
                 short = escape_mermaid_label(clean_short(str(node["title"]), 24, common_pref))
                 label = f"✓ {display}<br/>{short}"
             else:
-                progress = f" · {node['sub_done']}/{node['sub_total']}" if node["sub_total"] else ""
+                progress = (
+                    f" · {node['effective_sub_done']}/{node['sub_total']}"
+                    if node["sub_total"]
+                    else ""
+                )
                 short = escape_mermaid_label(clean_short(str(node["title"]), 24, common_pref))
                 label = f"{display}{progress}<br/>{short}"
             lines.append(f'  {node["id"]}["{label}"]')
@@ -1472,7 +1570,7 @@ def render_epic_markdown(
         lines.append("</details>")
         lines.append("")
 
-    if edge_count == 0:
+    if edge_count == 0 and not has_blockers:
         lines.append("_Зависимостей blockedBy между задачами этого эпика нет._")
 
     return "\n".join(lines)
@@ -1492,23 +1590,36 @@ def _validate_epic_data(data: Mapping[str, Any], owner: str, repo: str, epic_num
         raise GitHubError(f"issue #{epic_num} not found in {owner}/{repo}")
     if not isinstance(data.get("pullRequests"), Mapping):
         raise GitHubError(f"missing pullRequests for {owner}/{repo}#{epic_num}")
-    if "mergedPullRequests" in data:
-        merged = data["mergedPullRequests"]
-        if merged is None:
-            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is null")
-        if not isinstance(merged, Mapping):
-            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is invalid")
-        merged_nodes = merged.get("nodes")
-        if merged_nodes is None:
-            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is null")
-        if not isinstance(merged_nodes, list):
-            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is invalid")
-        for pr in merged_nodes:
-            if pr is None:
-                raise GitHubError("incomplete GraphQL payload: mergedPullRequests is null")
-            if not isinstance(pr, Mapping):
-                raise GitHubError("incomplete GraphQL payload: mergedPullRequests is invalid")
-            _require_conn_nodes(pr, "closingIssuesReferences", required=False)
+    for pr in _require_conn_nodes(data, "mergedPullRequests"):
+        number = pr.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise GitHubError("incomplete GraphQL payload: mergedPullRequests.number is invalid")
+        base_ref = pr.get("baseRefName")
+        if not isinstance(base_ref, str):
+            raise GitHubError(
+                "incomplete GraphQL payload: mergedPullRequests.baseRefName is invalid"
+            )
+        head_ref = pr.get("headRefName")
+        if not isinstance(head_ref, str):
+            raise GitHubError(
+                "incomplete GraphQL payload: mergedPullRequests.headRefName is invalid"
+            )
+        if "closingIssuesReferences" not in pr:
+            raise GitHubError("incomplete GraphQL payload: closingIssuesReferences is missing")
+        for ref in _require_conn_nodes(pr, "closingIssuesReferences", required=True):
+            ref_number = ref.get("number")
+            if not isinstance(ref_number, int) or isinstance(ref_number, bool):
+                raise GitHubError(
+                    "incomplete GraphQL payload: closingIssuesReferences.number is invalid"
+                )
+            if (
+                "repository" in ref
+                and ref["repository"] is not None
+                and not isinstance(ref["repository"], Mapping)
+            ):
+                raise GitHubError(
+                    "incomplete GraphQL payload: closingIssuesReferences.repository is invalid"
+                )
     _require_conn_nodes(issue, "labels")
     for child in _require_conn_nodes(issue, "subIssues"):
         _require_conn_nodes(child, "labels")
