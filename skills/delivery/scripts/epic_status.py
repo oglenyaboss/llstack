@@ -16,40 +16,149 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
-GRAPHQL_QUERY = """
-query($owner: String!, $repo: String!, $num: Int!) {
-  repository(owner: $owner, name: $repo) {
-    issue(number: $num) {
-      number title state url
-      labels(first: 10) { nodes { name } }
-      subIssues(first: 100) {
-        nodes {
-          number title state
-          labels(first: 10) { nodes { name } }
-          subIssuesSummary { total completed percentCompleted }
-          blockedBy(first: 20) { nodes { number state } }
-          subIssues(first: 30) {
-            nodes { number title state }
-          }
-        }
-      }
+NODE_FIELDS = """
+number title state
+repository { nameWithOwner }
+labels(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes { name }
+}
+subIssuesSummary { total completed percentCompleted }
+blockedBy(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes { number state repository { nameWithOwner } }
+}
+subIssues(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes { number title state repository { nameWithOwner } }
+}
+"""
+
+PR_FIELDS = """
+number title state isDraft headRefName baseRefName
+closingIssuesReferences(first: 100) {
+  pageInfo { hasNextPage endCursor }
+  nodes { number repository { nameWithOwner } }
+}
+commits(last: 1) {
+  nodes {
+    commit {
+      statusCheckRollup { state }
     }
-    pullRequests(first: 50, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title state isDraft headRefName baseRefName
-        closingIssuesReferences(first: 10) { nodes { number } }
-        commits(last: 1) {
-          nodes {
-            commit {
-              statusCheckRollup { state }
-            }
-          }
-        }
+  }
+}
+"""
+
+GRAPHQL_QUERY = f"""
+query($owner: String!, $repo: String!, $num: Int!) {{
+  viewer {{ login }}
+  repository(owner: $owner, name: $repo) {{
+    issue(number: $num) {{
+      id
+      number title state url
+      labels(first: 100) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ name }}
+      }}
+      subIssues(first: 100) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {NODE_FIELDS} }}
+      }}
+    }}
+    pullRequests(first: 100, states: OPEN, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ id {PR_FIELDS} }}
+    }}
+  }}
+}}
+"""
+
+SUB_ISSUES_QUERY = f"""
+query($owner: String!, $repo: String!, $num: Int!, $cursor: String!) {{
+  repository(owner: $owner, name: $repo) {{
+    issue(number: $num) {{
+      subIssues(first: 100, after: $cursor) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{ {NODE_FIELDS} }}
+      }}
+    }}
+  }}
+}}
+"""
+
+PULL_REQUESTS_QUERY = f"""
+query($owner: String!, $repo: String!, $cursor: String!) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequests(
+      first: 100
+      states: OPEN
+      orderBy: {{field: UPDATED_AT, direction: DESC}}
+      after: $cursor
+    ) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ id {PR_FIELDS} }}
+    }}
+  }}
+}}
+"""
+
+NODE_SUBISSUES_QUERY = """
+query($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on Issue {
+      subIssues(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number title state repository { nameWithOwner } }
       }
     }
   }
 }
 """
+
+NODE_BLOCKED_BY_QUERY = """
+query($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on Issue {
+      blockedBy(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number state repository { nameWithOwner } }
+      }
+    }
+  }
+}
+"""
+
+NODE_LABELS_QUERY = """
+query($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on Issue {
+      labels(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { name }
+      }
+    }
+  }
+}
+"""
+
+PR_CLOSING_QUERY = """
+query($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on PullRequest {
+      closingIssuesReferences(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number repository { nameWithOwner } }
+      }
+    }
+  }
+}
+"""
+
+_PROC_DIR = Path("/proc")
+_SESSION_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+PIN_COMMENT_MUTATION = (
+    "mutation($id: ID!) { pinIssueComment(input: { issueCommentId: $id }) { issueComment { id } } }"
+)
 
 TIMESTAMP_RE = re.compile(r"[ \t]*·[ \t]*\*обновлено [^*\n]+\*")
 ISSUE_NUMBER_RE = re.compile(r"(?:^|[-_/ #])(\d{1,6})(?:$|[-_/])")
@@ -99,6 +208,8 @@ class SyncResult:
     body: str
     issue_numbers: frozenset[int] = frozenset()
     workers: tuple[LiveWorker, ...] = ()
+    pinned: bool = False
+    comment_url: str = ""
 
 
 def _run_gh(args: list[str], *, input_text: str | None = None) -> str:
@@ -132,33 +243,144 @@ def _parse_json_object(raw: str, label: str) -> dict[str, Any]:
     return cast(dict[str, Any], payload)
 
 
+def _run_graphql(
+    query: str,
+    variables: Mapping[str, Any],
+    *,
+    int_vars: Collection[str] = (),
+) -> dict[str, Any]:
+    args = ["api", "graphql", "-f", f"query={query}"]
+    for key, value in variables.items():
+        flag = "-F" if key in int_vars else "-f"
+        args.extend([flag, f"{key}={value}"])
+    raw = _run_gh(args)
+    payload = _parse_json_object(raw, "GraphQL response")
+    errors = payload.get("errors")
+    if errors:
+        raise GitHubError(f"GraphQL error: {errors}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise GitHubError("missing GraphQL data")
+    return cast(dict[str, Any], data)
+
+
+def _page_info(connection: Mapping[str, Any]) -> Mapping[str, Any]:
+    info = connection.get("pageInfo")
+    return info if isinstance(info, Mapping) else {}
+
+
+def _has_next_page(connection: Mapping[str, Any]) -> bool:
+    return _page_info(connection).get("hasNextPage") is True
+
+
+def _end_cursor(connection: Mapping[str, Any]) -> str:
+    cursor = _page_info(connection).get("endCursor")
+    return str(cursor) if cursor else ""
+
+
+def _append_connection_page(connection: dict[str, Any], next_connection: Any) -> None:
+    if not isinstance(next_connection, dict):
+        raise GitHubError("incomplete GraphQL page")
+    nodes = next_connection.get("nodes")
+    if isinstance(nodes, list):
+        existing = connection.get("nodes")
+        if not isinstance(existing, list):
+            existing = []
+            connection["nodes"] = existing
+        existing.extend(nodes)
+    page_info = next_connection.get("pageInfo")
+    connection["pageInfo"] = page_info if isinstance(page_info, dict) else {"hasNextPage": False}
+
+
+def _paginate_repository(repository: dict[str, Any], owner: str, repo: str, num: int) -> None:
+    issue = repository.get("issue")
+    if not isinstance(issue, dict):
+        raise GitHubError(f"issue #{num} not found in {owner}/{repo}")
+    issue_dict = cast(dict[str, Any], issue)
+
+    sub_issues = issue_dict.get("subIssues")
+    if isinstance(sub_issues, dict):
+        while _has_next_page(sub_issues):
+            cursor = _end_cursor(sub_issues)
+            if not cursor:
+                raise GitHubError("incomplete GraphQL page")
+            data = _run_graphql(
+                SUB_ISSUES_QUERY,
+                {"owner": owner, "repo": repo, "num": num, "cursor": cursor},
+                int_vars=("num",),
+            )
+            next_repo = data.get("repository")
+            next_issue = next_repo.get("issue") if isinstance(next_repo, dict) else None
+            next_conn = next_issue.get("subIssues") if isinstance(next_issue, dict) else None
+            _append_connection_page(sub_issues, next_conn)
+
+        issue_id = str(issue_dict.get("id") or "")
+        _paginate_node_connection(issue_dict, "labels", NODE_LABELS_QUERY, issue_id)
+        for raw_child in sub_issues.get("nodes", []):
+            if not isinstance(raw_child, dict):
+                continue
+            child = cast(dict[str, Any], raw_child)
+            child_id = str(child.get("id") or "")
+            _paginate_node_connection(child, "subIssues", NODE_SUBISSUES_QUERY, child_id)
+            _paginate_node_connection(child, "blockedBy", NODE_BLOCKED_BY_QUERY, child_id)
+            _paginate_node_connection(child, "labels", NODE_LABELS_QUERY, child_id)
+
+    pull_requests = repository.get("pullRequests")
+    if isinstance(pull_requests, dict):
+        while _has_next_page(pull_requests):
+            cursor = _end_cursor(pull_requests)
+            if not cursor:
+                raise GitHubError("incomplete GraphQL page")
+            data = _run_graphql(
+                PULL_REQUESTS_QUERY,
+                {"owner": owner, "repo": repo, "cursor": cursor},
+            )
+            next_repo = data.get("repository")
+            next_conn = next_repo.get("pullRequests") if isinstance(next_repo, dict) else None
+            _append_connection_page(pull_requests, next_conn)
+        for raw_pr in pull_requests.get("nodes", []):
+            if not isinstance(raw_pr, dict):
+                continue
+            pr = cast(dict[str, Any], raw_pr)
+            pr_id = str(pr.get("id") or "")
+            _paginate_node_connection(pr, "closingIssuesReferences", PR_CLOSING_QUERY, pr_id)
+
+
+def _paginate_node_connection(node: dict[str, Any], field: str, query: str, node_id: str) -> None:
+    connection = node.get(field)
+    if not isinstance(connection, dict):
+        return
+    while _has_next_page(connection):
+        cursor = _end_cursor(connection)
+        if not cursor or not node_id:
+            raise GitHubError("incomplete GraphQL page")
+        data = _run_graphql(query, {"id": node_id, "cursor": cursor})
+        raw_node = data.get("node")
+        next_conn = raw_node.get(field) if isinstance(raw_node, dict) else None
+        _append_connection_page(connection, next_conn)
+
+
 class GitHubClient:
     def fetch_epic(self, owner: str, repo: str, num: int) -> dict[str, Any]:
-        raw = _run_gh(
-            [
-                "api",
-                "graphql",
-                "-f",
-                f"query={GRAPHQL_QUERY}",
-                "-f",
-                f"owner={owner}",
-                "-f",
-                f"repo={repo}",
-                "-F",
-                f"num={num}",
-            ]
+        data = _run_graphql(
+            GRAPHQL_QUERY,
+            {"owner": owner, "repo": repo, "num": num},
+            int_vars=("num",),
         )
-        payload = _parse_json_object(raw, "GraphQL response")
-        errors = payload.get("errors")
-        if errors:
-            raise GitHubError(f"GraphQL error: {errors}")
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise GitHubError("missing GraphQL data")
         repository = data.get("repository")
         if not isinstance(repository, dict):
             raise GitHubError("missing repository in GraphQL data")
-        return cast(dict[str, Any], repository)
+        repo_dict = cast(dict[str, Any], repository)
+        issue = repo_dict.get("issue")
+        if not isinstance(issue, dict):
+            raise GitHubError(f"issue #{num} not found in {owner}/{repo}")
+        if not isinstance(repo_dict.get("pullRequests"), dict):
+            raise GitHubError(f"missing pullRequests for {owner}/{repo}#{num}")
+        _paginate_repository(repo_dict, owner, repo, num)
+        viewer = data.get("viewer")
+        if isinstance(viewer, dict):
+            repo_dict["viewer"] = viewer
+        return repo_dict
 
     def list_comments(self, owner: str, repo: str, num: int) -> list[dict[str, Any]]:
         raw = _run_gh(["api", "--paginate", f"repos/{owner}/{repo}/issues/{num}/comments"])
@@ -191,6 +413,25 @@ class GitHubClient:
             input_text=json.dumps({"body": body}),
         )
         return _parse_json_object(raw, "comment response")
+
+    def pin_comment(self, node_id: str) -> bool:
+        payload = _parse_json_object(
+            _run_gh(
+                [
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={PIN_COMMENT_MUTATION}",
+                    "-f",
+                    f"id={node_id}",
+                ]
+            ),
+            "GraphQL response",
+        )
+        errors = payload.get("errors")
+        if errors:
+            raise GitHubError(f"GraphQL error: {errors}")
+        return True
 
     def resolve_repo(self) -> str:
         raw = _run_gh(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
@@ -229,6 +470,11 @@ def normalize_for_diff(markdown: str) -> str:
 def escape_mermaid_label(text: str) -> str:
     escaped = text.translate(MERMAID_TRANSLATION)
     return re.sub(r"\s+", " ", escaped).strip()
+
+
+def escape_md_cell(text: str) -> str:
+    collapsed = re.sub(r"[\r\n\t]+", " ", text)
+    return collapsed.replace("|", "\\|")
 
 
 def bar(done: int, total: int, width: int = 14) -> str:
@@ -316,10 +562,24 @@ def default_hd_cache() -> Path:
     return base / "herdr-delegate"
 
 
+def current_session_dir_name(env: Mapping[str, str] | None = None) -> str | None:
+    source = os.environ if env is None else env
+    hd_session = source.get("HD_SESSION", "")
+    if hd_session:
+        return f"s_{_SESSION_UNSAFE_RE.sub('_', hd_session)}"
+    terminal = source.get("HC_TERMINAL_ID", "")
+    if terminal:
+        return f"hc_{_SESSION_UNSAFE_RE.sub('_', terminal)}"
+    pane = source.get("HERDR_PANE_ID", "")
+    if pane:
+        return f"h1_{_SESSION_UNSAFE_RE.sub('_', pane)}"
+    return None
+
+
 def is_pid_alive(pid: int, expected_starttime: str | None) -> bool:
     if pid <= 0:
         return False
-    proc_stat = Path(f"/proc/{pid}/stat")
+    proc_stat = _PROC_DIR / str(pid) / "stat"
     if proc_stat.exists():
         try:
             content = proc_stat.read_text(encoding="utf-8")
@@ -335,16 +595,40 @@ def is_pid_alive(pid: int, expected_starttime: str | None) -> bool:
         if state in ("Z", "X"):
             return False
         return not (expected_starttime is not None and fields[19] != str(expected_starttime))
-    if Path("/proc").is_dir():
+    if _PROC_DIR.is_dir():
         return False
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        completed = subprocess.run(
+            ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
     except OSError:
+        if expected_starttime is not None:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+    if completed.returncode != 0:
         return False
+    line = completed.stdout.strip()
+    if not line:
+        return False
+    parts = line.split(None, 1)
+    if parts[0][:1] in ("Z", "X"):
+        return False
+    if expected_starttime is not None:
+        actual = " ".join(parts[1].split()) if len(parts) > 1 else ""
+        if actual != " ".join(expected_starttime.split()):
+            return False
     return True
 
 
@@ -399,6 +683,17 @@ def _read_sidecar(session_dir: Path, name: str, suffix: str) -> str | None:
     return text or None
 
 
+def _normalize_numeric_token(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    text = raw.strip().lstrip("#")
+    if not text:
+        return None
+    if text.isdigit():
+        return str(int(text))
+    return text
+
+
 def discover_live_workers(
     owner: str,
     repo: str,
@@ -406,6 +701,7 @@ def discover_live_workers(
     epic_issue_set: Collection[int] | None = None,
     *,
     hd_cache: Path | None = None,
+    session_filter: str | None = None,
     is_pid_alive_fn: Callable[[int, str | None], bool] | None = None,
     resolve_repo_fn: Callable[[str], str | None] | None = None,
     resolve_branch_fn: Callable[[str], str | None] | None = None,
@@ -420,9 +716,16 @@ def discover_live_workers(
     sessions_root = cache / "sessions"
     if not sessions_root.is_dir():
         return []
+    if session_filter is not None:
+        session_dir = sessions_root / session_filter
+        if not session_dir.is_dir():
+            return []
+        meta_paths = sorted(session_dir.glob("*.meta.json"))
+    else:
+        meta_paths = sorted(sessions_root.glob("*/*.meta.json"))
 
     workers: list[LiveWorker] = []
-    for meta_path in sorted(sessions_root.glob("*/*.meta.json")):
+    for meta_path in meta_paths:
         session_dir = meta_path.parent
         name = meta_path.name[: -len(".meta.json")]
         try:
@@ -433,7 +736,7 @@ def discover_live_workers(
             continue
         meta = cast(dict[str, Any], raw_meta)
         state = str(meta.get("state", ""))
-        if state not in ("working", "starting", "blocked_ui"):
+        if state not in ("working", "blocked_ui"):
             continue
 
         pi_pid = _positive_int(meta.get("pi_pid"))
@@ -448,7 +751,7 @@ def discover_live_workers(
             continue
 
         cwd_sidecar = _read_sidecar(session_dir, name, "cwd")
-        cwd = cwd_sidecar or str(meta.get("cwd") or "")
+        cwd = str(meta.get("cwd") or "") or cwd_sidecar or ""
         role = _read_sidecar(session_dir, name, "role") or str(meta.get("role") or "")
         epic_sidecar = _read_sidecar(session_dir, name, "epic")
         issue_sidecar = _read_sidecar(session_dir, name, "issue")
@@ -458,41 +761,38 @@ def discover_live_workers(
         explicit_issue_raw = (
             issue_sidecar if issue_sidecar is not None else _as_optional_str(meta.get("issue"))
         )
-        explicit_epic = (
-            explicit_epic_raw.strip().lstrip("#") if explicit_epic_raw is not None else None
-        )
-        explicit_issue = (
-            explicit_issue_raw.strip().lstrip("#") if explicit_issue_raw is not None else None
-        )
+        explicit_epic = _normalize_numeric_token(explicit_epic_raw)
+        explicit_issue = _normalize_numeric_token(explicit_issue_raw)
 
         if explicit_epic is not None and explicit_epic != epic_key:
             continue
 
         resolved_repo = repo_lookup(cwd) if cwd else None
         worker_repo = resolved_repo.lower() if resolved_repo else None
-        if worker_repo is not None and worker_repo != target_repo:
-            continue
-        if worker_repo is None and explicit_epic != epic_key:
+        if worker_repo is None or worker_repo != target_repo:
             continue
 
         linked_issue = ""
-        linked = False
-        if explicit_epic == epic_key:
-            linked = True
-            if explicit_issue and explicit_issue.isdigit():
-                linked_issue = explicit_issue
-        elif explicit_issue and explicit_issue.isdigit() and int(explicit_issue) in issue_set:
-            linked = True
-            linked_issue = explicit_issue
+        linked = explicit_epic == epic_key
+        if explicit_issue is not None:
+            if explicit_issue.isdigit() and int(explicit_issue) in issue_set:
+                linked = True
+                linked_issue = str(int(explicit_issue))
+            elif explicit_epic != epic_key:
+                linked = False
         else:
             branch = branch_lookup(cwd) if cwd else None
             basename = Path(cwd).name if cwd else ""
-            candidates = " ".join(part for part in (branch or "", basename) if part)
-            for match in ISSUE_NUMBER_RE.finditer(candidates):
-                number = int(match.group(1))
-                if number in issue_set:
-                    linked = True
-                    linked_issue = str(number)
+            for candidate in (branch or "", basename):
+                found = False
+                for match in ISSUE_NUMBER_RE.finditer(candidate):
+                    number = int(match.group(1))
+                    if number in issue_set:
+                        linked = True
+                        linked_issue = str(number)
+                        found = True
+                        break
+                if found:
                     break
         if not linked:
             continue
@@ -522,6 +822,19 @@ def _collect_issue_numbers(issue: Mapping[str, Any], epic_num: int) -> frozenset
     return frozenset(numbers)
 
 
+def _repo_name(raw: Mapping[str, Any], default_repo: str) -> str:
+    repository = raw.get("repository")
+    if isinstance(repository, Mapping):
+        name = repository.get("nameWithOwner")
+        if isinstance(name, str) and name.strip():
+            return name.strip().lower()
+    return default_repo
+
+
+def _display_ref(repo: str, num: int, local_repo: str) -> str:
+    return f"#{num}" if repo == local_repo else f"{repo}#{num}"
+
+
 def render_epic_markdown(
     owner: str,
     repo: str,
@@ -529,73 +842,104 @@ def render_epic_markdown(
     data: Mapping[str, Any],
     workers: Sequence[LiveWorker] = (),
 ) -> str:
+    local_repo = f"{owner}/{repo}".lower()
     issue = data["issue"]
     open_prs = data["pullRequests"]["nodes"]
 
-    nodes: dict[int, dict[str, Any]] = {}
-    order: list[int] = []
+    nodes: dict[tuple[str, int], dict[str, Any]] = {}
+    order: list[tuple[str, int]] = []
     for raw in issue["subIssues"]["nodes"]:
+        raw_repo = _repo_name(raw, local_repo)
+        num = int(raw["number"])
+        key = (raw_repo, num)
+        leaves = [
+            {
+                "repo": _repo_name(leaf, raw_repo),
+                "num": int(leaf["number"]),
+                "state": str(leaf["state"]),
+            }
+            for leaf in raw["subIssues"]["nodes"]
+        ]
+        blocked_by = [
+            {
+                "repo": _repo_name(blocker, raw_repo),
+                "num": int(blocker["number"]),
+                "state": str(blocker["state"]),
+            }
+            for blocker in raw["blockedBy"]["nodes"]
+        ]
         node: dict[str, Any] = {
-            "num": int(raw["number"]),
+            "key": key,
+            "repo": raw_repo,
+            "num": num,
             "title": str(raw["title"]),
-            "code": short_code(str(raw["title"]), int(raw["number"])),
+            "code": short_code(str(raw["title"]), num),
             "state": str(raw["state"]),
             "labels": [str(label["name"]) for label in raw["labels"]["nodes"]],
             "sub_done": int(raw["subIssuesSummary"]["completed"]),
             "sub_total": int(raw["subIssuesSummary"]["total"]),
-            "leaves": list(raw["subIssues"]["nodes"]),
-            "blocked_by": list(raw["blockedBy"]["nodes"]),
+            "leaves": leaves,
+            "blocked_by": blocked_by,
             "blocks": [],
+            "id": f"N{len(order) + 1}",
         }
-        nodes[node["num"]] = node
-        order.append(node["num"])
+        nodes[key] = node
+        order.append(key)
 
-    for nnum, node in nodes.items():
+    for key in order:
+        node = nodes[key]
         for blocker in node["blocked_by"]:
-            bnum = int(blocker["number"])
-            if bnum in nodes:
-                nodes[bnum]["blocks"].append(nnum)
+            bkey = (blocker["repo"], blocker["num"])
+            if bkey in nodes:
+                nodes[bkey]["blocks"].append(key)
 
-    leaf_to_parent: dict[int, int] = {}
-    for nnum, node in nodes.items():
-        leaf_to_parent[nnum] = nnum
+    leaf_to_parent: dict[tuple[str, int], tuple[str, int]] = {}
+    for key in order:
+        node = nodes[key]
+        leaf_to_parent[key] = key
         for leaf_node in node["leaves"]:
-            leaf_to_parent[int(leaf_node["number"])] = nnum
+            leaf_to_parent[(leaf_node["repo"], leaf_node["num"])] = key
 
-    prs_by_node: dict[int, list[dict[str, Any]]] = {}
+    prs_by_node: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for pr in open_prs:
-        targets = {int(ref["number"]) for ref in pr["closingIssuesReferences"]["nodes"]}
-        searchable = f"{pr.get('headRefName', '')} {pr.get('title', '')}"
-        for match in re.findall(r"(?:#|/)(\d{1,6})\b", searchable):
-            targets.add(int(match))
+        targets: set[tuple[str, int]] = set()
+        closing = pr.get("closingIssuesReferences", {}).get("nodes", [])
+        for ref in closing:
+            targets.add((_repo_name(ref, local_repo), int(ref["number"])))
+        head = str(pr.get("headRefName") or "")
+        for match in ISSUE_NUMBER_RE.finditer(head):
+            targets.add((local_repo, int(match.group(1))))
         for target in targets:
-            if target in leaf_to_parent:
-                prs_by_node.setdefault(leaf_to_parent[target], []).append(pr)
+            parent = leaf_to_parent.get(target)
+            if parent is not None:
+                prs_by_node.setdefault(parent, []).append(pr)
 
-    workers_by_node: dict[int, list[LiveWorker]] = {}
+    workers_by_node: dict[tuple[str, int], list[LiveWorker]] = {}
     for worker in workers:
         issue_num = _parse_optional_int(worker.issue)
-        if issue_num is not None and issue_num in leaf_to_parent:
-            workers_by_node.setdefault(leaf_to_parent[issue_num], []).append(worker)
+        if issue_num is not None:
+            parent = leaf_to_parent.get((local_repo, issue_num))
+            if parent is not None:
+                workers_by_node.setdefault(parent, []).append(worker)
 
-    wave_memo: dict[int, int] = {}
+    wave_memo: dict[tuple[str, int], int] = {}
 
-    def get_wave(nnum: int, seen: set[int]) -> int:
-        if nnum in wave_memo:
-            return wave_memo[nnum]
-        if nnum in seen:
+    def get_wave(key: tuple[str, int], seen: set[tuple[str, int]]) -> int:
+        if key in wave_memo:
+            return wave_memo[key]
+        if key in seen:
             return 0
-        seen.add(nnum)
+        seen.add(key)
         best = 0
-        for blocker in nodes[nnum]["blocked_by"]:
-            bnum = int(blocker["number"])
-            if bnum in nodes:
-                best = max(best, get_wave(bnum, seen) + 1)
-        wave_memo[nnum] = best
+        for blocker in nodes[key]["blocked_by"]:
+            bkey = (blocker["repo"], blocker["num"])
+            if bkey in nodes:
+                best = max(best, get_wave(bkey, seen) + 1)
+        wave_memo[key] = best
         return best
 
-    for nnum in order:
-        nodes[nnum]["wave"] = get_wave(nnum, set())
+    for key in order:
+        nodes[key]["wave"] = get_wave(key, set())
 
     top_total = len(nodes)
     top_done = sum(1 for node in nodes.values() if node["state"] == "CLOSED")
@@ -606,83 +950,103 @@ def render_epic_markdown(
         for node in nodes.values()
     )
     task_pct = round(100 * task_done / task_total) if task_total else 0
-    open_set = {nnum for nnum, node in nodes.items() if node["state"] == "OPEN"}
+    open_set = {key for key, node in nodes.items() if node["state"] == "OPEN"}
     common_pref = detect_common_prefix([str(node["title"]) for node in nodes.values()])
 
-    status_of: dict[int, str] = {}
+    status_of: dict[tuple[str, int], str] = {}
     anomalies: list[dict[str, Any]] = []
-    active_rows: list[tuple[int, dict[str, Any], str, str, str]] = []
-    for nnum in order:
-        node = nodes[nnum]
+    active_rows: list[tuple[int, int, dict[str, Any], str, str, str]] = []
+    for key in order:
+        node = nodes[key]
         if node["state"] == "CLOSED":
-            status_of[nnum] = "done"
+            status_of[key] = "done"
             continue
         open_internal = [
-            int(blocker["number"])
+            (blocker["repo"], blocker["num"])
             for blocker in node["blocked_by"]
-            if int(blocker["number"]) in open_set
+            if (blocker["repo"], blocker["num"]) in open_set
         ]
         open_external = [
-            int(blocker["number"])
+            (blocker["repo"], blocker["num"])
             for blocker in node["blocked_by"]
-            if int(blocker["number"]) not in nodes and blocker["state"] == "OPEN"
+            if (blocker["repo"], blocker["num"]) not in nodes and blocker["state"] == "OPEN"
         ]
         open_leaves = [leaf_node for leaf_node in node["leaves"] if leaf_node["state"] == "OPEN"]
-        linked_prs = prs_by_node.get(nnum, [])
-        linked_workers = workers_by_node.get(nnum, [])
+        linked_prs = prs_by_node.get(key, [])
+        linked_workers = workers_by_node.get(key, [])
 
         if node["sub_total"] > 0 and node["sub_done"] == node["sub_total"]:
-            status_of[nnum] = "ready_close"
             anomalies.append(node)
-            active_rows.append(
-                (
-                    99,
-                    node,
-                    "пора закрыть",
-                    f"`{node['sub_done']}/{node['sub_total']}` · **100%**",
-                    "все подзадачи закрыты, блок OPEN",
+            if open_internal or open_external:
+                status_of[key] = "blocked"
+            else:
+                status_of[key] = "ready_close"
+                active_rows.append(
+                    (
+                        0,
+                        100,
+                        node,
+                        "пора закрыть",
+                        f"`{node['sub_done']}/{node['sub_total']}` · **100%**",
+                        "все подзадачи закрыты, блок OPEN",
+                    )
                 )
-            )
             continue
         if open_internal or open_external:
-            status_of[nnum] = "blocked"
+            status_of[key] = "blocked"
             continue
 
         if linked_prs:
-            pr = linked_prs[0]
-            ci = None
-            commit_nodes = pr.get("commits", {}).get("nodes", [])
-            if commit_nodes:
-                rollup = commit_nodes[0].get("commit", {}).get("statusCheckRollup")
-                if rollup:
-                    ci = rollup.get("state")
-            if ci == "SUCCESS" and not pr.get("isDraft", False):
+            unique_prs = sorted(
+                {int(pr["number"]): pr for pr in linked_prs}.values(),
+                key=lambda item: int(item["number"]),
+            )
+            ci_entries: list[tuple[dict[str, Any], str | None]] = []
+            all_green = True
+            for pr in unique_prs:
+                ci = None
+                commit_nodes = pr.get("commits", {}).get("nodes", [])
+                if commit_nodes:
+                    rollup = commit_nodes[0].get("commit", {}).get("statusCheckRollup")
+                    if rollup:
+                        ci = rollup.get("state")
+                ci_entries.append((pr, ci))
+                if ci != "SUCCESS" or pr.get("isDraft", False):
+                    all_green = False
+            if all_green:
                 pct, stage = 90, "PR зелёный"
             else:
                 pct, stage = 75, "PR открыт"
-            status_of[nnum] = "in_progress"
+            status_of[key] = "in_progress"
             prog = f"**~{pct}%**"
-            note = f"PR #{pr['number']} ({ci or 'checks'})"
+            note_parts = []
+            for index, (pr, ci) in enumerate(ci_entries):
+                prefix = f"PR #{pr['number']}" if index == 0 else f"#{pr['number']}"
+                note_parts.append(f"{prefix} ({ci or 'checks'})")
+            note = ", ".join(note_parts)
+            active_rows.append((1, pct, node, stage, prog, note))
         elif linked_workers:
             worker = linked_workers[0]
-            pct = 50
-            status_of[nnum] = "in_progress"
+            status_of[key] = "in_progress"
             stage = "агент работает"
             tool = worker.last_tool or worker.tool or worker.state
-            prog = f"**~{pct}%**"
+            prog = "**в работе**"
             note = f"{worker.name} ({tool})"
+            active_rows.append((1, 0, node, stage, prog, note))
         elif node["sub_total"] > 0 and node["sub_done"] > 0:
             pct = round(100 * node["sub_done"] / node["sub_total"])
-            status_of[nnum] = "in_progress"
+            status_of[key] = "in_progress"
             stage = "в работе"
-            remaining = ", ".join(f"#{item['number']}" for item in open_leaves[:3])
+            remaining = ", ".join(
+                _display_ref(item["repo"], item["num"], local_repo) for item in open_leaves[:3]
+            )
             if len(open_leaves) > 3:
                 remaining += f" +{len(open_leaves) - 3}"
             prog = f"`{node['sub_done']}/{node['sub_total']}` · **{pct}%**"
             note = f"осталось: {remaining}"
+            active_rows.append((1, pct, node, stage, prog, note))
         elif "needs-info" in node["labels"] or "ready-for-human" in node["labels"]:
-            pct = 0
-            status_of[nnum] = "human"
+            status_of[key] = "human"
             stage = "ждёт человека"
             labels = ", ".join(
                 f"`{label}`"
@@ -691,28 +1055,39 @@ def render_epic_markdown(
             )
             prog = "**0%**"
             note = labels or "—"
+            active_rows.append((2, 0, node, stage, prog, note))
         else:
-            pct = 0
-            status_of[nnum] = "ready"
+            status_of[key] = "ready"
             stage = "можно брать"
             unblocks = [blocked for blocked in node["blocks"] if blocked in open_set]
             if unblocks:
-                names = ", ".join(f"#{blocked}" for blocked in unblocks[:3])
+                names = ", ".join(
+                    _display_ref(blocked[0], blocked[1], local_repo) for blocked in unblocks[:3]
+                )
                 if len(unblocks) > 3:
                     names += f" +{len(unblocks) - 3}"
                 note = f"разблокирует {names}"
             else:
                 note = "—"
             prog = f"`0/{node['sub_total']}` · **0%**" if node["sub_total"] else "**0%**"
-        active_rows.append((pct, node, stage, prog, note))
+            active_rows.append((3, 0, node, stage, prog, note))
 
-    active_rows.sort(key=lambda row: (-row[0], int(row[1]["wave"]), int(row[1]["num"])))
+    active_rows.sort(
+        key=lambda row: (
+            row[0],
+            -row[1],
+            int(row[2]["wave"]),
+            str(row[2]["repo"]),
+            int(row[2]["num"]),
+        )
+    )
     parent_all_done = top_total > 0 and top_done == top_total and str(issue["state"]) == "OPEN"
 
     now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %z")
+    marker = f"<!-- llstack-status:v1 repo={owner.lower()}/{repo.lower()} epic={epic_num} -->"
 
     lines = [
-        f"<!-- llstack-status:v1 repo={owner}/{repo} epic={epic_num} -->",
+        marker,
         f"### Статус эпика #{epic_num} — {issue['title']}",
         "",
     ]
@@ -738,7 +1113,9 @@ def render_epic_markdown(
             )
         for anomaly in anomalies:
             blocks = ", ".join(
-                f"#{blocked}" for blocked in anomaly["blocks"] if blocked in open_set
+                _display_ref(blocked[0], blocked[1], local_repo)
+                for blocked in anomaly["blocks"]
+                if blocked in open_set
             )
             extra = f" (держит {blocks})" if blocks else ""
             lines.append(
@@ -747,24 +1124,24 @@ def render_epic_markdown(
             )
         lines.append("")
 
-    internal_edges: list[tuple[int, int]] = []
-    for nnum in order:
-        for blocker in nodes[nnum]["blocked_by"]:
-            bnum = int(blocker["number"])
-            if bnum in nodes:
-                internal_edges.append((bnum, nnum))
-    ext_by_target: dict[int, list[int]] = {}
-    for nnum in order:
-        node = nodes[nnum]
+    internal_edges: list[tuple[tuple[str, int], tuple[str, int]]] = []
+    for key in order:
+        for blocker in nodes[key]["blocked_by"]:
+            bkey = (blocker["repo"], blocker["num"])
+            if bkey in nodes:
+                internal_edges.append((bkey, key))
+    ext_by_target: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    for key in order:
+        node = nodes[key]
         if node["state"] != "OPEN":
             continue
         exts = [
-            int(blocker["number"])
+            (blocker["repo"], blocker["num"])
             for blocker in node["blocked_by"]
-            if int(blocker["number"]) not in nodes and blocker["state"] == "OPEN"
+            if (blocker["repo"], blocker["num"]) not in nodes and blocker["state"] == "OPEN"
         ]
         if exts:
-            ext_by_target[nnum] = exts
+            ext_by_target[key] = exts
     edge_count = len(internal_edges) + len(ext_by_target)
 
     if edge_count > 0:
@@ -789,30 +1166,35 @@ def render_epic_markdown(
         )
         lines.append("")
 
-        for nnum in order:
-            node = nodes[nnum]
+        for key in order:
+            node = nodes[key]
+            display = _display_ref(node["repo"], node["num"], local_repo)
             if node["state"] == "CLOSED" and compact_done:
                 label = f"✓ {escape_mermaid_label(str(node['code']))}"
             elif node["state"] == "CLOSED":
                 short = escape_mermaid_label(clean_short(str(node["title"]), 24, common_pref))
-                label = f"✓ #{nnum}<br/>{short}"
+                label = f"✓ {display}<br/>{short}"
             else:
                 progress = f" · {node['sub_done']}/{node['sub_total']}" if node["sub_total"] else ""
                 short = escape_mermaid_label(clean_short(str(node["title"]), 24, common_pref))
-                label = f"#{nnum}{progress}<br/>{short}"
-            lines.append(f'  N{nnum}["{label}"]')
+                label = f"{display}{progress}<br/>{short}"
+            lines.append(f'  {node["id"]}["{label}"]')
 
-        for tnum, exts in ext_by_target.items():
+        ext_ids: dict[tuple[str, int], str] = {}
+        for index, target in enumerate(ext_by_target):
+            ext_id = f"EXT{index + 1}"
+            ext_ids[target] = ext_id
+            exts = ext_by_target[target]
             blocker_word = ru_plural(
                 len(exts), "внешн. блокер", "внешн. блокера", "внешн. блокеров"
             )
-            lines.append(f'  EXT{tnum}["{len(exts)} {blocker_word}"]')
+            lines.append(f'  {ext_id}["{len(exts)} {blocker_word}"]')
 
         lines.append("")
-        for bnum, nnum in internal_edges:
-            lines.append(f"  N{bnum} --> N{nnum}")
-        for tnum in ext_by_target:
-            lines.append(f"  EXT{tnum} -.-> N{tnum}")
+        for bkey, key in internal_edges:
+            lines.append(f"  {nodes[bkey]['id']} --> {nodes[key]['id']}")
+        for target in ext_by_target:
+            lines.append(f"  {ext_ids[target]} -.-> {nodes[target]['id']}")
 
         lines.append("")
         for status_key, class_name in (
@@ -823,11 +1205,11 @@ def render_epic_markdown(
             ("human", "human"),
             ("blocked", "blocked"),
         ):
-            ids = [f"N{nnum}" for nnum in order if status_of[nnum] == status_key]
+            ids = [nodes[key]["id"] for key in order if status_of[key] == status_key]
             if ids:
                 lines.append(f"  class {','.join(ids)} {class_name}")
         if ext_by_target:
-            lines.append(f"  class {','.join(f'EXT{target}' for target in ext_by_target)} ext")
+            lines.append(f"  class {','.join(ext_ids.values())} ext")
         lines.append("```")
         lines.append(
             "<sub>🟢 закрыта · 💚 100% подзадач готово · 🟠 в работе · 🔵 можно брать · "
@@ -835,15 +1217,33 @@ def render_epic_markdown(
         )
         lines.append("")
 
+    def render_active_row(row: tuple[int, int, dict[str, Any], str, str, str]) -> str:
+        _, _, node, stage, prog, note = row
+        short = escape_md_cell(clean_short(str(node["title"]), 42, common_pref))
+        display = escape_md_cell(_display_ref(node["repo"], node["num"], local_repo))
+        return (
+            f"| {display} — {short} | `{escape_md_cell(stage)}` | "
+            f"{escape_md_cell(prog)} | {escape_md_cell(note)} |"
+        )
+
     if active_rows:
         lines.append("#### Активный фронт (свободно или в работе)")
         lines.append("| Задача | Стадия | Готово | Детали |")
         lines.append("|---|---|---|---|")
-        for _, node, stage, prog, note in active_rows[:12]:
-            short = clean_short(str(node["title"]), 42, common_pref)
-            lines.append(f"| #{node['num']} — {short} | `{stage}` | {prog} | {note} |")
+        for row in active_rows[:12]:
+            lines.append(render_active_row(row))
         if len(active_rows) > 12:
-            lines.append(f"| _…и ещё {len(active_rows) - 12} свободных задач_ | | | |")
+            hidden = active_rows[12:]
+            lines.append("")
+            lines.append("<details>")
+            lines.append(f"<summary>Ещё {len(hidden)} задач активного фронта</summary>")
+            lines.append("")
+            lines.append("| Задача | Стадия | Готово | Детали |")
+            lines.append("|---|---|---|---|")
+            for row in hidden:
+                lines.append(render_active_row(row))
+            lines.append("")
+            lines.append("</details>")
         lines.append("")
 
     if workers:
@@ -854,12 +1254,15 @@ def render_epic_markdown(
             task = f"#{worker.issue.lstrip('#')}" if worker.issue.strip() else "—"
             agent = f"{worker.name} ({worker.role})" if worker.role else worker.name
             action = worker.last_tool or worker.tool or "—"
-            lines.append(f"| {agent} | {task} | `{worker.state}` | `{action}` |")
+            lines.append(
+                f"| {escape_md_cell(agent)} | {escape_md_cell(task)} | "
+                f"`{escape_md_cell(worker.state)}` | `{escape_md_cell(action)}` |"
+            )
         lines.append("")
 
     waves: dict[int, list[dict[str, Any]]] = {}
-    for nnum in order:
-        waves.setdefault(int(nodes[nnum]["wave"]), []).append(nodes[nnum])
+    for key in order:
+        waves.setdefault(int(nodes[key]["wave"]), []).append(nodes[key])
 
     if len(waves) > 1:
         wave_word = ru_plural(len(waves), "волна", "волны", "волн")
@@ -877,12 +1280,14 @@ def render_epic_markdown(
             wave_total = len(wave_nodes)
             wave_pct = round(100 * wave_done / wave_total) if wave_total else 0
             mark = "✅" if wave_done == wave_total else "🔄"
-            nums = ", ".join(f"#{item['num']}" for item in wave_nodes[:6])
+            nums = ", ".join(
+                _display_ref(item["repo"], item["num"], local_repo) for item in wave_nodes[:6]
+            )
             if len(wave_nodes) > 6:
                 nums += f" +{len(wave_nodes) - 6}"
             lines.append(
-                f"| {mark} **Волна {wave}** | `{wave_done}/{wave_total}` ({nums}) | "
-                f"`{bar(wave_done, wave_total, 8)}` {wave_pct}% |"
+                f"| {mark} **Волна {wave}** | `{wave_done}/{wave_total}` "
+                f"({escape_md_cell(nums)}) | `{bar(wave_done, wave_total, 8)}` {wave_pct}% |"
             )
         lines.append("")
         lines.append("</details>")
@@ -902,13 +1307,54 @@ def _comment_id(comment: Mapping[str, Any]) -> int:
         return 0
 
 
+def _validate_epic_data(data: Mapping[str, Any], owner: str, repo: str, epic_num: int) -> None:
+    if not isinstance(data.get("issue"), dict):
+        raise GitHubError(f"issue #{epic_num} not found in {owner}/{repo}")
+    if not isinstance(data.get("pullRequests"), dict):
+        raise GitHubError(f"missing pullRequests for {owner}/{repo}#{epic_num}")
+
+
+def _check_page_info(value: Any) -> None:
+    if isinstance(value, Mapping):
+        page_info = value.get("pageInfo")
+        if isinstance(page_info, Mapping) and page_info.get("hasNextPage") is True:
+            raise GitHubError("incomplete GraphQL page")
+        for item in value.values():
+            _check_page_info(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_page_info(item)
+
+
 def _find_status_comment(
-    comments: Sequence[Mapping[str, Any]], marker: str
+    comments: Sequence[Mapping[str, Any]],
+    marker: str,
+    *,
+    trusted_author: str | None = None,
 ) -> dict[str, Any] | None:
+    matches: list[dict[str, Any]] = []
     for comment in comments:
-        if marker in str(comment.get("body") or ""):
-            return dict(comment)
-    return None
+        body = str(comment.get("body") or "")
+        first_line = ""
+        for line in body.splitlines():
+            if line.strip():
+                first_line = line
+                break
+        if not first_line or first_line.strip().lower() != marker.lower():
+            continue
+        if trusted_author is not None:
+            user = comment.get("user")
+            login = user.get("login") if isinstance(user, Mapping) else None
+            if (
+                isinstance(login, str)
+                and login.strip()
+                and login.strip().lower() != trusted_author.lower()
+            ):
+                continue
+        matches.append(dict(comment))
+    if len(matches) > 1:
+        raise GitHubError("multiple status comments match marker; refusing to overwrite")
+    return matches[0] if matches else None
 
 
 def sync_epic(
@@ -918,11 +1364,14 @@ def sync_epic(
     *,
     client: GitHubClient | None = None,
     hd_cache: Path | None = None,
+    lock_dir: Path | None = None,
     discover_workers: Callable[[frozenset[int]], list[LiveWorker]] | None = None,
     dry_run: bool = False,
 ) -> SyncResult:
     gh = client if client is not None else GitHubClient()
     data = gh.fetch_epic(owner, repo, epic_num)
+    _validate_epic_data(data, owner, repo, epic_num)
+    _check_page_info(data)
     issue = data["issue"]
     issue_numbers = _collect_issue_numbers(issue, epic_num)
     if discover_workers is not None:
@@ -932,18 +1381,53 @@ def sync_epic(
     body = render_epic_markdown(owner, repo, epic_num, data, workers)
     if dry_run:
         return SyncResult("dry-run", 0, body, issue_numbers, tuple(workers))
-    marker = f"<!-- llstack-status:v1 repo={owner}/{repo} epic={epic_num} -->"
-    comments = gh.list_comments(owner, repo, epic_num)
-    existing = _find_status_comment(comments, marker)
-    if existing is None:
-        created = gh.create_comment(owner, repo, epic_num, body)
-        return SyncResult("created", _comment_id(created), body, issue_numbers, tuple(workers))
-    comment_id = _comment_id(existing)
-    existing_body = str(existing.get("body") or "")
-    if normalize_for_diff(existing_body) == normalize_for_diff(body):
-        return SyncResult("noop", comment_id, body, issue_numbers, tuple(workers))
-    gh.update_comment(owner, repo, comment_id, body)
-    return SyncResult("updated", comment_id, body, issue_numbers, tuple(workers))
+    marker = f"<!-- llstack-status:v1 repo={owner.lower()}/{repo.lower()} epic={epic_num} -->"
+    viewer = data.get("viewer")
+    trusted_author: str | None = None
+    if isinstance(viewer, Mapping):
+        login = viewer.get("login")
+        if isinstance(login, str) and login.strip():
+            trusted_author = login.strip()
+    cache = hd_cache if hd_cache is not None else default_hd_cache()
+    locks = lock_dir if lock_dir is not None else cache / "epic-status-locks"
+    slug = f"{owner.lower()}-{repo.lower()}-epic-{epic_num}"
+    lock_path = locks / f"{slug}.sync.lock"
+    fd = _acquire_blocking_lock(lock_path)
+    try:
+        comments = gh.list_comments(owner, repo, epic_num)
+        existing = _find_status_comment(comments, marker, trusted_author=trusted_author)
+        if existing is None:
+            created = gh.create_comment(owner, repo, epic_num, body)
+            comment_url = str(created.get("html_url") or "")
+            node_id = created.get("node_id")
+            pinned = False
+            if isinstance(node_id, str) and node_id:
+                try:
+                    pinned = gh.pin_comment(node_id)
+                except GitHubError as error:
+                    print(
+                        "epic_status: warning: created status comment "
+                        f"({comment_url}) but could not pin it: {error}",
+                        file=sys.stderr,
+                    )
+                    pinned = False
+            return SyncResult(
+                "created",
+                _comment_id(created),
+                body,
+                issue_numbers,
+                tuple(workers),
+                pinned=pinned,
+                comment_url=comment_url,
+            )
+        comment_id = _comment_id(existing)
+        existing_body = str(existing.get("body") or "")
+        if normalize_for_diff(existing_body) == normalize_for_diff(body):
+            return SyncResult("noop", comment_id, body, issue_numbers, tuple(workers))
+        gh.update_comment(owner, repo, comment_id, body)
+        return SyncResult("updated", comment_id, body, issue_numbers, tuple(workers))
+    finally:
+        _release_lock(fd)
 
 
 def _acquire_lock(lock_path: Path) -> int | None:
@@ -955,6 +1439,19 @@ def _acquire_lock(lock_path: Path) -> int | None:
         os.close(fd)
         if error.errno in (errno.EACCES, errno.EAGAIN):
             return None
+        raise
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode("ascii"))
+    return fd
+
+
+def _acquire_blocking_lock(lock_path: Path) -> int:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        os.close(fd)
         raise
     os.ftruncate(fd, 0)
     os.write(fd, str(os.getpid()).encode("ascii"))
@@ -984,8 +1481,8 @@ def watch_epic(
 ) -> int:
     cache = hd_cache if hd_cache is not None else default_hd_cache()
     locks = lock_dir if lock_dir is not None else cache / "epic-status-locks"
-    slug = f"{owner}/{repo}".replace("/", "-")
-    lock_path = locks / f"{slug}-epic-{epic_num}.lock"
+    slug = f"{owner.lower()}-{repo.lower()}-epic-{epic_num}"
+    lock_path = locks / f"{slug}.lock"
     fd = _acquire_lock(lock_path)
     if fd is None:
         print(
@@ -1001,6 +1498,20 @@ def watch_epic(
                 return list(workers_fn())
             return discover_live_workers(owner, repo, epic_num, issue_numbers, hd_cache=cache)
 
+        def discover_for_watch(
+            result: SyncResult | None, issue_numbers: frozenset[int]
+        ) -> list[LiveWorker]:
+            if workers_fn is not None:
+                return list(result.workers) if result is not None else list(workers_fn())
+            return discover_live_workers(
+                owner,
+                repo,
+                epic_num,
+                issue_numbers,
+                hd_cache=cache,
+                session_filter=current_session_dir_name(),
+            )
+
         def run_sync() -> SyncResult:
             return sync_epic(
                 owner,
@@ -1008,6 +1519,7 @@ def watch_epic(
                 epic_num,
                 client=gh,
                 hd_cache=cache,
+                lock_dir=locks,
                 discover_workers=discover,
             )
 
@@ -1029,7 +1541,7 @@ def watch_epic(
             last_issue_numbers = result.issue_numbers
         if once:
             return 0
-        workers = list(result.workers) if result is not None else discover(last_issue_numbers)
+        workers = discover_for_watch(result, last_issue_numbers)
         while workers:
             sleep_fn(float(interval))
             try:
@@ -1044,10 +1556,10 @@ def watch_epic(
                     print(f"epic_status: {error}", file=sys.stderr)
                     return 1
                 print(f"epic_status: warning: {error}", file=sys.stderr)
-                workers = discover(last_issue_numbers)
+                workers = discover_for_watch(None, last_issue_numbers)
                 continue
             last_issue_numbers = result.issue_numbers
-            workers = list(result.workers)
+            workers = discover_for_watch(result, last_issue_numbers)
         return 0
     finally:
         _release_lock(fd)
