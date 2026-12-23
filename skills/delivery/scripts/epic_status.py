@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 NODE_FIELDS = """
-number title state
+id number title state
 repository { nameWithOwner }
 labels(first: 100) {
   pageInfo { hasNextPage endCursor }
@@ -159,6 +159,13 @@ _SESSION_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 PIN_COMMENT_MUTATION = (
     "mutation($id: ID!) { pinIssueComment(input: { issueCommentId: $id }) { issueComment { id } } }"
 )
+IS_PINNED_QUERY = """
+query($id: ID!) {
+  node(id: $id) {
+    ... on IssueComment { isPinned }
+  }
+}
+"""
 
 TIMESTAMP_RE = re.compile(r"[ \t]*·[ \t]*\*обновлено [^*\n]+\*")
 ISSUE_NUMBER_RE = re.compile(r"(?:^|[-_/ #])(\d{1,6})(?:$|[-_/])")
@@ -199,6 +206,8 @@ class LiveWorker:
     role: str = ""
     issue: str = ""
     epic: str = ""
+    session: str = ""
+    started_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -282,14 +291,17 @@ def _append_connection_page(connection: dict[str, Any], next_connection: Any) ->
     if not isinstance(next_connection, dict):
         raise GitHubError("incomplete GraphQL page")
     nodes = next_connection.get("nodes")
-    if isinstance(nodes, list):
-        existing = connection.get("nodes")
-        if not isinstance(existing, list):
-            existing = []
-            connection["nodes"] = existing
-        existing.extend(nodes)
     page_info = next_connection.get("pageInfo")
-    connection["pageInfo"] = page_info if isinstance(page_info, dict) else {"hasNextPage": False}
+    if not isinstance(nodes, list) or not isinstance(page_info, dict):
+        raise GitHubError("incomplete GraphQL page")
+    if any(item is None for item in nodes):
+        raise GitHubError("incomplete GraphQL page")
+    existing = connection.get("nodes")
+    if not isinstance(existing, list):
+        existing = []
+        connection["nodes"] = existing
+    existing.extend(nodes)
+    connection["pageInfo"] = page_info
 
 
 def _paginate_repository(repository: dict[str, Any], owner: str, repo: str, num: int) -> None:
@@ -380,6 +392,7 @@ class GitHubClient:
         viewer = data.get("viewer")
         if isinstance(viewer, dict):
             repo_dict["viewer"] = viewer
+        _validate_epic_data(repo_dict, owner, repo, num)
         return repo_dict
 
     def list_comments(self, owner: str, repo: str, num: int) -> list[dict[str, Any]]:
@@ -432,6 +445,31 @@ class GitHubClient:
         if errors:
             raise GitHubError(f"GraphQL error: {errors}")
         return True
+
+    def is_comment_pinned(self, node_id: str) -> bool | None:
+        payload = _parse_json_object(
+            _run_gh(
+                [
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={IS_PINNED_QUERY}",
+                    "-f",
+                    f"id={node_id}",
+                ]
+            ),
+            "GraphQL response",
+        )
+        if payload.get("errors"):
+            return None
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            return None
+        node = data.get("node")
+        if not isinstance(node, Mapping):
+            return None
+        value = node.get("isPinned")
+        return value if isinstance(value, bool) else None
 
     def resolve_repo(self) -> str:
         raw = _run_gh(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
@@ -753,6 +791,12 @@ def discover_live_workers(
         cwd_sidecar = _read_sidecar(session_dir, name, "cwd")
         cwd = str(meta.get("cwd") or "") or cwd_sidecar or ""
         role = _read_sidecar(session_dir, name, "role") or str(meta.get("role") or "")
+        turn_start_raw = _read_sidecar(session_dir, name, "turn-start")
+        started_at: int | None = None
+        if turn_start_raw is not None:
+            parsed_start = _parse_optional_int(turn_start_raw)
+            if parsed_start is not None and parsed_start > 0:
+                started_at = parsed_start
         epic_sidecar = _read_sidecar(session_dir, name, "epic")
         issue_sidecar = _read_sidecar(session_dir, name, "issue")
         explicit_epic_raw = (
@@ -807,18 +851,65 @@ def discover_live_workers(
                 role=role,
                 issue=linked_issue,
                 epic=explicit_epic or "",
+                session=session_dir.name,
+                started_at=started_at,
             )
         )
     return workers
 
 
-def _collect_issue_numbers(issue: Mapping[str, Any], epic_num: int) -> frozenset[int]:
+def _require_conn_nodes(
+    parent: Mapping[str, Any], field: str, *, required: bool = True
+) -> list[dict[str, Any]]:
+    if field not in parent:
+        return []
+    connection = parent[field]
+    if connection is None:
+        raise GitHubError(f"incomplete GraphQL payload: {field} is null")
+    if not isinstance(connection, Mapping):
+        raise GitHubError(f"incomplete GraphQL payload: {field} is invalid")
+    if "nodes" not in connection:
+        if not required:
+            return []
+        raise GitHubError(f"incomplete GraphQL payload: {field} is null")
+    nodes = connection["nodes"]
+    if nodes is None:
+        raise GitHubError(f"incomplete GraphQL payload: {field} is null")
+    if not isinstance(nodes, list):
+        raise GitHubError(f"incomplete GraphQL payload: {field} is invalid")
+    result: list[dict[str, Any]] = []
+    for item in nodes:
+        if item is None:
+            raise GitHubError(f"incomplete GraphQL payload: {field} is null")
+        if not isinstance(item, Mapping):
+            raise GitHubError(f"incomplete GraphQL payload: {field} is invalid")
+        result.append(dict(item))
+    return result
+
+
+def _require_summary(parent: Mapping[str, Any], field: str) -> Mapping[str, Any]:
+    if field not in parent:
+        return {"total": 0, "completed": 0, "percentCompleted": 0}
+    summary = parent[field]
+    if summary is None:
+        raise GitHubError(f"incomplete GraphQL payload: {field} is null")
+    if not isinstance(summary, Mapping):
+        raise GitHubError(f"incomplete GraphQL payload: {field} is invalid")
+    return summary
+
+
+def _collect_issue_numbers(
+    issue: Mapping[str, Any], epic_num: int, target_repo: str
+) -> frozenset[int]:
     numbers = {epic_num}
-    for raw in issue.get("subIssues", {}).get("nodes", []):
-        number = int(raw["number"])
-        numbers.add(number)
-        for leaf in raw.get("subIssues", {}).get("nodes", []):
-            numbers.add(int(leaf["number"]))
+    for raw in _require_conn_nodes(issue, "subIssues"):
+        raw_repo = _repo_name(raw, target_repo)
+        if raw_repo == target_repo:
+            numbers.add(int(raw["number"]))
+        for leaf in _require_conn_nodes(raw, "subIssues", required=False):
+            leaf_repo = _repo_name(leaf, raw_repo)
+            if leaf_repo == target_repo:
+                numbers.add(int(leaf["number"]))
     return frozenset(numbers)
 
 
@@ -848,7 +939,7 @@ def render_epic_markdown(
 
     nodes: dict[tuple[str, int], dict[str, Any]] = {}
     order: list[tuple[str, int]] = []
-    for raw in issue["subIssues"]["nodes"]:
+    for raw in _require_conn_nodes(issue, "subIssues"):
         raw_repo = _repo_name(raw, local_repo)
         num = int(raw["number"])
         key = (raw_repo, num)
@@ -858,7 +949,7 @@ def render_epic_markdown(
                 "num": int(leaf["number"]),
                 "state": str(leaf["state"]),
             }
-            for leaf in raw["subIssues"]["nodes"]
+            for leaf in _require_conn_nodes(raw, "subIssues", required=False)
         ]
         blocked_by = [
             {
@@ -866,8 +957,9 @@ def render_epic_markdown(
                 "num": int(blocker["number"]),
                 "state": str(blocker["state"]),
             }
-            for blocker in raw["blockedBy"]["nodes"]
+            for blocker in _require_conn_nodes(raw, "blockedBy")
         ]
+        summary = _require_summary(raw, "subIssuesSummary")
         node: dict[str, Any] = {
             "key": key,
             "repo": raw_repo,
@@ -875,9 +967,9 @@ def render_epic_markdown(
             "title": str(raw["title"]),
             "code": short_code(str(raw["title"]), num),
             "state": str(raw["state"]),
-            "labels": [str(label["name"]) for label in raw["labels"]["nodes"]],
-            "sub_done": int(raw["subIssuesSummary"]["completed"]),
-            "sub_total": int(raw["subIssuesSummary"]["total"]),
+            "labels": [str(label["name"]) for label in _require_conn_nodes(raw, "labels")],
+            "sub_done": int(summary["completed"]),
+            "sub_total": int(summary["total"]),
             "leaves": leaves,
             "blocked_by": blocked_by,
             "blocks": [],
@@ -903,12 +995,14 @@ def render_epic_markdown(
     prs_by_node: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for pr in open_prs:
         targets: set[tuple[str, int]] = set()
-        closing = pr.get("closingIssuesReferences", {}).get("nodes", [])
-        for ref in closing:
-            targets.add((_repo_name(ref, local_repo), int(ref["number"])))
-        head = str(pr.get("headRefName") or "")
-        for match in ISSUE_NUMBER_RE.finditer(head):
-            targets.add((local_repo, int(match.group(1))))
+        closing = _require_conn_nodes(pr, "closingIssuesReferences", required=False)
+        if closing:
+            for ref in closing:
+                targets.add((_repo_name(ref, local_repo), int(ref["number"])))
+        else:
+            head = str(pr.get("headRefName") or "")
+            for match in ISSUE_NUMBER_RE.finditer(head):
+                targets.add((local_repo, int(match.group(1))))
         for target in targets:
             parent = leaf_to_parent.get(target)
             if parent is not None:
@@ -1005,10 +1099,15 @@ def render_epic_markdown(
             all_green = True
             for pr in unique_prs:
                 ci = None
-                commit_nodes = pr.get("commits", {}).get("nodes", [])
+                commit_nodes = _require_conn_nodes(pr, "commits", required=False)
                 if commit_nodes:
-                    rollup = commit_nodes[0].get("commit", {}).get("statusCheckRollup")
-                    if rollup:
+                    commit_entry = commit_nodes[0].get("commit")
+                    if commit_entry is None:
+                        raise GitHubError("incomplete GraphQL payload: commit is null")
+                    if not isinstance(commit_entry, Mapping):
+                        raise GitHubError("incomplete GraphQL payload: commit is invalid")
+                    rollup = commit_entry.get("statusCheckRollup")
+                    if isinstance(rollup, Mapping):
                         ci = rollup.get("state")
                 ci_entries.append((pr, ci))
                 if ci != "SUCCESS" or pr.get("isDraft", False):
@@ -1031,6 +1130,9 @@ def render_epic_markdown(
             stage = "агент работает"
             tool = worker.last_tool or worker.tool or worker.state
             prog = "**в работе**"
+            if worker.started_at is not None:
+                started = datetime.fromtimestamp(worker.started_at).astimezone().strftime("%H:%M")
+                prog = f"**в работе** (с {started})"
             note = f"{worker.name} ({tool})"
             active_rows.append((1, 0, node, stage, prog, note))
         elif node["sub_total"] > 0 and node["sub_done"] > 0:
@@ -1118,8 +1220,9 @@ def render_epic_markdown(
                 if blocked in open_set
             )
             extra = f" (держит {blocks})" if blocks else ""
+            anomaly_ref = _display_ref(anomaly["repo"], anomaly["num"], local_repo)
             lines.append(
-                f"> **#{anomaly['num']}** — все `{anomaly['sub_done']}/{anomaly['sub_total']}` "
+                f"> **{anomaly_ref}** — все `{anomaly['sub_done']}/{anomaly['sub_total']}` "
                 f"подзадач закрыты, но блок ещё `OPEN`{extra}."
             )
         lines.append("")
@@ -1254,9 +1357,13 @@ def render_epic_markdown(
             task = f"#{worker.issue.lstrip('#')}" if worker.issue.strip() else "—"
             agent = f"{worker.name} ({worker.role})" if worker.role else worker.name
             action = worker.last_tool or worker.tool or "—"
+            status_text = worker.state
+            if worker.started_at is not None:
+                started = datetime.fromtimestamp(worker.started_at).astimezone().strftime("%H:%M")
+                status_text = f"{worker.state} (с {started})"
             lines.append(
                 f"| {escape_md_cell(agent)} | {escape_md_cell(task)} | "
-                f"`{escape_md_cell(worker.state)}` | `{escape_md_cell(action)}` |"
+                f"`{escape_md_cell(status_text)}` | `{escape_md_cell(action)}` |"
             )
         lines.append("")
 
@@ -1308,10 +1415,27 @@ def _comment_id(comment: Mapping[str, Any]) -> int:
 
 
 def _validate_epic_data(data: Mapping[str, Any], owner: str, repo: str, epic_num: int) -> None:
-    if not isinstance(data.get("issue"), dict):
+    issue = data.get("issue")
+    if not isinstance(issue, Mapping):
         raise GitHubError(f"issue #{epic_num} not found in {owner}/{repo}")
-    if not isinstance(data.get("pullRequests"), dict):
+    if not isinstance(data.get("pullRequests"), Mapping):
         raise GitHubError(f"missing pullRequests for {owner}/{repo}#{epic_num}")
+    _require_conn_nodes(issue, "labels")
+    for child in _require_conn_nodes(issue, "subIssues"):
+        _require_conn_nodes(child, "labels")
+        _require_conn_nodes(child, "blockedBy")
+        _require_summary(child, "subIssuesSummary")
+        for leaf in _require_conn_nodes(child, "subIssues", required=False):
+            _require_conn_nodes(leaf, "subIssues", required=False)
+    for pr in _require_conn_nodes(data, "pullRequests"):
+        _require_conn_nodes(pr, "closingIssuesReferences", required=False)
+        for entry in _require_conn_nodes(pr, "commits", required=False):
+            if "commit" in entry:
+                commit = entry.get("commit")
+                if commit is None:
+                    raise GitHubError("incomplete GraphQL payload: commit is null")
+                if not isinstance(commit, Mapping):
+                    raise GitHubError("incomplete GraphQL payload: commit is invalid")
 
 
 def _check_page_info(value: Any) -> None:
@@ -1342,19 +1466,24 @@ def _find_status_comment(
                 break
         if not first_line or first_line.strip().lower() != marker.lower():
             continue
-        if trusted_author is not None:
-            user = comment.get("user")
-            login = user.get("login") if isinstance(user, Mapping) else None
-            if (
-                isinstance(login, str)
-                and login.strip()
-                and login.strip().lower() != trusted_author.lower()
-            ):
-                continue
         matches.append(dict(comment))
+    if not matches:
+        return None
     if len(matches) > 1:
         raise GitHubError("multiple status comments match marker; refusing to overwrite")
-    return matches[0] if matches else None
+    match = matches[0]
+    if trusted_author is not None:
+        user = match.get("user")
+        login = user.get("login") if isinstance(user, Mapping) else None
+        if (
+            not isinstance(login, str)
+            or not login.strip()
+            or login.strip().lower() != trusted_author.strip().lower()
+        ):
+            raise GitHubError(
+                "status comment is not owned by trusted viewer; refusing to overwrite or duplicate"
+            )
+    return match
 
 
 def sync_epic(
@@ -1369,31 +1498,46 @@ def sync_epic(
     dry_run: bool = False,
 ) -> SyncResult:
     gh = client if client is not None else GitHubClient()
-    data = gh.fetch_epic(owner, repo, epic_num)
-    _validate_epic_data(data, owner, repo, epic_num)
-    _check_page_info(data)
-    issue = data["issue"]
-    issue_numbers = _collect_issue_numbers(issue, epic_num)
-    if discover_workers is not None:
-        workers = list(discover_workers(issue_numbers))
-    else:
-        workers = discover_live_workers(owner, repo, epic_num, issue_numbers, hd_cache=hd_cache)
-    body = render_epic_markdown(owner, repo, epic_num, data, workers)
-    if dry_run:
+    target_repo = f"{owner}/{repo}".lower()
+
+    def build_result(data: Mapping[str, Any]) -> SyncResult:
+        _validate_epic_data(data, owner, repo, epic_num)
+        _check_page_info(data)
+        issue = data["issue"]
+        issue_numbers = _collect_issue_numbers(issue, epic_num, target_repo)
+        if discover_workers is not None:
+            workers = list(discover_workers(issue_numbers))
+        else:
+            workers = discover_live_workers(owner, repo, epic_num, issue_numbers, hd_cache=hd_cache)
+        body = render_epic_markdown(owner, repo, epic_num, data, workers)
         return SyncResult("dry-run", 0, body, issue_numbers, tuple(workers))
-    marker = f"<!-- llstack-status:v1 repo={owner.lower()}/{repo.lower()} epic={epic_num} -->"
-    viewer = data.get("viewer")
-    trusted_author: str | None = None
-    if isinstance(viewer, Mapping):
-        login = viewer.get("login")
-        if isinstance(login, str) and login.strip():
-            trusted_author = login.strip()
+
+    if dry_run:
+        return build_result(gh.fetch_epic(owner, repo, epic_num))
+
     cache = hd_cache if hd_cache is not None else default_hd_cache()
     locks = lock_dir if lock_dir is not None else cache / "epic-status-locks"
     slug = f"{owner.lower()}-{repo.lower()}-epic-{epic_num}"
     lock_path = locks / f"{slug}.sync.lock"
     fd = _acquire_blocking_lock(lock_path)
     try:
+        data = gh.fetch_epic(owner, repo, epic_num)
+        _validate_epic_data(data, owner, repo, epic_num)
+        _check_page_info(data)
+        issue = data["issue"]
+        issue_numbers = _collect_issue_numbers(issue, epic_num, target_repo)
+        if discover_workers is not None:
+            workers = list(discover_workers(issue_numbers))
+        else:
+            workers = discover_live_workers(owner, repo, epic_num, issue_numbers, hd_cache=hd_cache)
+        body = render_epic_markdown(owner, repo, epic_num, data, workers)
+        marker = f"<!-- llstack-status:v1 repo={target_repo} epic={epic_num} -->"
+        viewer = data.get("viewer")
+        trusted_author: str | None = None
+        if isinstance(viewer, Mapping):
+            login = viewer.get("login")
+            if isinstance(login, str) and login.strip():
+                trusted_author = login.strip()
         comments = gh.list_comments(owner, repo, epic_num)
         existing = _find_status_comment(comments, marker, trusted_author=trusted_author)
         if existing is None:
@@ -1422,12 +1566,60 @@ def sync_epic(
             )
         comment_id = _comment_id(existing)
         existing_body = str(existing.get("body") or "")
+        comment_url = str(existing.get("html_url") or "")
+        pinned = _ensure_existing_comment_pinned(gh, existing, comment_url)
         if normalize_for_diff(existing_body) == normalize_for_diff(body):
-            return SyncResult("noop", comment_id, body, issue_numbers, tuple(workers))
+            return SyncResult(
+                "noop",
+                comment_id,
+                body,
+                issue_numbers,
+                tuple(workers),
+                pinned=pinned,
+                comment_url=comment_url,
+            )
         gh.update_comment(owner, repo, comment_id, body)
-        return SyncResult("updated", comment_id, body, issue_numbers, tuple(workers))
+        return SyncResult(
+            "updated",
+            comment_id,
+            body,
+            issue_numbers,
+            tuple(workers),
+            pinned=pinned,
+            comment_url=comment_url,
+        )
     finally:
         _release_lock(fd)
+
+
+def _ensure_existing_comment_pinned(
+    gh: GitHubClient, existing: Mapping[str, Any], comment_url: str
+) -> bool:
+    existing_pinned = existing.get("isPinned")
+    if isinstance(existing_pinned, bool) and existing_pinned:
+        return True
+    node_id = existing.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        return existing_pinned is True
+    if not isinstance(existing_pinned, bool):
+        try:
+            known = gh.is_comment_pinned(node_id)
+        except GitHubError:
+            known = None
+        if known is True:
+            return True
+        if known is None:
+            return False
+    try:
+        pinned = gh.pin_comment(node_id)
+    except GitHubError as error:
+        print(
+            "epic_status: warning: status comment "
+            f"({comment_url}) is not pinned but could not pin it: {error}",
+            file=sys.stderr,
+        )
+        return False
+    return pinned
 
 
 def _acquire_lock(lock_path: Path) -> int | None:
@@ -1492,6 +1684,7 @@ def watch_epic(
         return 0
     try:
         gh = client if client is not None else GitHubClient()
+        session_name = current_session_dir_name() if workers_fn is None else None
 
         def discover(issue_numbers: frozenset[int]) -> list[LiveWorker]:
             if workers_fn is not None:
@@ -1509,7 +1702,7 @@ def watch_epic(
                 epic_num,
                 issue_numbers,
                 hd_cache=cache,
-                session_filter=current_session_dir_name(),
+                session_filter=session_name,
             )
 
         def run_sync() -> SyncResult:
@@ -1519,33 +1712,12 @@ def watch_epic(
                 epic_num,
                 client=gh,
                 hd_cache=cache,
-                lock_dir=locks,
                 discover_workers=discover,
             )
 
-        last_issue_numbers: frozenset[int] = frozenset({epic_num})
-        try:
-            result: SyncResult | None = run_sync()
-        except (
-            GitHubError,
-            OSError,
-            subprocess.SubprocessError,
-            json.JSONDecodeError,
-        ) as error:
-            if not best_effort:
-                print(f"epic_status: {error}", file=sys.stderr)
-                return 1
-            print(f"epic_status: warning: {error}", file=sys.stderr)
-            result = None
-        if result is not None:
-            last_issue_numbers = result.issue_numbers
-        if once:
-            return 0
-        workers = discover_for_watch(result, last_issue_numbers)
-        while workers:
-            sleep_fn(float(interval))
+        def run_sync_checked() -> tuple[SyncResult | None, int | None]:
             try:
-                result = run_sync()
+                return run_sync(), None
             except (
                 GitHubError,
                 OSError,
@@ -1554,12 +1726,60 @@ def watch_epic(
             ) as error:
                 if not best_effort:
                     print(f"epic_status: {error}", file=sys.stderr)
-                    return 1
+                    return None, 1
                 print(f"epic_status: warning: {error}", file=sys.stderr)
-                workers = discover_for_watch(None, last_issue_numbers)
-                continue
+                return None, None
+
+        def published_session_workers(result: SyncResult | None) -> list[LiveWorker]:
+            if result is None or workers_fn is not None or session_name is None:
+                return []
+            return [worker for worker in result.workers if worker.session == session_name]
+
+        last_issue_numbers: frozenset[int] = frozenset({epic_num})
+        result, error_code = run_sync_checked()
+        if error_code is not None:
+            return error_code
+        if result is not None:
             last_issue_numbers = result.issue_numbers
-            workers = discover_for_watch(result, last_issue_numbers)
+        if once:
+            return 0
+        if workers_fn is None and session_name is None:
+            print(
+                "epic_status: no active session env; exiting after single sync",
+                file=sys.stderr,
+            )
+            return 0
+        workers = discover_for_watch(result, last_issue_numbers)
+        if (
+            workers_fn is None
+            and session_name is not None
+            and published_session_workers(result)
+            and not workers
+        ):
+            final_result, error_code = run_sync_checked()
+            if error_code is not None:
+                return error_code
+            if final_result is not None:
+                last_issue_numbers = final_result.issue_numbers
+            workers = discover_for_watch(final_result, last_issue_numbers)
+        while workers:
+            sleep_fn(float(interval))
+            result, error_code = run_sync_checked()
+            if error_code is not None:
+                return error_code
+            if result is not None:
+                last_issue_numbers = result.issue_numbers
+            if workers_fn is None and session_name is not None:
+                workers = discover_for_watch(result, last_issue_numbers)
+                if published_session_workers(result) and not workers:
+                    final_result, error_code = run_sync_checked()
+                    if error_code is not None:
+                        return error_code
+                    if final_result is not None:
+                        last_issue_numbers = final_result.issue_numbers
+                    workers = discover_for_watch(final_result, last_issue_numbers)
+            else:
+                workers = discover_for_watch(result, last_issue_numbers)
         return 0
     finally:
         _release_lock(fd)

@@ -42,6 +42,9 @@ class FakeGitHubClient(GitHubClient):
         self.fetch_calls = 0
         self.list_calls = 0
         self.issue_body_edits = 0
+        self.pin_calls: list[str] = []
+        self.is_pinned_calls: list[str] = []
+        self.is_pinned_result: bool | None = True
         self._next_id = max((int(c["id"]) for c in self.comments), default=0) + 1
 
     def fetch_epic(self, owner: str, repo: str, num: int) -> dict[str, Any]:
@@ -66,6 +69,14 @@ class FakeGitHubClient(GitHubClient):
                 comment["body"] = body
         self.update_calls.append((owner, repo, comment_id, body))
         return {"id": comment_id, "body": body}
+
+    def pin_comment(self, node_id: str) -> bool:
+        self.pin_calls.append(node_id)
+        return True
+
+    def is_comment_pinned(self, node_id: str) -> bool | None:
+        self.is_pinned_calls.append(node_id)
+        return self.is_pinned_result
 
 
 class ResolveFailingGitHubClient(GitHubClient):
@@ -680,11 +691,23 @@ def test_review_fix_r1_marker_exact_line_trusted_author_and_ambiguity(tmp_path: 
     other = {"id": 10, "body": marker, "user": {"login": "someone"}}
     data_viewer = dict(data)
     data_viewer["viewer"] = {"login": "me"}
-    client_trust = FakeGitHubClient(data_viewer, [other, own])
+    client_trust = FakeGitHubClient(data_viewer, [own])
     result_trust = sync_epic("o", "r", 40, client=client_trust, hd_cache=tmp_path / "hd-trust")
     assert result_trust.action == "updated"
     assert result_trust.comment_id == 9
-    assert client_trust.comments[0]["body"] == marker
+    assert client_trust.comments[0]["body"].startswith(marker)
+
+    client_foreign = FakeGitHubClient(data_viewer, [other])
+    with pytest.raises(GitHubError, match="not owned by trusted viewer"):
+        sync_epic("o", "r", 40, client=client_foreign, hd_cache=tmp_path / "hd-foreign")
+    assert client_foreign.create_calls == []
+    assert client_foreign.update_calls == []
+
+    client_ambiguous = FakeGitHubClient(data_viewer, [other, own])
+    with pytest.raises(GitHubError, match="multiple status comments"):
+        sync_epic("o", "r", 40, client=client_ambiguous, hd_cache=tmp_path / "hd-ambig")
+    assert client_ambiguous.create_calls == []
+    assert client_ambiguous.update_calls == []
 
     client_case = FakeGitHubClient(data)
     first = sync_epic("O", "R", 40, client=client_case, hd_cache=tmp_path / "hd-case")
@@ -821,15 +844,27 @@ def test_review_fix_r3_concurrent_sync_creates_one_comment(tmp_path: Path) -> No
     import threading
 
     data = epic_data(40, "Epic", children=[top_node(42)])
-    barrier = threading.Barrier(2, timeout=0.2)
 
-    class BarrierClient(FakeGitHubClient):
-        def list_comments(self, owner: str, repo: str, num: int) -> list[dict[str, Any]]:
-            with contextlib.suppress(threading.BrokenBarrierError):
-                barrier.wait()
-            return super().list_comments(owner, repo, num)
+    class OverlapClient(FakeGitHubClient):
+        def __init__(self, data: dict[str, Any]) -> None:
+            super().__init__(data)
+            self.active_fetches = 0
+            self.overlap = False
+            self.guard = threading.Lock()
 
-    client = BarrierClient(data)
+        def fetch_epic(self, owner: str, repo: str, num: int) -> dict[str, Any]:
+            with self.guard:
+                self.active_fetches += 1
+                if self.active_fetches > 1:
+                    self.overlap = True
+            time.sleep(0.1)
+            try:
+                return super().fetch_epic(owner, repo, num)
+            finally:
+                with self.guard:
+                    self.active_fetches -= 1
+
+    client = OverlapClient(data)
     errors: list[BaseException] = []
 
     def run() -> None:
@@ -844,6 +879,7 @@ def test_review_fix_r3_concurrent_sync_creates_one_comment(tmp_path: Path) -> No
     for thread in threads:
         thread.join(timeout=5)
     assert not errors
+    assert not client.overlap
     assert len(client.create_calls) == 1
     assert (tmp_path / "hd" / "epic-status-locks" / "o-r-epic-40.sync.lock").exists()
 
@@ -1098,3 +1134,513 @@ def test_review_fix_r7_fetch_epic_paginates(monkeypatch: pytest.MonkeyPatch) -> 
     assert repository["viewer"] == {"login": "me"}
     assert len(calls) == 2
     assert any("cursor=C1" in args for args in calls)
+
+
+def test_round2_r1_strict_owner_rejects_null_and_account_switch(tmp_path: Path) -> None:
+    marker = "<!-- llstack-status:v1 repo=o/r epic=40 -->"
+    data = epic_data(40, "Epic", children=[top_node(42)])
+    data["viewer"] = {"login": "me"}
+
+    null_author = FakeGitHubClient(data, [{"id": 7, "body": marker, "user": None}])
+    with pytest.raises(GitHubError, match="not owned by trusted viewer"):
+        sync_epic("o", "r", 40, client=null_author, hd_cache=tmp_path / "hd-null")
+    assert null_author.update_calls == []
+    assert null_author.create_calls == []
+
+    owned = FakeGitHubClient(data, [{"id": 8, "body": marker, "user": {"login": "me"}}])
+    switched = dict(data)
+    switched["viewer"] = {"login": "other"}
+    owned.data = switched
+    with pytest.raises(GitHubError, match="not owned by trusted viewer"):
+        sync_epic("o", "r", 40, client=owned, hd_cache=tmp_path / "hd-switch")
+    assert owned.update_calls == []
+    assert owned.create_calls == []
+
+
+def test_round2_r2_stale_fetch_serialized_behind_sync_lock(tmp_path: Path) -> None:
+    import threading
+
+    old_data = epic_data(40, "Epic", children=[top_node(42, state="OPEN")])
+    new_data = epic_data(40, "Epic", children=[top_node(42, state="CLOSED")])
+
+    class StaleFetchClient(FakeGitHubClient):
+        def __init__(self) -> None:
+            super().__init__(old_data)
+            self.final_in_write = threading.Event()
+            self.release_final = threading.Event()
+            self.final_done = threading.Event()
+            self.guard = threading.Lock()
+
+        def fetch_epic(self, owner: str, repo: str, num: int) -> dict[str, Any]:
+            with self.guard:
+                self.fetch_calls += 1
+            if threading.current_thread().name == "watcher":
+                return new_data if self.final_done.is_set() else old_data
+            return new_data
+
+        def list_comments(self, owner: str, repo: str, num: int) -> list[dict[str, Any]]:
+            if threading.current_thread().name == "final":
+                self.final_in_write.set()
+                self.release_final.wait(timeout=2)
+            return super().list_comments(owner, repo, num)
+
+        def create_comment(self, owner: str, repo: str, num: int, body: str) -> dict[str, Any]:
+            result = super().create_comment(owner, repo, num, body)
+            if threading.current_thread().name == "final":
+                self.final_done.set()
+            return result
+
+        def update_comment(
+            self, owner: str, repo: str, comment_id: int, body: str
+        ) -> dict[str, Any]:
+            result = super().update_comment(owner, repo, comment_id, body)
+            if threading.current_thread().name == "final":
+                self.final_done.set()
+            return result
+
+    client = StaleFetchClient()
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            sync_epic("o", "r", 40, client=client, hd_cache=tmp_path / "hd")
+        except BaseException as error:
+            errors.append(error)
+
+    final_thread = threading.Thread(target=run, name="final")
+    final_thread.start()
+    assert client.final_in_write.wait(timeout=2)
+    watcher_thread = threading.Thread(target=run, name="watcher")
+    watcher_thread.start()
+    time.sleep(0.1)
+    client.release_final.set()
+    final_thread.join(timeout=5)
+    watcher_thread.join(timeout=5)
+    assert not errors
+    assert len(client.create_calls) == 1
+    assert len(client.update_calls) == 0
+    body = client.comments[0]["body"]
+    assert "1 из 1 задач (100%)" in body
+    assert "0 из 1 задач (0%)" not in body
+
+
+def test_round2_r2_watch_custom_lock_dir_shares_sync_lock(tmp_path: Path) -> None:
+    import threading
+
+    data = epic_data(40, "Epic", children=[top_node(42)])
+    barrier = threading.Barrier(2, timeout=0.2)
+
+    class SharedClient(FakeGitHubClient):
+        def list_comments(self, owner: str, repo: str, num: int) -> list[dict[str, Any]]:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                barrier.wait()
+            return super().list_comments(owner, repo, num)
+
+    client = SharedClient(data)
+    hd_cache = tmp_path / "hd"
+    lock_dir = tmp_path / "custom-locks"
+    errors: list[BaseException] = []
+
+    def run_watch() -> None:
+        try:
+            watch_epic(
+                "o",
+                "r",
+                40,
+                client=client,
+                once=True,
+                hd_cache=hd_cache,
+                lock_dir=lock_dir,
+                workers_fn=lambda: [],
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    def run_sync() -> None:
+        try:
+            sync_epic("o", "r", 40, client=client, hd_cache=hd_cache)
+        except BaseException as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=run_watch), threading.Thread(target=run_sync)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert not errors
+    assert len(client.create_calls) == 1
+    assert (hd_cache / "epic-status-locks" / "o-r-epic-40.sync.lock").exists()
+    assert (lock_dir / "o-r-epic-40.lock").exists()
+
+
+def test_round2_r3_watch_no_session_exits_after_single_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import epic_status as module
+
+    monkeypatch.delenv("HD_SESSION", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    hd = tmp_path / "hd"
+    write_worker(
+        hd,
+        "s_other",
+        "other",
+        worker_meta(5000, cwd="cwd-target"),
+        sidecars={"epic": "40", "issue": "42"},
+    )
+    monkeypatch.setattr(module, "resolve_repo_for_cwd", lambda cwd: "o/r")
+    monkeypatch.setattr(module, "is_pid_alive", lambda pid, start: True)
+    client = FakeGitHubClient(epic_data(40, "Epic", children=[top_node(42)]))
+    sleeps: list[float] = []
+
+    code = watch_epic(
+        "o",
+        "r",
+        40,
+        client=client,
+        interval=10,
+        hd_cache=hd,
+        lock_dir=tmp_path / "locks",
+        sleep_fn=sleeps.append,
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert sleeps == []
+    assert len(client.create_calls) == 1
+    assert "no active session env" in captured.err
+
+
+def test_round2_r3_watch_final_sync_after_worker_dies_during_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import epic_status as module
+
+    monkeypatch.setenv("HD_SESSION", "current")
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    hd = tmp_path / "hd"
+    write_worker(
+        hd,
+        "s_current",
+        "ends-during-post",
+        worker_meta(5000, cwd="cwd-target"),
+        sidecars={"epic": "40", "issue": "42"},
+    )
+    alive = [True]
+    monkeypatch.setattr(module, "resolve_repo_for_cwd", lambda cwd: "o/r")
+    monkeypatch.setattr(module, "is_pid_alive", lambda pid, start: alive[0])
+
+    class DyingClient(FakeGitHubClient):
+        def create_comment(self, owner: str, repo: str, num: int, body: str) -> dict[str, Any]:
+            result = super().create_comment(owner, repo, num, body)
+            alive[0] = False
+            return result
+
+    client = DyingClient(epic_data(40, "Epic", children=[top_node(42)]))
+    sleeps: list[float] = []
+    code = watch_epic(
+        "o",
+        "r",
+        40,
+        client=client,
+        interval=10,
+        hd_cache=hd,
+        lock_dir=tmp_path / "locks",
+        sleep_fn=sleeps.append,
+    )
+    assert code == 0
+    assert sleeps == []
+    assert len(client.create_calls) == 1
+    assert len(client.update_calls) == 1
+    assert "ends-during-post" not in client.comments[0]["body"]
+
+
+def test_round2_r4_pagination_null_page_and_nullable_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import epic_status as module
+
+    def node(num: int, *, labels: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "id": f"I_{num}",
+            "number": num,
+            "title": f"Task {num}",
+            "state": "OPEN",
+            "repository": {"nameWithOwner": "o/r"},
+            "labels": labels
+            or {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+            "subIssuesSummary": {"total": 0, "completed": 0, "percentCompleted": 0},
+            "blockedBy": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+            "subIssues": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+        }
+
+    first_page = {
+        "data": {
+            "viewer": {"login": "me"},
+            "repository": {
+                "issue": {
+                    "id": "I_40",
+                    "number": 40,
+                    "title": "Epic",
+                    "state": "OPEN",
+                    "url": "https://github.com/o/r/issues/40",
+                    "labels": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [],
+                    },
+                    "subIssues": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "C1"},
+                        "nodes": [node(41)],
+                    },
+                },
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [],
+                },
+            },
+        }
+    }
+    null_second_page = {
+        "data": {
+            "repository": {
+                "issue": {
+                    "subIssues": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": None,
+                    }
+                }
+            }
+        }
+    }
+
+    def fake_null_page(args: list[str], *, input_text: str | None = None) -> str:
+        if any(arg == "cursor=C1" for arg in args):
+            return json.dumps(null_second_page)
+        return json.dumps(first_page)
+
+    monkeypatch.setattr(module, "_run_gh", fake_null_page)
+    with pytest.raises(GitHubError, match="incomplete GraphQL page"):
+        GitHubClient().fetch_epic("o", "r", 40)
+
+    assert "id" in module.NODE_FIELDS
+
+    labels_first = json.loads(json.dumps(first_page))
+    labels_first["data"]["repository"]["issue"]["subIssues"]["pageInfo"] = {
+        "hasNextPage": False,
+        "endCursor": None,
+    }
+    child = node(
+        41,
+        labels={
+            "pageInfo": {"hasNextPage": True, "endCursor": "L1"},
+            "nodes": [{"name": "a"}],
+        },
+    )
+    labels_first["data"]["repository"]["issue"]["subIssues"]["nodes"] = [child]
+    labels_second = {
+        "data": {
+            "node": {
+                "labels": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"name": "b"}],
+                }
+            }
+        }
+    }
+    calls: list[list[str]] = []
+
+    def fake_labels(args: list[str], *, input_text: str | None = None) -> str:
+        calls.append(list(args))
+        if any(arg == "cursor=L1" for arg in args):
+            return json.dumps(labels_second)
+        return json.dumps(labels_first)
+
+    monkeypatch.setattr(module, "_run_gh", fake_labels)
+    repository = GitHubClient().fetch_epic("o", "r", 40)
+    labels = repository["issue"]["subIssues"]["nodes"][0]["labels"]["nodes"]
+    assert [item["name"] for item in labels] == ["a", "b"]
+    assert any("cursor=L1" in args for args in calls)
+
+    pr_data = epic_data(40, "Epic", children=[top_node(42)], prs=[open_pr(99, closing=(42,))])
+    pr_data["pullRequests"]["nodes"][0]["closingIssuesReferences"] = None
+    pr_client = FakeGitHubClient(pr_data)
+    code = main(
+        ["sync", "--epic", "40", "--repo", "o/r", "--best-effort"],
+        client=pr_client,
+        hd_cache=tmp_path / "hd-pr",
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "epic_status: warning:" in captured.err
+    assert pr_client.create_calls == []
+
+    labels_data = epic_data(40, "Epic", children=[top_node(42)])
+    labels_data["issue"]["labels"] = None
+    labels_client = FakeGitHubClient(labels_data)
+    code_labels = main(
+        ["sync", "--epic", "40", "--repo", "o/r", "--best-effort"],
+        client=labels_client,
+        hd_cache=tmp_path / "hd-labels",
+    )
+    captured_labels = capsys.readouterr()
+    assert code_labels == 0
+    assert "epic_status: warning:" in captured_labels.err
+    assert labels_client.create_calls == []
+
+
+def test_round2_r5_pr_closing_repo_worker_filter_and_anomaly_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import epic_status as module
+
+    pr_markdown = render_epic_markdown(
+        "o",
+        "r",
+        40,
+        epic_data(
+            40,
+            "Epic",
+            children=[top_node(42)],
+            prs=[open_pr(99, closing=((42, "o/other"),), head="release-42-update")],
+        ),
+    )
+    assert "| #42 — Task 42 | `можно брать` |" in pr_markdown
+    assert "`PR зелёный`" not in pr_markdown
+
+    foreign_child = top_node(42)
+    foreign_child["repository"] = {"nameWithOwner": "o/other"}
+    hd = tmp_path / "hd"
+    write_worker(
+        hd,
+        "s1",
+        "w",
+        worker_meta(5000, cwd="cwd-target"),
+        sidecars={"issue": "42"},
+    )
+    monkeypatch.setattr(module, "resolve_repo_for_cwd", lambda cwd: "o/r")
+    monkeypatch.setattr(module, "is_pid_alive", lambda pid, start: True)
+    client = FakeGitHubClient(epic_data(40, "Epic", children=[foreign_child]))
+    result = sync_epic("o", "r", 40, client=client, hd_cache=hd)
+    assert result.workers == ()
+    body = client.comments[0]["body"]
+    assert "o/other#42 — Task 42 | `можно брать`" in body
+    assert "агент работает" not in body
+    assert "Сейчас работают" not in body
+
+    anomaly_child = top_node(42, leaves=(leaf(420),))
+    anomaly_child["repository"] = {"nameWithOwner": "o/other"}
+    anomaly_markdown = render_epic_markdown(
+        "o", "r", 40, epic_data(40, "Epic", children=[anomaly_child])
+    )
+    warning_section = anomaly_markdown.split("> [!WARNING]", 1)[1]
+    assert "**o/other#42**" in warning_section
+    assert "**#42**" not in warning_section
+
+
+def test_round2_r6_repin_existing_noop_and_turn_start_time(tmp_path: Path) -> None:
+    import epic_status as module
+
+    data = epic_data(40, "Epic", children=[top_node(42)])
+    client = FakeGitHubClient(data)
+    first = sync_epic("o", "r", 40, client=client, hd_cache=tmp_path / "hd-pin")
+    assert first.action == "created"
+    client.comments[0]["node_id"] = "IC_1"
+    client.is_pinned_result = False
+    second = sync_epic("o", "r", 40, client=client, hd_cache=tmp_path / "hd-pin")
+    assert second.action == "noop"
+    assert client.is_pinned_calls == ["IC_1"]
+    assert client.pin_calls == ["IC_1"]
+    assert client.update_calls == []
+
+    started = 1700000000
+    expected = datetime.fromtimestamp(started).astimezone().strftime("%H:%M")
+    hd = tmp_path / "hd-turn"
+    write_worker(
+        hd,
+        "s1",
+        "w-turn",
+        worker_meta(5000, cwd="cwd-target"),
+        sidecars={"epic": "40", "issue": "42", "turn-start": str(started)},
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(module, "resolve_repo_for_cwd", lambda cwd: "o/r")
+        monkeypatch.setattr(module, "is_pid_alive", lambda pid, start: True)
+        workers = discover_live_workers(
+            "o",
+            "r",
+            40,
+            {40, 42},
+            hd_cache=hd,
+            resolve_repo_fn=lambda cwd: "o/r",
+            is_pid_alive_fn=lambda pid, start: True,
+        )
+        assert len(workers) == 1
+        assert workers[0].started_at == started
+        assert workers[0].session == "s1"
+
+        turn_client = FakeGitHubClient(data)
+        created = sync_epic("o", "r", 40, client=turn_client, hd_cache=hd)
+        assert created.action == "created"
+        assert f"**в работе** (с {expected})" in turn_client.comments[0]["body"]
+        assert f"working (с {expected})" in turn_client.comments[0]["body"]
+        noop = sync_epic("o", "r", 40, client=turn_client, hd_cache=hd)
+        assert noop.action == "noop"
+        assert len(turn_client.create_calls) == 1
+        assert turn_client.update_calls == []
+    finally:
+        monkeypatch.undo()
+
+
+def test_round2_r7_concurrency_detects_disabled_flock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    data = epic_data(40, "Epic", children=[top_node(42)])
+
+    class OverlapClient(FakeGitHubClient):
+        def __init__(self, data: dict[str, Any]) -> None:
+            super().__init__(data)
+            self.active = 0
+            self.overlap = False
+            self.guard = threading.Lock()
+
+        def fetch_epic(self, owner: str, repo: str, num: int) -> dict[str, Any]:
+            with self.guard:
+                self.active += 1
+                if self.active > 1:
+                    self.overlap = True
+            time.sleep(0.1)
+            try:
+                return super().fetch_epic(owner, repo, num)
+            finally:
+                with self.guard:
+                    self.active -= 1
+
+    def run_pair(name: str) -> tuple[bool, int]:
+        client = OverlapClient(data)
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                sync_epic("o", "r", 40, client=client, hd_cache=tmp_path / name)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert not errors
+        return client.overlap, len(client.create_calls)
+
+    overlap_real, creates_real = run_pair("hd-real")
+    assert overlap_real is False
+    assert creates_real == 1
+
+    monkeypatch.setattr(fcntl, "flock", lambda fd, operation: None)
+    overlap_broken, creates_broken = run_pair("hd-broken")
+    assert overlap_broken or creates_broken != 1
