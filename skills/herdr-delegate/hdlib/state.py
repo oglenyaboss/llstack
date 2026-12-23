@@ -131,6 +131,14 @@ def read_role(name: str) -> str:
     return read(name, "role")
 
 
+def read_epic(name: str) -> str:
+    return read(name, "epic")
+
+
+def read_issue(name: str) -> str:
+    return read(name, "issue")
+
+
 def read_slot(name: str) -> str:
     return read(name, "slot", read_role(name))
 
@@ -293,6 +301,14 @@ def read_red_cmd(name: str) -> str:
 
 def write_role(name: str, role: str) -> None:
     write(name, "role", role)
+
+
+def write_epic(name: str, epic: str) -> None:
+    write(name, "epic", epic)
+
+
+def write_issue(name: str, issue: str) -> None:
+    write(name, "issue", issue)
 
 
 def write_slot(name: str, slot: str) -> None:

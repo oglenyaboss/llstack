@@ -18,7 +18,7 @@ GitHub counts open blockers, not all edges. Confirm any uncertain edge with `gh 
 2. Run independent, disjoint slices concurrently. Serialize only for dependencies, shared paths or hidden coupling, a trivial edit, or owner direction. Prepare the next brief alongside review. Return conflicts to the author for resolution and rechecking.
 3. Integrate the leaves. The named seam owner verifies cross-module behavior before the independent final check.
 
-In Herdr use one worker per managed worktree, pinned to the verified base or integrated epic SHA. Submit each brief with `hd ask <name> @brief.md --no-wait --timeout 540000`; handle the first completion with `hd wait --any <names...> --timeout 540000`. Verify each diff and checks before committing. Release worktrees only after integration. Without Herdr preserve the same ownership, permissions and verification.
+In Herdr use one worker per managed worktree, pinned to the verified base or integrated epic SHA; pass `--epic <EPIC_N> --issue <TASK_N>` to `hd spawn` so the live status comment links each worker to its task. Submit each brief with `hd ask <name> @brief.md --no-wait --timeout 540000`; handle the first completion with `hd wait --any <names...> --timeout 540000`. Keep the epic's pinned status comment current with `scripts/epic_status.py sync --epic <EPIC_N> --best-effort` on wave/task checkpoints and `scripts/epic_status.py watch --epic <EPIC_N> --best-effort` while workers are live. Verify each diff and checks before committing. Release worktrees only after integration. Without Herdr preserve the same ownership, permissions and verification.
 
 ## PR boundaries
 

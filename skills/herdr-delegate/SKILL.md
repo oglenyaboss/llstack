@@ -121,7 +121,7 @@ These are documented limits, not security boundaries. Hand a brief to an agent o
 
 `python3` 3.9+, `bash` (for each brief's Check, red, and Scope matching), and `git` 2.31+. Herdr 1 (`HERDR_ENV=1`), Herdr 2 (`HC_TERMINAL_ID`), or explicit `HD_SESSION` outside Herdr, and any Herdr integration its executor needs. The only worker executor is `pi` on `PATH` (every role; `designer` and `ui-critic` are pi-only). Linux and macOS; on Windows, run it in WSL. CI runs the test suite on both systems; live runs with real headless `pi --mode rpc` workers have been on Linux.
 
-Model and thinking come from the [config file](#configuration) (the harness is pi for every role); `PI_CODING_AGENT_DIR` points at pi's agent directory. Per agent: `hd spawn <name> <slot> --model M --thinking T --cwd DIR`.
+Model and thinking come from the [config file](#configuration) (the harness is pi for every role); `PI_CODING_AGENT_DIR` points at pi's agent directory. Per agent: `hd spawn <name> <slot> --model M --thinking T --cwd DIR [--epic N] [--issue N]`.
 
 ## Configuration
 

@@ -900,7 +900,7 @@ def test_cli_usage_without_a_command(
     lines = cli.USAGE.splitlines()
     assert lines[0] == (
         "hd spawn <name> <slot> [--agent pi] [--cwd DIR | --wt NAME]"
-        " [--model M] [--thinking T] [--session FILE]"
+        " [--model M] [--thinking T] [--session FILE] [--epic N] [--issue N]"
     )
     assert lines[2] == "hd wait [--any] <name...> [--timeout MS]"
     assert lines[-1] == (
@@ -1573,3 +1573,130 @@ def test_cmd_resume_loser_does_not_stop_concurrent_winner(
     assert fake_transport.probe(paths.run_dir, "w1") == "alive"
     assert state.read_session("w1") == str(winner_session)
     assert state.read_session("w1") != loser_session
+
+
+def test_cli_usage_epic_and_issue_flags(paths: Paths) -> None:
+    assert cli.USAGE.splitlines()[0] == (
+        "hd spawn <name> <slot> [--agent pi] [--cwd DIR | --wt NAME]"
+        " [--model M] [--thinking T] [--session FILE] [--epic N] [--issue N]"
+    )
+
+
+def test_cli_spawn_writes_epic_and_issue_sidecars(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    cli.main(
+        ["spawn", "w1", "worker", "--epic", "#40", "--issue", "42"],
+        transport=fake_transport,
+    )
+    assert state.read_epic("w1") == "40"
+    assert state.read_issue("w1") == "42"
+    assert (paths.run_dir / "w1.epic").read_text(encoding="utf-8") == "40\n"
+    assert (paths.run_dir / "w1.issue").read_text(encoding="utf-8") == "42\n"
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    [
+        ("epic", ""),
+        ("epic", "0"),
+        ("epic", "#0"),
+        ("epic", "-5"),
+        ("epic", "abc"),
+        ("epic", "#40a"),
+        ("issue", ""),
+        ("issue", "0"),
+        ("issue", "#0"),
+        ("issue", "-5"),
+        ("issue", "abc"),
+        ("issue", "#40a"),
+    ],
+)
+def test_spawn_rejects_invalid_epic_and_issue_before_launch(
+    paths: Paths, fake_transport: FakeTransport, label: str, value: str
+) -> None:
+    with pytest.raises(HdError, match=f"invalid --{label}"):
+        if label == "epic":
+            spawn.cmd_spawn("w1", "worker", transport=fake_transport, epic=value)
+        else:
+            spawn.cmd_spawn("w1", "worker", transport=fake_transport, issue=value)
+    assert fake_transport.launches == []
+    assert not state.exists("w1", "epic")
+    assert not state.exists("w1", "issue")
+
+
+def test_cmd_spawn_fresh_clears_stale_epic_and_issue_sidecars(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn.cmd_spawn("w1", "worker", transport=fake_transport, epic="40", issue="42")
+    spawn.cmd_stop("w1", transport=fake_transport)
+    spawn.cmd_spawn("w1", "worker", transport=fake_transport)
+    assert state.read_epic("w1") == ""
+    assert state.read_issue("w1") == ""
+    assert not state.exists("w1", "epic")
+    assert not state.exists("w1", "issue")
+
+
+def test_cmd_resume_preserves_epic_and_issue_sidecars(
+    paths: Paths, fake_transport: FakeTransport, fake_pi: Path
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn.cmd_spawn("w1", "worker", transport=fake_transport, epic="40", issue="42")
+    spawn.cmd_stop("w1", transport=fake_transport)
+    spawn.cmd_resume("w1", transport=fake_transport)
+    assert state.read_epic("w1") == "40"
+    assert state.read_issue("w1") == "42"
+    assert (paths.run_dir / "w1.epic").read_text(encoding="utf-8") == "40\n"
+    assert (paths.run_dir / "w1.issue").read_text(encoding="utf-8") == "42\n"
+
+
+def test_cmd_resume_rollback_restores_epic_and_issue_sidecars(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn.cmd_spawn("w1", "worker", transport=fake_transport, epic="40", issue="42")
+    spawn.cmd_stop("w1", transport=fake_transport)
+    original = spawn._spawn_admitted
+
+    def failing_spawn(*args: Any, **kwargs: Any) -> Any:
+        original(*args, **kwargs)
+        state.write_epic("w1", "999")
+        state.write_issue("w1", "888")
+        raise HdError("launch failed after start")
+
+    monkeypatch.setattr(spawn, "_spawn_admitted", failing_spawn)
+    with pytest.raises(HdError, match="launch failed after start"):
+        spawn.cmd_resume("w1", transport=fake_transport)
+    assert state.read_epic("w1") == "40"
+    assert state.read_issue("w1") == "42"
+
+
+def test_cmd_resume_rollback_removes_new_epic_and_issue_sidecars(
+    paths: Paths,
+    fake_transport: FakeTransport,
+    fake_pi: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
+    spawn.cmd_spawn("w1", "worker", transport=fake_transport)
+    spawn.cmd_stop("w1", transport=fake_transport)
+    original = spawn._spawn_admitted
+
+    def failing_spawn(*args: Any, **kwargs: Any) -> Any:
+        original(*args, **kwargs)
+        state.write_epic("w1", "999")
+        state.write_issue("w1", "888")
+        raise HdError("launch failed after start")
+
+    monkeypatch.setattr(spawn, "_spawn_admitted", failing_spawn)
+    with pytest.raises(HdError, match="launch failed after start"):
+        spawn.cmd_resume("w1", transport=fake_transport)
+    assert state.read_epic("w1") == ""
+    assert state.read_issue("w1") == ""
+    assert not state.exists("w1", "epic")
+    assert not state.exists("w1", "issue")

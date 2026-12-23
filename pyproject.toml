@@ -29,6 +29,8 @@ strict = true
 files = [
     "scripts",
     "tests",
+    "skills/delivery/scripts",
+    "skills/delivery/tests",
     "skills/pr-risk/scripts",
     "skills/pr-risk/tests",
     "skills/herdr-delegate/hdlib",
@@ -40,6 +42,7 @@ files = [
 [tool.pytest.ini_options]
 testpaths = [
     "tests",
+    "skills/delivery/tests",
     "skills/pr-risk/tests",
     "skills/herdr-delegate/tests",
     "skills/retro/tests",

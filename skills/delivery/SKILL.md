@@ -24,6 +24,14 @@ Claim each selected task with `gh issue edit "$N" --add-assignee @me`. Immediate
 
 On a matching commit or successful empty diff, reuse the issue's Goal through Check without recon. Otherwise verify affected facts at the current base; verify them all if the SHA or diff is unusable. Record the checked SHA. Release the claim if work stops without a PR.
 
+## Live epic status
+
+When executing an epic, keep a pinned status comment on the parent epic issue updated in-place (never edit the epic `body` for status) via `scripts/epic_status.py` next to this skill:
+
+- Pass `--epic <EPIC_N> --issue <TASK_N>` to `hd spawn` so active local workers link deterministically to their epic task.
+- Sync at key checkpoints (wave start, task claim/finish, PR open/merge, final wrap-up): `python3 <this skill's directory>/scripts/epic_status.py sync --epic <EPIC_N> --best-effort`.
+- While active workers are running, start the self-stopping periodic watcher once per epic: `python3 <this skill's directory>/scripts/epic_status.py watch --epic <EPIC_N> --interval 180 --best-effort`. It acquires a per-epic lock, skips `PATCH` when nothing changed, and exits automatically once no live local workers remain.
+
 ## Keep the promise
 
 Keep significant decisions in the parent or task: author, change, reason and consequences for checks.
