@@ -39,7 +39,7 @@ flowchart LR
 
 ## Execution DAG
 
-Native GitHub `blocked_by` dependencies are the scheduling source of truth. This diagram visualizes those edges and the wave grouping for human inspection and skeptic review.
+Native GitHub `blocked_by` dependencies are the scheduling source of truth. This diagram captures the planned wave grouping at planning time; live progress, colors and active workers are updated in-place in the pinned status comment (`skills/delivery/scripts/epic_status.py`) rather than by hand-editing this body.
 
 ```mermaid
 flowchart TD

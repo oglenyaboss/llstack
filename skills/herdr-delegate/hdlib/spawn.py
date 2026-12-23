@@ -154,6 +154,15 @@ def validate_slot_models(
             )
 
 
+def _normalize_issue_number(label: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    digits = value[1:] if value.startswith("#") else value
+    if not digits.isascii() or not digits.isdigit() or int(digits) <= 0:
+        raise HdError(f"invalid --{label}: {value!r} (expected positive issue number)")
+    return str(int(digits))
+
+
 def record_spawn(
     *,
     name: str,
@@ -165,6 +174,8 @@ def record_spawn(
     thinking: str,
     fallback: str,
     keep_ask_state: bool,
+    epic: str | None = None,
+    issue: str | None = None,
 ) -> None:
     for suffix in ("pane", "target", "herdr-endpoint", "session", "turn-id", "reply-text"):
         state.remove(name, suffix)
@@ -187,6 +198,14 @@ def record_spawn(
     state.write_model(name, model)
     state.write_thinking(name, thinking)
     state.write_raw(name, "fallback", fallback + "\n")
+    if epic is not None:
+        state.write_epic(name, epic)
+    elif not keep_ask_state:
+        state.remove(name, "epic")
+    if issue is not None:
+        state.write_issue(name, issue)
+    elif not keep_ask_state:
+        state.remove(name, "issue")
 
 
 def pi_extension_args(resolved: config.ResolvedSlot) -> list[str]:
@@ -220,7 +239,11 @@ def _cmd_spawn(
     thinking: str | None = None,
     session: str | None = None,
     keep_ask_state: bool = False,
+    epic: str | None = None,
+    issue: str | None = None,
 ) -> tuple[str, WorkerStatus]:
+    epic = _normalize_issue_number("epic", epic)
+    issue = _normalize_issue_number("issue", issue)
     directory = _directory(cwd)
     probe = transport.probe(environment.run_dir(), name)
     if probe == "alive":
@@ -332,6 +355,8 @@ def _cmd_spawn(
         thinking=resolved.thinking,
         fallback=fallback,
         keep_ask_state=keep_ask_state,
+        epic=epic,
+        issue=issue,
     )
     state.write_cwd(name, os.path.realpath(directory))
     if status.session_file:
@@ -354,6 +379,8 @@ def _spawn_admitted(
     thinking: str | None = None,
     session: str | None = None,
     keep_ask_state: bool = False,
+    epic: str | None = None,
+    issue: str | None = None,
     _admitted: bool = False,
     worktree: str | None = None,
     _launched: list[WorkerStatus] | None = None,
@@ -372,6 +399,8 @@ def _spawn_admitted(
                 thinking=thinking,
                 session=session,
                 keep_ask_state=keep_ask_state,
+                epic=epic,
+                issue=issue,
                 _admitted=True,
                 _launched=_launched,
             )
@@ -388,6 +417,8 @@ def _spawn_admitted(
             thinking=thinking,
             session=session,
             keep_ask_state=keep_ask_state,
+            epic=epic,
+            issue=issue,
         )
         if _launched is not None:
             _launched.append(status)
@@ -409,6 +440,8 @@ def cmd_spawn(
     model: str | None = None,
     thinking: str | None = None,
     session: str | None = None,
+    epic: str | None = None,
+    issue: str | None = None,
     keep_ask_state: bool = False,
     _admitted: bool = False,
     worktree: str | None = None,
@@ -423,6 +456,8 @@ def cmd_spawn(
         thinking=thinking,
         session=session,
         keep_ask_state=keep_ask_state,
+        epic=epic,
+        issue=issue,
         _admitted=_admitted,
         worktree=worktree,
     )
@@ -643,6 +678,8 @@ def cmd_resume(
         "session",
         "turn-id",
         "reply-text",
+        "epic",
+        "issue",
     )
     paths = [state.path(name, suffix) for suffix in suffixes]
     prior = {p.name: p.read_bytes() for p in paths if p.is_file()}

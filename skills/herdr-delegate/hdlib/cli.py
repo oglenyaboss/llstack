@@ -18,7 +18,7 @@ USAGE = (
     "\n".join(
         [
             "hd spawn <name> <slot> [--agent pi] [--cwd DIR | --wt NAME] [--model M]"
-            " [--thinking T] [--session FILE]",
+            " [--thinking T] [--session FILE] [--epic N] [--issue N]",
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
             "hd wait [--any] <name...> [--timeout MS]",
             "hd validate <brief-file>",
@@ -44,7 +44,16 @@ USAGE = (
 
 CommandHandler = Callable[[Sequence[str], WorkerTransport], str]
 
-SPAWN_FLAGS = ("--agent", "--cwd", "--wt", "--model", "--thinking", "--session")
+SPAWN_FLAGS = (
+    "--agent",
+    "--cwd",
+    "--wt",
+    "--model",
+    "--thinking",
+    "--session",
+    "--epic",
+    "--issue",
+)
 RESUME_FLAGS = ("--cwd", "--model", "--thinking")
 
 
@@ -85,6 +94,8 @@ def _spawn(arguments: Sequence[str], *, transport: WorkerTransport) -> str:
         model=options.get("model"),
         thinking=options.get("thinking"),
         session=options.get("session"),
+        epic=options.get("epic"),
+        issue=options.get("issue"),
     )
 
 
