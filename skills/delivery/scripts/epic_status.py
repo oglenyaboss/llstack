@@ -69,6 +69,18 @@ query($owner: String!, $repo: String!, $num: Int!) {{
       pageInfo {{ hasNextPage endCursor }}
       nodes {{ id {PR_FIELDS} }}
     }}
+    mergedPullRequests: pullRequests(
+      first: 100
+      states: MERGED
+      orderBy: {{field: UPDATED_AT, direction: DESC}}
+    ) {{
+      nodes {{
+        number title state baseRefName headRefName
+        closingIssuesReferences(first: 20) {{
+          nodes {{ number repository {{ nameWithOwner }} }}
+        }}
+      }}
+    }}
   }}
 }}
 """
@@ -1008,6 +1020,27 @@ def render_epic_markdown(
             if parent is not None:
                 prs_by_node.setdefault(parent, []).append(pr)
 
+    merged_prs = _require_conn_nodes(data, "mergedPullRequests", required=False)
+    merged_prs_by_node: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for pr in merged_prs:
+        if not str(pr.get("baseRefName") or "").startswith("epic/"):
+            continue
+        targets = set()
+        closing = _require_conn_nodes(pr, "closingIssuesReferences", required=False)
+        if closing:
+            for ref in closing:
+                targets.add((_repo_name(ref, local_repo), int(ref["number"])))
+        else:
+            head = str(pr.get("headRefName") or "")
+            for match in ISSUE_NUMBER_RE.finditer(head):
+                targets.add((local_repo, int(match.group(1))))
+        for target in targets:
+            parent = leaf_to_parent.get(target)
+            if parent is not None:
+                linked = merged_prs_by_node.setdefault(parent, [])
+                if all(int(item["number"]) != int(pr["number"]) for item in linked):
+                    linked.append(pr)
+
     workers_by_node: dict[tuple[str, int], list[LiveWorker]] = {}
     for worker in workers:
         issue_num = _parse_optional_int(worker.issue)
@@ -1015,6 +1048,18 @@ def render_epic_markdown(
             parent = leaf_to_parent.get((local_repo, issue_num))
             if parent is not None:
                 workers_by_node.setdefault(parent, []).append(worker)
+
+    in_branch_keys: set[tuple[str, int]] = set()
+    in_branch_prs: dict[tuple[str, int], dict[str, Any]] = {}
+    for key in order:
+        node = nodes[key]
+        if node["state"] != "OPEN" or node["sub_total"] != 0:
+            continue
+        merged = merged_prs_by_node.get(key, [])
+        if not merged or prs_by_node.get(key) or workers_by_node.get(key):
+            continue
+        in_branch_keys.add(key)
+        in_branch_prs[key] = max(merged, key=lambda item: int(item["number"]))
 
     wave_memo: dict[tuple[str, int], int] = {}
 
@@ -1043,7 +1088,9 @@ def render_epic_markdown(
         int(node["sub_done"]) if node["sub_total"] else (1 if node["state"] == "CLOSED" else 0)
         for node in nodes.values()
     )
-    task_pct = round(100 * task_done / task_total) if task_total else 0
+    in_branch_count = len(in_branch_keys)
+    done_or_branch = (task_done if has_nested else top_done) + in_branch_count
+    task_pct = round(100 * done_or_branch / task_total) if task_total else 0
     open_set = {key for key, node in nodes.items() if node["state"] == "OPEN"}
     common_pref = detect_common_prefix([str(node["title"]) for node in nodes.values()])
 
@@ -1059,6 +1106,7 @@ def render_epic_markdown(
             (blocker["repo"], blocker["num"])
             for blocker in node["blocked_by"]
             if (blocker["repo"], blocker["num"]) in open_set
+            and (blocker["repo"], blocker["num"]) not in in_branch_keys
         ]
         open_external = [
             (blocker["repo"], blocker["num"])
@@ -1071,13 +1119,11 @@ def render_epic_markdown(
 
         if node["sub_total"] > 0 and node["sub_done"] == node["sub_total"]:
             anomalies.append(node)
-            if open_internal or open_external:
-                status_of[key] = "blocked"
-            else:
+            if not open_internal and not open_external:
                 status_of[key] = "ready_close"
                 active_rows.append(
                     (
-                        0,
+                        4,
                         100,
                         node,
                         "пора закрыть",
@@ -1085,9 +1131,24 @@ def render_epic_markdown(
                         "все подзадачи закрыты, блок OPEN",
                     )
                 )
-            continue
-        if open_internal or open_external:
-            status_of[key] = "blocked"
+                continue
+            if not linked_prs and not linked_workers:
+                status_of[key] = "blocked"
+                continue
+
+        if key in in_branch_keys:
+            merged_pr = in_branch_prs[key]
+            status_of[key] = "ready_close"
+            active_rows.append(
+                (
+                    0,
+                    0,
+                    node,
+                    "в ветке",
+                    "**в ветке**",
+                    f"PR #{merged_pr['number']} → {merged_pr['baseRefName']}",
+                )
+            )
             continue
 
         if linked_prs:
@@ -1123,7 +1184,7 @@ def render_epic_markdown(
                 prefix = f"PR #{pr['number']}" if index == 0 else f"#{pr['number']}"
                 note_parts.append(f"{prefix} ({ci or 'checks'})")
             note = ", ".join(note_parts)
-            active_rows.append((1, pct, node, stage, prog, note))
+            active_rows.append((3, pct, node, stage, prog, note))
         elif linked_workers:
             worker = linked_workers[0]
             status_of[key] = "in_progress"
@@ -1134,7 +1195,9 @@ def render_epic_markdown(
                 started = datetime.fromtimestamp(worker.started_at).astimezone().strftime("%H:%M")
                 prog = f"**в работе** (с {started})"
             note = f"{worker.name} ({tool})"
-            active_rows.append((1, 0, node, stage, prog, note))
+            active_rows.append((3, 0, node, stage, prog, note))
+        elif open_internal or open_external:
+            status_of[key] = "blocked"
         elif node["sub_total"] > 0 and node["sub_done"] > 0:
             pct = round(100 * node["sub_done"] / node["sub_total"])
             status_of[key] = "in_progress"
@@ -1146,7 +1209,7 @@ def render_epic_markdown(
                 remaining += f" +{len(open_leaves) - 3}"
             prog = f"`{node['sub_done']}/{node['sub_total']}` · **{pct}%**"
             note = f"осталось: {remaining}"
-            active_rows.append((1, pct, node, stage, prog, note))
+            active_rows.append((3, pct, node, stage, prog, note))
         elif "needs-info" in node["labels"] or "ready-for-human" in node["labels"]:
             status_of[key] = "human"
             stage = "ждёт человека"
@@ -1161,7 +1224,11 @@ def render_epic_markdown(
         else:
             status_of[key] = "ready"
             stage = "можно брать"
-            unblocks = [blocked for blocked in node["blocks"] if blocked in open_set]
+            unblocks = [
+                blocked
+                for blocked in node["blocks"]
+                if blocked in open_set and blocked not in in_branch_keys
+            ]
             if unblocks:
                 names = ", ".join(
                     _display_ref(blocked[0], blocked[1], local_repo) for blocked in unblocks[:3]
@@ -1172,11 +1239,11 @@ def render_epic_markdown(
             else:
                 note = "—"
             prog = f"`0/{node['sub_total']}` · **0%**" if node["sub_total"] else "**0%**"
-            active_rows.append((3, 0, node, stage, prog, note))
+            active_rows.append((1, 0, node, stage, prog, note))
 
     active_rows.sort(
         key=lambda row: (
-            row[0],
+            -row[0],
             -row[1],
             int(row[2]["wave"]),
             str(row[2]["repo"]),
@@ -1193,16 +1260,17 @@ def render_epic_markdown(
         f"### Статус эпика #{epic_num} — {issue['title']}",
         "",
     ]
+    branch_suffix = f", в ветке: {in_branch_count}" if in_branch_count > 0 else ""
     if has_nested:
         lines.append(
-            f"`{bar(task_done, task_total)}` **{task_done} из {task_total} конечных подзадач "
-            f"({task_pct}%)** · закрыто **{top_done}/{top_total}** блоков · "
-            f"*обновлено {now_str}*"
+            f"`{bar(done_or_branch, task_total)}` **{done_or_branch} из {task_total} конечных "
+            f"подзадач ({task_pct}%{branch_suffix})** · закрыто **{top_done}/{top_total}** "
+            f"блоков · *обновлено {now_str}*"
         )
     else:
         lines.append(
-            f"`{bar(top_done, top_total)}` **{top_done} из {top_total} задач ({task_pct}%)** · "
-            f"*обновлено {now_str}*"
+            f"`{bar(done_or_branch, top_total)}` **{done_or_branch} из {top_total} задач "
+            f"({task_pct}%{branch_suffix})** · *обновлено {now_str}*"
         )
     lines.append("")
 
@@ -1315,7 +1383,7 @@ def render_epic_markdown(
             lines.append(f"  class {','.join(ext_ids.values())} ext")
         lines.append("```")
         lines.append(
-            "<sub>🟢 закрыта · 💚 100% подзадач готово · 🟠 в работе · 🔵 можно брать · "
+            "<sub>🟢 закрыта · 💚 готово / в ветке · 🟠 в работе · 🔵 можно брать · "
             "🟣 ждёт человека · ⬜ ждёт блокеров</sub>"
         )
         lines.append("")
@@ -1383,7 +1451,11 @@ def render_epic_markdown(
         lines.append("|---|---|---|")
         for wave in sorted(waves):
             wave_nodes = waves[wave]
-            wave_done = sum(1 for item in wave_nodes if item["state"] == "CLOSED")
+            wave_done = sum(
+                1
+                for item in wave_nodes
+                if item["state"] == "CLOSED" or (item["repo"], item["num"]) in in_branch_keys
+            )
             wave_total = len(wave_nodes)
             wave_pct = round(100 * wave_done / wave_total) if wave_total else 0
             mark = "✅" if wave_done == wave_total else "🔄"
@@ -1420,6 +1492,23 @@ def _validate_epic_data(data: Mapping[str, Any], owner: str, repo: str, epic_num
         raise GitHubError(f"issue #{epic_num} not found in {owner}/{repo}")
     if not isinstance(data.get("pullRequests"), Mapping):
         raise GitHubError(f"missing pullRequests for {owner}/{repo}#{epic_num}")
+    if "mergedPullRequests" in data:
+        merged = data["mergedPullRequests"]
+        if merged is None:
+            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is null")
+        if not isinstance(merged, Mapping):
+            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is invalid")
+        merged_nodes = merged.get("nodes")
+        if merged_nodes is None:
+            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is null")
+        if not isinstance(merged_nodes, list):
+            raise GitHubError("incomplete GraphQL payload: mergedPullRequests is invalid")
+        for pr in merged_nodes:
+            if pr is None:
+                raise GitHubError("incomplete GraphQL payload: mergedPullRequests is null")
+            if not isinstance(pr, Mapping):
+                raise GitHubError("incomplete GraphQL payload: mergedPullRequests is invalid")
+            _require_conn_nodes(pr, "closingIssuesReferences", required=False)
     _require_conn_nodes(issue, "labels")
     for child in _require_conn_nodes(issue, "subIssues"):
         _require_conn_nodes(child, "labels")
