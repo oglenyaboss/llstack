@@ -1587,7 +1587,7 @@ def test_cli_spawn_writes_epic_and_issue_sidecars(
 ) -> None:
     write_config(paths, {"default": {"harness": "pi", "model": "prov/m1"}})
     cli.main(
-        ["spawn", "w1", "worker", "--epic", "#40", "--issue", "42"],
+        ["spawn", "w1", "worker", "--epic", "#040", "--issue", "042"],
         transport=fake_transport,
     )
     assert state.read_epic("w1") == "40"

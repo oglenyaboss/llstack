@@ -160,7 +160,7 @@ def _normalize_issue_number(label: str, value: str | None) -> str | None:
     digits = value[1:] if value.startswith("#") else value
     if not digits.isascii() or not digits.isdigit() or int(digits) <= 0:
         raise HdError(f"invalid --{label}: {value!r} (expected positive issue number)")
-    return digits
+    return str(int(digits))
 
 
 def record_spawn(
