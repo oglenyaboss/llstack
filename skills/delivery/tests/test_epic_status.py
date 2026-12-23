@@ -21,6 +21,7 @@ from epic_status import (  # noqa: E402
     GitHubClient,
     GitHubError,
     LiveWorker,
+    _validate_epic_data,
     discover_live_workers,
     escape_mermaid_label,
     is_pid_alive,
@@ -1644,3 +1645,353 @@ def test_round2_r7_concurrency_detects_disabled_flock(
     monkeypatch.setattr(fcntl, "flock", lambda fd, operation: None)
     overlap_broken, creates_broken = run_pair("hd-broken")
     assert overlap_broken or creates_broken != 1
+
+
+def merged_pr(
+    num: int,
+    *,
+    base: str = "epic/feature-x",
+    head: str = "feat/102-contract",
+    closing: tuple[Any, ...] = (),
+) -> dict[str, Any]:
+    refs: list[dict[str, Any]] = []
+    for entry in closing:
+        if isinstance(entry, tuple):
+            ref_num, ref_repo = entry
+            refs.append({"number": ref_num, "repository": {"nameWithOwner": ref_repo}})
+        else:
+            refs.append({"number": entry})
+    return {
+        "number": num,
+        "title": f"PR {num}",
+        "state": "MERGED",
+        "baseRefName": base,
+        "headRefName": head,
+        "closingIssuesReferences": {"nodes": refs},
+    }
+
+
+def test_epic_branch_r1_worker_and_open_pr_outrank_blocked() -> None:
+    children = [
+        top_node(102),
+        top_node(103, blocked_by=((102, "OPEN"),)),
+    ]
+    worker_md = render_epic_markdown(
+        "o",
+        "r",
+        40,
+        epic_data(40, "Epic", children=children),
+        workers=[live_worker("workerA", "103")],
+    )
+    assert "class N2 inProgress" in worker_md
+    assert "class N2 blocked" not in worker_md
+    assert "| #103 — Task 103 | `агент работает` |" in worker_md
+
+    pr_md = render_epic_markdown(
+        "o",
+        "r",
+        40,
+        epic_data(40, "Epic", children=children, prs=[open_pr(210, closing=(103,))]),
+    )
+    assert "class N2 inProgress" in pr_md
+    assert "class N2 blocked" not in pr_md
+    assert "| #103 — Task 103 | `PR зелёный` |" in pr_md
+
+
+def test_epic_branch_r2_merged_epic_pr_marks_in_branch_and_unblocks() -> None:
+    children = [
+        top_node(102),
+        top_node(103, blocked_by=((102, "OPEN"),)),
+    ]
+    data = epic_data(40, "Epic", children=children)
+    data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-contract")]
+    }
+    markdown = render_epic_markdown("o", "r", 40, data)
+    assert "1 из 2 задач (50%, в ветке: 1)" in markdown
+    assert "class N1 readyClose" in markdown
+    assert "class N2 ready" in markdown
+    assert "class N2 blocked" not in markdown
+    assert "| #102 — Task 102 | `в ветке` | **в ветке** | PR #200 → epic/feature-x |" in markdown
+    assert "✅ **Волна 0** | `1/1`" in markdown
+    assert "> [!WARNING]" not in markdown
+
+
+def test_epic_branch_r3_merged_non_epic_pr_ignored() -> None:
+    children = [
+        top_node(102),
+        top_node(103, blocked_by=((102, "OPEN"),)),
+    ]
+    data = epic_data(40, "Epic", children=children)
+    data["mergedPullRequests"] = {"nodes": [merged_pr(200, base="main", head="feat/102-contract")]}
+    markdown = render_epic_markdown("o", "r", 40, data)
+    assert "0 из 2 задач (0%)" in markdown
+    assert "`в ветке`" not in markdown
+    assert "в ветке: 1" not in markdown
+    assert "| #102 — Task 102 | `можно брать` |" in markdown
+    assert "class N2 blocked" in markdown
+
+    epic_data_same = epic_data(40, "Epic", children=children)
+    epic_data_same["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-contract")]
+    }
+    epic_markdown = render_epic_markdown("o", "r", 40, epic_data_same)
+    assert "class N1 readyClose" in epic_markdown
+
+
+def test_epic_branch_r4_active_worker_wins_over_in_branch() -> None:
+    children = [
+        top_node(101),
+        top_node(102, blocked_by=((101, "OPEN"),)),
+        top_node(103, blocked_by=((102, "OPEN"),)),
+    ]
+    data = epic_data(40, "Epic", children=children)
+    data["mergedPullRequests"] = {"nodes": [merged_pr(200)]}
+    worker_md = render_epic_markdown("o", "r", 40, data, workers=[live_worker("workerFix", "102")])
+    assert "class N2 inProgress" in worker_md
+    assert "| #102 — Task 102 | `агент работает` |" in worker_md
+    assert "| #102 — Task 102 | `в ветке` |" not in worker_md
+    assert "в ветке: 1" not in worker_md
+
+    pr_data = epic_data(
+        40,
+        "Epic",
+        children=children,
+        prs=[open_pr(201, closing=(102,))],
+    )
+    pr_data["mergedPullRequests"] = {"nodes": [merged_pr(200)]}
+    pr_md = render_epic_markdown("o", "r", 40, pr_data)
+    assert "class N2 inProgress" in pr_md
+    assert "| #102 — Task 102 | `PR зелёный` |" in pr_md
+    assert "| #102 — Task 102 | `в ветке` |" not in pr_md
+    assert "в ветке: 1" not in pr_md
+
+
+def test_epic_branch_r5_merged_pull_requests_payload_and_query(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import epic_status as module
+
+    query = module.GRAPHQL_QUERY
+    assert "mergedPullRequests:" in query
+    merged_section = query.split("mergedPullRequests:", 1)[1]
+    assert "pageInfo" not in merged_section
+    assert "states: MERGED" in merged_section
+    assert "baseRefName" in merged_section
+    assert "headRefName" in merged_section
+
+    omitted = render_epic_markdown("o", "r", 40, epic_data(40, "Epic", children=[top_node(42)]))
+    assert "| #42 — Task 42 | `можно брать` |" in omitted
+
+    data = epic_data(40, "Epic", children=[top_node(42)])
+    data["mergedPullRequests"] = None
+    client = FakeGitHubClient(data)
+    code = main(
+        ["sync", "--epic", "40", "--repo", "o/r", "--best-effort"],
+        client=client,
+        hd_cache=tmp_path / "hd",
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "epic_status: warning:" in captured.err
+    assert "mergedPullRequests is null" in captured.err
+    assert client.create_calls == []
+
+
+def test_review_fix_r1_nested_leaf_in_branch_progress_and_unblock() -> None:
+    children = [
+        top_node(101, leaves=(leaf(100, "CLOSED"), leaf(102, "OPEN"))),
+        top_node(103, blocked_by=((102, "OPEN"),)),
+    ]
+    data = epic_data(40, "Epic", children=children)
+    data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-part")]
+    }
+    markdown = render_epic_markdown("o", "r", 40, data)
+    assert "2 из 3 конечных подзадач (67%, в ветке: 1)" in markdown
+    assert "class N1 readyClose" in markdown
+    assert "class N2 ready" in markdown
+    assert "class N2 blocked" not in markdown
+    assert "EXT1" not in markdown
+    assert "> [!WARNING]" not in markdown
+
+    partial_children = [
+        top_node(101, leaves=(leaf(100, "CLOSED"), leaf(102, "OPEN"), leaf(104, "OPEN"))),
+        top_node(103, blocked_by=((101, "OPEN"),)),
+    ]
+    partial_data = epic_data(40, "Epic", children=partial_children)
+    partial_data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-part")]
+    }
+    partial_markdown = render_epic_markdown("o", "r", 40, partial_data)
+    assert "2/3" in partial_markdown
+    assert "осталось: #104" in partial_markdown
+    assert "осталось: #102" not in partial_markdown
+    assert "· 2/3" in partial_markdown
+
+
+def test_review_fix_r2_branch_issue_number_parser(tmp_path: Path) -> None:
+    children = [
+        top_node(49),
+        top_node(50, blocked_by=((49, "OPEN"),)),
+    ]
+    data = epic_data(45, "Epic", children=children)
+    data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/45-49")]
+    }
+    markdown = render_epic_markdown("o", "r", 45, data)
+    assert "class N1 readyClose" in markdown
+    assert "class N2 ready" in markdown
+
+    prose_children = [
+        top_node(3),
+        top_node(4, blocked_by=((3, "OPEN"),)),
+        top_node(102),
+    ]
+    prose_data = epic_data(40, "Epic", children=prose_children)
+    prose_data["mergedPullRequests"] = {
+        "nodes": [merged_pr(201, base="epic/feature-x", head="feat/102-python-3-support")]
+    }
+    prose_markdown = render_epic_markdown("o", "r", 40, prose_data)
+    assert "class N3 readyClose" in prose_markdown
+    assert "class N1 ready" in prose_markdown
+    assert "class N1 readyClose" not in prose_markdown
+    assert "class N2 blocked" in prose_markdown
+
+    open_data = epic_data(
+        40,
+        "Epic",
+        children=prose_children,
+        prs=[open_pr(210, head="feat/102-python-3-support")],
+    )
+    open_markdown = render_epic_markdown("o", "r", 40, open_data)
+    assert "class N3 inProgress" in open_markdown
+    assert "class N1 ready" in open_markdown
+    assert "class N2 blocked" in open_markdown
+
+    hd_cache = tmp_path / "hd"
+    write_worker(
+        hd_cache,
+        "s-branch",
+        "branch-worker",
+        worker_meta(5000),
+        sidecars={"cwd": "cwd-target"},
+    )
+    workers = discover_live_workers(
+        "acme",
+        "widget",
+        45,
+        {45, 49, 50},
+        hd_cache=hd_cache,
+        is_pid_alive_fn=lambda pid, _start: pid == 5000,
+        resolve_repo_fn=lambda cwd: "acme/widget" if cwd == "cwd-target" else None,
+        resolve_branch_fn=lambda cwd: "feat/45-49" if cwd == "cwd-target" else None,
+    )
+    assert [worker.issue for worker in workers] == ["49"]
+
+
+@pytest.mark.parametrize(
+    "merged_node",
+    [
+        {},
+        {
+            "number": 200,
+            "baseRefName": "epic/x",
+            "headRefName": "feat/42",
+            "closingIssuesReferences": {},
+        },
+        {
+            "number": None,
+            "baseRefName": "epic/x",
+            "headRefName": "feat/42",
+            "closingIssuesReferences": {"nodes": []},
+        },
+        {
+            "number": 200,
+            "baseRefName": "epic/x",
+            "headRefName": "feat/42",
+            "closingIssuesReferences": {"nodes": [{}]},
+        },
+    ],
+)
+def test_review_fix_r3_malformed_merged_prs_fail_closed(
+    merged_node: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = epic_data(40, "Epic", children=[top_node(42)])
+    data["mergedPullRequests"] = {"nodes": [merged_node]}
+    client = FakeGitHubClient(data)
+    code = main(
+        ["sync", "--epic", "40", "--repo", "o/r", "--best-effort"],
+        client=client,
+        hd_cache=tmp_path / "hd",
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "epic_status: warning:" in captured.err
+    assert client.create_calls == []
+
+
+def test_review_fix_r4_warning_excludes_in_branch_dependent() -> None:
+    children = [
+        top_node(101, leaves=(leaf(100, "CLOSED"),)),
+        top_node(102, blocked_by=((101, "OPEN"),)),
+    ]
+    data = epic_data(40, "Epic", children=children)
+    data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-work")]
+    }
+    markdown = render_epic_markdown("o", "r", 40, data)
+    assert "> [!WARNING]" in markdown
+    assert "держит #102" not in markdown
+
+
+def test_review_fix_trap_bool_and_epic_prose_prefix() -> None:
+    children = [top_node(3), top_node(4, blocked_by=((3, "OPEN"),))]
+    data = epic_data(45, "Epic", children=children)
+    data["mergedPullRequests"] = {
+        "nodes": [merged_pr(202, base="epic/feature-x", head="feat/45-python-3")]
+    }
+    markdown = render_epic_markdown("o", "r", 45, data)
+    assert "class N1 ready" in markdown
+    assert "class N1 readyClose" not in markdown
+    assert "| #3 — Task 3 | `можно брать` |" in markdown
+
+    bool_data = epic_data(40, "Epic", children=[top_node(42)])
+    bool_data["mergedPullRequests"] = {
+        "nodes": [
+            {
+                "number": True,
+                "baseRefName": "epic/x",
+                "headRefName": "feat/42",
+                "closingIssuesReferences": {"nodes": []},
+            }
+        ]
+    }
+    with pytest.raises(GitHubError):
+        _validate_epic_data(bool_data, "o", "r", 40)
+
+
+def test_review_fix_nested_leaf_active_work_suppresses_in_branch() -> None:
+    children = [top_node(101, leaves=(leaf(100, "CLOSED"), leaf(102, "OPEN")))]
+    data = epic_data(40, "Epic", children=children)
+    data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-part")]
+    }
+    worker_markdown = render_epic_markdown(
+        "o", "r", 40, data, workers=[live_worker("workerNested", "102")]
+    )
+    assert "| #101 — Task 101 | `агент работает` |" in worker_markdown
+    assert "| #101 — Task 101 | `в ветке` |" not in worker_markdown
+
+    pr_data = epic_data(
+        40,
+        "Epic",
+        children=children,
+        prs=[open_pr(210, closing=(102,))],
+    )
+    pr_data["mergedPullRequests"] = {
+        "nodes": [merged_pr(200, base="epic/feature-x", head="feat/102-part")]
+    }
+    pr_markdown = render_epic_markdown("o", "r", 40, pr_data)
+    assert "| #101 — Task 101 | `PR зелёный` |" in pr_markdown
+    assert "| #101 — Task 101 | `в ветке` |" not in pr_markdown
