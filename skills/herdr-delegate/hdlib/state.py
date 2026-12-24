@@ -606,6 +606,22 @@ def write_check_timeout_pending(name: str) -> None:
     path(name, "check-timeout-pending").touch()
 
 
+def scope_failed(name: str) -> bool:
+    return exists(name, "scope-failed")
+
+
+def write_scope_failed(name: str) -> None:
+    path(name, "scope-failed").touch()
+
+
+def read_base_diverged(name: str) -> bool:
+    return exists(name, "base-diverged")
+
+
+def write_base_diverged(name: str) -> None:
+    path(name, "base-diverged").touch()
+
+
 def read_red_skip_reason(name: str) -> str | None:
     reason = read(name, "red-skip-reason").strip()
     if reason:
@@ -649,6 +665,8 @@ TELEMETRY_SUFFIXES = (
     "ask-retried",
     "autofix-history",
     "gate-timings",
+    "scope-failed",
+    "base-diverged",
     "check-timed-out",
     "check-timeout-pending",
     "red-skip-reason",

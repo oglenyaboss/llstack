@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from . import env as environment
@@ -69,6 +70,34 @@ def _corrupt_result(name: str, target_id: str, detail: str = "") -> HdError:
     return HdError(f"corrupt result for {name} ({target_id}){suffix}")
 
 
+def _is_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_optional_int(value: object) -> bool:
+    return value is None or _is_int(value)
+
+
+def _is_string_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _require_gate_field(
+    name: str,
+    target_id: str,
+    gate_name: str,
+    gate: dict[str, object],
+    field: str,
+    valid: Callable[[object], bool],
+) -> None:
+    if field not in gate or not valid(gate[field]):
+        raise _corrupt_result(name, target_id, f"missing or invalid gates.{gate_name}.{field}")
+
+
 def _validate_result(parsed: object, *, name: str, target_id: str) -> None:
     if not isinstance(parsed, dict):
         raise _corrupt_result(name, target_id)
@@ -92,11 +121,26 @@ def _validate_result(parsed: object, *, name: str, target_id: str) -> None:
         gate = gate_map.get(gate_name)
         if not isinstance(gate, dict):
             raise _corrupt_result(name, target_id, f"missing or invalid gates.{gate_name}")
+        gate_data = {str(key): value for key, value in gate.items()}
         for flag in _GATE_BOOL_FIELDS:
-            if not isinstance(gate.get(flag), bool):
-                raise _corrupt_result(
-                    name, target_id, f"missing or invalid gates.{gate_name}.{flag}"
-                )
+            _require_gate_field(name, target_id, gate_name, gate_data, flag, _is_bool)
+        if gate_name == "check":
+            _require_gate_field(
+                name, target_id, gate_name, gate_data, "exit_code", _is_optional_int
+            )
+            _require_gate_field(name, target_id, gate_name, gate_data, "timed_out", _is_bool)
+        elif gate_name == "red":
+            _require_gate_field(
+                name, target_id, gate_name, gate_data, "exit_code", _is_optional_int
+            )
+        elif gate_name == "scope":
+            _require_gate_field(name, target_id, gate_name, gate_data, "changed", _is_string_list)
+            _require_gate_field(name, target_id, gate_name, gate_data, "outside", _is_string_list)
+            _require_gate_field(name, target_id, gate_name, gate_data, "base_diverged", _is_bool)
+        elif gate_name == "claims":
+            for field in ("cited", "bad", "absent", "found"):
+                _require_gate_field(name, target_id, gate_name, gate_data, field, _is_int)
+            _require_gate_field(name, target_id, gate_name, gate_data, "autofix_skipped", _is_bool)
 
 
 def cmd_result_json(name: str, *, ask_id: str | None = None) -> str:

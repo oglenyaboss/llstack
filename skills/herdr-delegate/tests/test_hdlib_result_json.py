@@ -404,3 +404,175 @@ def test_result_json_sanitizes_non_utf8_scope_paths(hd_env: HdEnv) -> None:
     assert scope["changed"] == [expected]
     assert scope["outside"] == [expected]
     assert scope["ok"] is False
+
+
+def _config_ui_critic(env: HdEnv) -> None:
+    (env.fake / "pi-models").write_text("prov m1\nprov strong\n", encoding="utf-8")
+    env.write_config(
+        {
+            "default": {"harness": "pi", "model": "prov/m1"},
+            "slots": {"uc": {"role": "ui-critic", "harness": "pi", "model": "prov/strong"}},
+        }
+    )
+
+
+def test_result_json_rejects_missing_or_invalid_gate_fields(hd_env: HdEnv) -> None:
+    _spawn(hd_env, "w1", "worker")
+    hd_env.hook(
+        "on-rpc-prompt",
+        "write_payload(target)\nturn(session, 'did it\\nSTATUS: done')\n",
+    )
+    _ask(
+        hd_env,
+        "w1",
+        "Do the work.\n\nCheck: `true`\nScope: `src/impl.txt`",
+    )
+    ask_id = _ask_id(hd_env, "w1")
+    stored = hd_env.run_dir / "results" / f"{ask_id}.json"
+    original: object = json.loads(stored.read_text(encoding="utf-8"))
+    assert isinstance(original, dict)
+
+    missing_check_code = copy.deepcopy(original)
+    del missing_check_code["gates"]["check"]["exit_code"]
+    stored.write_text(json.dumps(missing_check_code), encoding="utf-8")
+    rejected_check = hd_env.hd("result", "w1", "--json", "--ask-id", ask_id)
+    assert rejected_check.returncode == 1
+    assert rejected_check.output.startswith("hd:")
+    assert "corrupt result" in rejected_check.output
+    assert "gates.check.exit_code" in rejected_check.output
+
+    bad_scope_paths = copy.deepcopy(original)
+    bad_scope_paths["gates"]["scope"]["outside"] = "src/impl.txt"
+    stored.write_text(json.dumps(bad_scope_paths), encoding="utf-8")
+    rejected_scope = hd_env.hd("result", "w1", "--json", "--ask-id", ask_id)
+    assert rejected_scope.returncode == 1
+    assert rejected_scope.output.startswith("hd:")
+    assert "corrupt result" in rejected_scope.output
+    assert "gates.scope.outside" in rejected_scope.output
+
+    missing_claims_bad = copy.deepcopy(original)
+    del missing_claims_bad["gates"]["claims"]["bad"]
+    stored.write_text(json.dumps(missing_claims_bad), encoding="utf-8")
+    rejected_claims = hd_env.hd("result", "w1", "--json", "--ask-id", ask_id)
+    assert rejected_claims.returncode == 1
+    assert rejected_claims.output.startswith("hd:")
+    assert "corrupt result" in rejected_claims.output
+    assert "gates.claims.bad" in rejected_claims.output
+
+    bad_autofix_skipped = copy.deepcopy(original)
+    bad_autofix_skipped["gates"]["claims"]["autofix_skipped"] = "false"
+    stored.write_text(json.dumps(bad_autofix_skipped), encoding="utf-8")
+    rejected_autofix = hd_env.hd("result", "w1", "--json", "--ask-id", ask_id)
+    assert rejected_autofix.returncode == 1
+    assert rejected_autofix.output.startswith("hd:")
+    assert "corrupt result" in rejected_autofix.output
+    assert "gates.claims.autofix_skipped" in rejected_autofix.output
+
+    bool_not_int = copy.deepcopy(original)
+    bool_not_int["gates"]["claims"]["cited"] = True
+    stored.write_text(json.dumps(bool_not_int), encoding="utf-8")
+    rejected_int = hd_env.hd("result", "w1", "--json", "--ask-id", ask_id)
+    assert rejected_int.returncode == 1
+    assert rejected_int.output.startswith("hd:")
+    assert "gates.claims.cited" in rejected_int.output
+
+
+def test_result_json_ui_critic_unverifiable_diff_scope_ok_false(hd_env: HdEnv) -> None:
+    _config_ui_critic(hd_env)
+    _spawn(hd_env, "uc", "uc")
+    hd_env.hook(
+        "on-rpc-prompt",
+        ""
+        "state_file('uc.base').write_text('0' * 40 + '\\n', encoding='utf-8')\n"
+        "write_payload(target)\n"
+        "turn(session, 'STATUS: done')\n",
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    result = _result_json(hd_env, "uc")
+    gates = result["gates"]
+    assert isinstance(gates, dict)
+    scope = gates["scope"]
+    assert isinstance(scope, dict)
+    assert scope["ran"] is True
+    assert scope["ok"] is False
+    assert scope["outside"] == []
+
+
+def test_result_json_ui_critic_index_only_scope_ok_false(hd_env: HdEnv) -> None:
+    _config_ui_critic(hd_env)
+    _spawn(hd_env, "uc", "uc")
+    hd_env.hook(
+        "on-rpc-prompt",
+        ""
+        "Path('src/a.txt').write_text('staged\\n', encoding='utf-8')\n"
+        "subprocess.run(['git', 'add', 'src/a.txt'], check=True)\n"
+        "Path('src/a.txt').write_text('base\\n', encoding='utf-8')\n"
+        "write_payload(target)\n"
+        "turn(session, 'STATUS: done')\n",
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    result = _result_json(hd_env, "uc")
+    gates = result["gates"]
+    assert isinstance(gates, dict)
+    scope = gates["scope"]
+    assert isinstance(scope, dict)
+    assert scope["ran"] is True
+    assert scope["ok"] is False
+    assert scope["changed"] == []
+    assert scope["outside"] == []
+
+
+def test_result_json_ui_critic_provider_error_unverifiable_scope_ok_false(hd_env: HdEnv) -> None:
+    _config_ui_critic(hd_env)
+    _spawn(hd_env, "uc", "uc")
+    hd_env.hook(
+        "on-rpc-prompt",
+        ""
+        "state_file('uc.base').write_text('0' * 40 + '\\n', encoding='utf-8')\n"
+        "turn(session, 'partial', 'error', 'overloaded')\n",
+    )
+    answered = hd_env.hd("ask", "uc", "Critique the screen.")
+    assert answered.returncode == 0, answered.output
+    result = _result_json(hd_env, "uc")
+    gates = result["gates"]
+    assert isinstance(gates, dict)
+    scope = gates["scope"]
+    assert isinstance(scope, dict)
+    assert scope["ran"] is True
+    assert scope["ok"] is False
+    assert scope["outside"] == []
+
+
+def test_result_json_preserves_base_diverged_on_local_error(hd_env: HdEnv) -> None:
+    _spawn(hd_env, "w1", "worker")
+    hd_env.hook(
+        "on-rpc-prompt",
+        ""
+        "if attempt == 1:\n"
+        "    subprocess.run(\n"
+        "        ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com',\n"
+        "         'commit', '--amend', '-qm', 'new history'],\n"
+        "        check=True,\n"
+        "    )\n"
+        "    Path('src/evil.txt').write_text('evil\\n', encoding='utf-8')\n"
+        "    turn(session, 'STATUS: done')\n"
+        "else:\n"
+        "    prompt_failure('autofix send refused')\n",
+    )
+    failed = hd_env.hd(
+        "ask",
+        "w1",
+        "Do the work.\n\nCheck: `test -f src/missing.txt`\nScope: `src/a.txt`",
+    )
+    assert failed.returncode == 0, failed.output
+    assert "STATUS: local_error" in failed.output
+    result = _result_json(hd_env, "w1")
+    gates = result["gates"]
+    assert isinstance(gates, dict)
+    scope = gates["scope"]
+    assert isinstance(scope, dict)
+    assert scope["base_diverged"] is True
+    assert scope["outside"] == ["src/evil.txt"]
+    assert scope["ok"] is False

@@ -55,37 +55,6 @@ def _tree_snapshot(cwd: str) -> str:
         return ""
 
 
-def _empty_gate_set() -> dict[str, Any]:
-    return {
-        "check": {
-            "ran": False,
-            "ok": True,
-            "skipped": True,
-            "exit_code": None,
-            "timed_out": False,
-        },
-        "red": {"ran": False, "ok": True, "skipped": True, "exit_code": None},
-        "scope": {
-            "ran": False,
-            "ok": True,
-            "skipped": True,
-            "changed": [],
-            "outside": [],
-            "base_diverged": False,
-        },
-        "claims": {
-            "ran": False,
-            "ok": True,
-            "skipped": True,
-            "cited": 0,
-            "bad": 0,
-            "absent": 0,
-            "found": 0,
-            "autofix_skipped": False,
-        },
-    }
-
-
 def _claims_file_counts(name: str) -> tuple[int, int, int, int, int]:
     try:
         raw = state.path(name, "claims").read_text(encoding="utf-8", errors="replace")
@@ -124,7 +93,7 @@ def _recorded_gates(name: str) -> dict[str, Any]:
         or state.exists(name, "changed")
         or state.exists(name, "outside")
     )
-    scope_ok = not outside if scope_ran else True
+    scope_ok = not state.scope_failed(name) and (not outside if scope_ran else True)
     claims_ran = timings["claims_s"] is not None
     cited = bad = absent = found = missing_files = 0
     if claims_ran:
@@ -152,7 +121,7 @@ def _recorded_gates(name: str) -> dict[str, Any]:
             "skipped": not scope_ran,
             "changed": [_display_path(value) for value in changed],
             "outside": [_display_path(value) for value in outside],
-            "base_diverged": False,
+            "base_diverged": state.read_base_diverged(name),
         },
         "claims": {
             "ran": claims_ran,
@@ -1641,9 +1610,11 @@ def _settle_ask_inner(
                 fingerprint_cur_p: str | None = None
                 fingerprint_start = state.read_critic_state(name)
                 critic_scope_started = int(time.time())
+                critic_scope_failed_p = False
                 if not critic_base:
                     critic_kind_p = "inconclusive"
                     critic_reason_p = "missing base snapshot"
+                    critic_scope_failed_p = True
                     state.remove(name, "changed")
                     state.remove(name, "outside")
                 elif (
@@ -1658,6 +1629,7 @@ def _settle_ask_inner(
                         )
                     else:
                         critic_reason_p = "missing or moved HEAD"
+                    critic_scope_failed_p = True
                     state.remove(name, "changed")
                     state.remove(name, "outside")
                 else:
@@ -1666,6 +1638,7 @@ def _settle_ask_inner(
                     except HdError as diff_error_p:
                         critic_kind_p = "inconclusive"
                         critic_reason_p = str(diff_error_p)
+                        critic_scope_failed_p = True
                         state.remove(name, "changed")
                         state.remove(name, "outside")
                     else:
@@ -1682,14 +1655,17 @@ def _settle_ask_inner(
                         except HdError as fingerprint_error_p:
                             critic_kind_p = "inconclusive"
                             critic_reason_p = str(fingerprint_error_p)
+                            critic_scope_failed_p = True
                         else:
                             if fingerprint_start is None:
                                 critic_kind_p = "inconclusive"
                                 critic_reason_p = "missing critic state snapshot"
+                                critic_scope_failed_p = True
                     state.set_gate_timing(name, "scope_s", int(time.time()) - critic_scope_started)
                 if critic_kind_p is None and critic_changed:
                     critic_kind_p = "invalid"
                     critic_reason_p = f"{len(critic_changed)} file(s) changed during ui-critic ask"
+                    critic_scope_failed_p = True
                 if (
                     critic_kind_p is None
                     and fingerprint_start is not None
@@ -1698,6 +1674,7 @@ def _settle_ask_inner(
                 ):
                     critic_kind_p = "invalid"
                     critic_reason_p = "ui-critic modified git index or submodule state"
+                    critic_scope_failed_p = True
                 if critic_kind_p is not None:
                     if not critic_scope:
                         critic_scope = f"--- scope: unverifiable ({critic_reason_p})"
@@ -1709,6 +1686,10 @@ def _settle_ask_inner(
                     provider_outcome = "fail"
                 else:
                     state.write_critic_disposition(name, "provider_error", error)
+                if critic_scope_failed_p:
+                    state.write_scope_failed(name)
+                else:
+                    state.remove(name, "scope-failed")
                 journal.journal_ask(
                     name,
                     None,
@@ -1835,6 +1816,7 @@ def _settle_ask_inner(
     changed = state.read_lines(name, "changed")
     outside: list[str] = []
     scope_block = ""
+    scope_failed = False
     base_diverged = False
     base = state.read_base(name)
     start_head = state.read_head(name)
@@ -1864,6 +1846,7 @@ def _settle_ask_inner(
                 diff_error = str(error)
                 changed = []
                 outside = []
+                scope_failed = True
                 state.remove(name, "changed")
                 state.remove(name, "outside")
             else:
@@ -1874,6 +1857,7 @@ def _settle_ask_inner(
                 if outside:
                     scope_block += "\n" + _display_paths(outside)
         else:
+            scope_failed = True
             state.remove(name, "changed")
             state.remove(name, "outside")
             changed = []
@@ -1886,35 +1870,43 @@ def _settle_ask_inner(
                 fingerprint_cur = verify.git_state_fingerprint_strict(cwd)
             except HdError as fingerprint_exc:
                 fingerprint_error = str(fingerprint_exc)
+                scope_failed = True
             else:
                 if fingerprint_start is None:
                     fingerprint_error = "missing critic state snapshot"
+                    scope_failed = True
         critic_failure: tuple[str, str] | None = None
         if reply.reply_done(text) and not payload_ok:
             critic_failure = ("invalid", "OUTPUT_FILE is missing or empty")
         elif not base:
             critic_failure = ("inconclusive", "missing base snapshot")
+            scope_failed = True
         elif not start_head or not critic_cur_head or start_head != critic_cur_head:
             if start_head and critic_cur_head:
                 head_reason = f"HEAD moved ({start_head[:7]}..{critic_cur_head[:7]})"
             else:
                 head_reason = "missing or moved HEAD"
             critic_failure = ("inconclusive", head_reason)
+            scope_failed = True
         elif diff_error is not None:
             critic_failure = ("inconclusive", diff_error)
+            scope_failed = True
         elif fingerprint_error is not None:
             critic_failure = ("inconclusive", fingerprint_error)
+            scope_failed = True
         elif changed:
             critic_failure = (
                 "invalid",
                 f"{len(changed)} file(s) changed during ui-critic ask",
             )
+            scope_failed = True
         elif (
             fingerprint_start is not None
             and fingerprint_cur is not None
             and fingerprint_cur != fingerprint_start
         ):
             critic_failure = ("invalid", "ui-critic modified git index or submodule state")
+            scope_failed = True
         if critic_failure is not None:
             critic_kind, critic_reason = critic_failure
             state.write_critic_disposition(name, critic_kind, critic_reason)
@@ -1928,6 +1920,7 @@ def _settle_ask_inner(
             changed = verify.diff_changed_strict(cwd, base)
         except HdError as error:
             designer_unverifiable_reason = str(error)
+            scope_failed = True
             changed = []
             outside = []
             state.remove(name, "changed")
@@ -2008,8 +2001,17 @@ def _settle_ask_inner(
         state.remove(name, "outside")
         if role == "designer":
             designer_unverifiable_reason = "missing base snapshot"
+            scope_failed = True
             scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
 
+    if scope_failed:
+        state.write_scope_failed(name)
+    else:
+        state.remove(name, "scope-failed")
+    if base_diverged:
+        state.write_base_diverged(name)
+    else:
+        state.remove(name, "base-diverged")
     if scope_ran:
         state.set_gate_timing(name, "scope_s", int(time.time()) - scope_started)
     others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(transport))
@@ -2306,7 +2308,7 @@ def _settle_ask_inner(
         },
         "scope": {
             "ran": scope_ran,
-            "ok": not outside_paths if scope_ran else True,
+            "ok": not scope_failed and (not outside_paths if scope_ran else True),
             "skipped": not scope_ran,
             "changed": [_display_path(value) for value in changed],
             "outside": [_display_path(value) for value in outside_paths],
