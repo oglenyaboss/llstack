@@ -22,7 +22,7 @@ USAGE = (
             "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
             "hd wait [--any] <name...> [--timeout MS]",
             "hd validate <brief-file>",
-            "hd result <name>",
+            "hd result <name> [--json [--ask-id ID]]",
             "hd diff <name> [git diff args]",
             "hd peek <name> [lines]",
             "hd ls",
@@ -164,6 +164,34 @@ def _friction(arguments: Sequence[str]) -> tuple[str, str | None, str | None]:
     return positional[0], agent, kind
 
 
+def _result(arguments: Sequence[str], *, transport: WorkerTransport) -> str:
+    if not arguments or not arguments[0]:
+        usage()
+    name = arguments[0]
+    json_output = False
+    ask_id: str | None = None
+    index = 1
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--json":
+            if json_output:
+                usage()
+            json_output = True
+            index += 1
+        elif argument == "--ask-id":
+            if ask_id is not None or index + 1 >= len(arguments) or not arguments[index + 1]:
+                usage()
+            ask_id = arguments[index + 1]
+            index += 2
+        else:
+            usage()
+    if ask_id is not None and not json_output:
+        usage()
+    if json_output:
+        return inspector.cmd_result_json(name, ask_id=ask_id)
+    return inspector.print_result(name, transport=transport)
+
+
 def _validate(arguments: Sequence[str]) -> None:
     if len(arguments) != 1 or not arguments[0]:
         usage()
@@ -233,7 +261,7 @@ def dispatch(
     if command == "wait":
         return wait(arguments, transport)
     if command == "result":
-        return inspector.print_result(_one(arguments), transport=transport)
+        return _result(arguments, transport=transport)
     if command == "diff":
         if not arguments or not arguments[0]:
             usage()

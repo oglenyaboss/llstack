@@ -89,6 +89,33 @@ def exists(name: str, suffix: str) -> bool:
     return path(name, suffix).is_file()
 
 
+def _atomic_write(target: Path, value: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(value, encoding="utf-8")
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def result_path(ask_id: str) -> Path:
+    return environment.run_dir() / "results" / f"{ask_id}.json"
+
+
+def write_result(name: str, ask_id: str, payload: Mapping[str, Any]) -> None:
+    encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")) + "\n"
+    _atomic_write(result_path(ask_id), encoded)
+    _atomic_write(environment.run_dir() / f"{name}.last-result", f"{ask_id}\n")
+
+
+def read_last_result(name: str) -> str:
+    try:
+        return (environment.run_dir() / f"{name}.last-result").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
 def _int(value: str) -> int | None:
     return int(value) if value.strip().isdigit() else None
 
