@@ -51,6 +51,7 @@ After linking `goal.ts`, run `/reload`. Use `/goal Fix the import and verify it 
 - `/goal` shows the objective, status and usage. `/goal edit <text>` replaces the objective.
 - `/goal pause` stops work. `/goal resume` continues a paused or blocked goal. `/goal clear` removes it from the current branch.
 - `/goal --budget 50000 <text>` sets a soft limit on the lead's tokens, excluding workers. An in-flight turn and the wrap-up can exceed it. Use `/goal resume --budget 80000` to raise the total. No budget applies by default.
+- The agent may resume a blocked goal with `update_goal active` only after your fresh interactive reply actually removes the blocker; never automatically.
 
 Pi stores the goal on the session branch, so it survives compaction. When the lead would go idle with work left, Pi requests another turn. The lead checks the evidence and marks completion itself. This does not start a background process or grant permission to deploy.
 

@@ -74,6 +74,21 @@ function isExhausted(goal: GoalState): boolean {
 	return goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget;
 }
 
+interface PendingInput {
+	snapshotId: string;
+	sessionId: string;
+	text: string;
+	source: string;
+	priority: number;
+	seq: number;
+}
+
+function messageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.map((block) => (asRecord(block)?.text as string | undefined) ?? "").join("");
+}
+
 function latestGoal(ctx: ExtensionContext): { goal: GoalState | null; index: number; entries: SessionEntry[] } {
 	const entries = ctx.sessionManager.getBranch();
 	let index = -1;
@@ -148,7 +163,7 @@ function continuationContent(goal: GoalState, intro: string): string {
 		"Classify the previous goal turn as progress, a verified wait, or no progress. Before waiting on any handle, verify it is still live; an observation timeout alone is not a reason to restart work.",
 		"Verify each requirement against current authoritative evidence before treating it as done; green checks alone are not proof. Reuse valid evidence instead of repeating checks.",
 		"Mark blocked only after the same genuine blocker repeats for 3 consecutive goal turns, or immediately when only an owner decision, permission, or access can unblock and no safe independent work remains.",
-		"Call update_goal complete only with that evidence, paused only when the user explicitly asks, or blocked under that rule. Calling update_goal ends automatic continuation.",
+		"Call update_goal complete only with evidence, paused only when the user explicitly asks, blocked under that rule, or active only when a fresh delivered interactive human answer removes the blocker. Calling update_goal ends automatic continuation unless it resumes a blocked goal.",
 	].join("\n");
 }
 
@@ -201,6 +216,14 @@ export default function (pi: ExtensionAPI) {
 	if (isHdRpcSession(process.argv)) return;
 
 	let supersedingEdit = false;
+	let pendingInputs: PendingInput[] = [];
+	let blockedReplyGrant: PendingInput | null = null;
+	let inputSeq = 0;
+
+	function clearBlockedReplies(): void {
+		pendingInputs = [];
+		blockedReplyGrant = null;
+	}
 
 	function refreshStatus(ctx: ExtensionContext): void {
 		const { goal } = latestGoal(ctx);
@@ -208,6 +231,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function persist(ctx: ExtensionContext, state: GoalState | null): GoalState | null {
+		clearBlockedReplies();
 		pi.appendEntry(ENTRY_TYPE, state);
 		refreshStatus(ctx);
 		return state;
@@ -305,10 +329,10 @@ export default function (pi: ExtensionAPI) {
 		name: "update_goal",
 		label: "Update Goal",
 		description:
-			"End automatic continuation by marking the active goal complete, blocked, or paused. Call complete only after current evidence proves every requested requirement. Call paused only when the user explicitly requests a pause. Call blocked only after the same genuine technical blocker repeats for 3 consecutive goal turns (a fresh audit after resume), or immediately when only an owner permission, access, or decision can unblock and no safe independent work remains. update_goal cannot resume a goal or rewrite its objective.",
+			"End automatic continuation by marking the active goal complete, blocked, or paused, or resume a blocked goal by marking it active. Call complete only after current evidence proves every requirement. Call paused only when the user explicitly requests a pause. Call blocked only after the same genuine technical blocker repeats for 3 consecutive goal turns (a fresh audit after resume), or immediately when only an owner permission, access, or decision can unblock and no safe independent work remains. Call active only when a fresh interactive human answer delivered in this run actually removes the blocker; judge its meaning, not keywords, and never automatically. There is no direct blocked-to-complete transition. update_goal cannot rewrite its objective.",
 		parameters: {
 			type: "object",
-			properties: { status: { type: "string", enum: ["complete", "blocked", "paused"] } },
+			properties: { status: { type: "string", enum: ["complete", "blocked", "paused", "active"] } },
 			required: ["status"],
 			additionalProperties: false,
 		},
@@ -316,11 +340,23 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const record = validateToolParams(params, ["status"], ["status"]);
 			const status = record.status;
-			if (status !== "complete" && status !== "blocked" && status !== "paused") {
-				throw new Error('update_goal status must be one of "complete", "blocked", or "paused".');
+			if (status !== "complete" && status !== "blocked" && status !== "paused" && status !== "active") {
+				throw new Error('update_goal status must be one of "complete", "blocked", "paused", or "active".');
 			}
-			const { goal } = latestGoal(ctx);
+			const { goal, index, entries } = latestGoal(ctx);
 			if (!goal) throw new Error("update_goal requires an existing goal; there is none in this session branch.");
+			if (status === "active") {
+				if (goal.status !== "blocked") throw new Error(`update_goal active can only resume a blocked goal; this goal is ${goal.status}. Use /goal resume for paused or budget_limited goals.`);
+				if (isExhausted(goal)) throw new Error("Goal budget is exhausted; resume with a new total above tokens used via /goal resume --budget N.");
+				const grant = blockedReplyGrant;
+				const snapshotId = entries[index]?.id;
+				if (!grant || !snapshotId || grant.snapshotId !== snapshotId || grant.sessionId !== ctx.sessionManager.getSessionId() || !grant.text.trim()) {
+					throw new Error("update_goal active requires a fresh interactive human answer, delivered after this goal blocked, that actually removes the blocker; otherwise leave the goal blocked for /goal resume.");
+				}
+				const state: GoalState = { ...goal, status };
+				persist(ctx, state);
+				return toolResult(state);
+			}
 			if (goal.status !== "active") throw new Error(`update_goal cannot change a ${goal.status} goal; only an active goal can be updated.`);
 			const state: GoalState = { ...goal, status };
 			persist(ctx, state);
@@ -461,9 +497,62 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("session_start", (_event, ctx) => refreshStatus(ctx));
+	pi.on("session_start", (_event, ctx) => {
+		clearBlockedReplies();
+		refreshStatus(ctx);
+	});
 
-	pi.on("session_tree", (_event, ctx) => refreshStatus(ctx));
+	pi.on("session_tree", (_event, ctx) => {
+		clearBlockedReplies();
+		refreshStatus(ctx);
+	});
+
+	pi.on("session_shutdown", () => {
+		clearBlockedReplies();
+	});
+
+	pi.on("input", (event, ctx) => {
+		blockedReplyGrant = null;
+		if (ctx.mode !== "tui") {
+			pendingInputs = [];
+			return;
+		}
+		if (event.source !== "interactive" && event.source !== "extension" && event.source !== "rpc") {
+			pendingInputs = [];
+			return;
+		}
+		if (typeof event.text !== "string" || !event.text.trim()) return;
+		const { goal, index, entries } = latestGoal(ctx);
+		const snapshotId = goal?.status === "blocked" ? entries[index]?.id : undefined;
+		if (!snapshotId) {
+			pendingInputs = [];
+			return;
+		}
+		inputSeq += 1;
+		pendingInputs.push({ snapshotId, sessionId: ctx.sessionManager.getSessionId(), text: event.text, source: event.source, priority: event.streamingBehavior === "followUp" ? 1 : 0, seq: inputSeq });
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		if (event.message.role !== "user") return;
+		blockedReplyGrant = null;
+		const text = messageText(event.message.content).trim();
+		if (!text || pendingInputs.length === 0) return;
+		const first = pendingInputs.find((other) => other.priority === 0) ?? pendingInputs[0];
+		if (!first || first.text.trim() !== text) {
+			pendingInputs = [];
+			return;
+		}
+		const eligible = first.source === "interactive" && first.seq === inputSeq;
+		pendingInputs = pendingInputs.filter((other) => other !== first);
+		if (!eligible || first.sessionId !== ctx.sessionManager.getSessionId()) return;
+		const { goal, index, entries } = latestGoal(ctx);
+		if (!goal || goal.status !== "blocked" || entries[index]?.id !== first.snapshotId) return;
+		blockedReplyGrant = first;
+	});
+
+	pi.on("agent_start", () => {
+		blockedReplyGrant = null;
+	});
 
 	pi.on("turn_end", (event, ctx) => {
 		const wrap = budgetWrapUp(ctx, event);
@@ -472,6 +561,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
+		clearBlockedReplies();
 		if (!event.aborted || supersedingEdit) return;
 		const { goal } = latestGoal(ctx);
 		if (!goal || goal.status !== "active") return;
