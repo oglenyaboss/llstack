@@ -864,6 +864,32 @@ def _origin_url(repo_path: Path, runner: Runner) -> str:
     return ""
 
 
+def canonical_repo_key_for_path(
+    path: Any,
+    runner: Runner | None = None,
+    cache: dict[str, str] | None = None,
+) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    if cache is not None and text in cache:
+        return cache[text]
+    result = ""
+    expanded = os.path.expanduser(text)
+    if os.path.isabs(expanded):
+        url = _origin_url(Path(expanded), runner if runner is not None else _default_runner)
+        if url:
+            try:
+                normalized = schema.normalize_repo_key(url)
+            except ValueError:
+                normalized = ""
+            if "/" in normalized:
+                result = normalized
+    if cache is not None:
+        cache[text] = result
+    return result
+
+
 def _refs_containing(repo_path: Path, runner: Runner, sha: str) -> str:
     refs: list[str] = []
     completed = _run_git(

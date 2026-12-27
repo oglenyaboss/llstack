@@ -2004,20 +2004,20 @@ def _build_tasks(
         )
         row_raw = _raw_of(row)
         resolved = ""
-        for path_candidate in (
-            row.get("repo_root"),
-            row_raw.get("repo_root"),
-            row_raw.get("project"),
-            row_raw.get("cwd"),
-        ):
-            if isinstance(path_candidate, str) and path_candidate.strip():
-                resolved = _resolve_checkout_key(
-                    path_candidate, checkout_by_path, checkout_paths, checkout_cache
-                )
-                if resolved:
-                    break
-        keys = {k for k in (row_repo, resolved) if k}
-        for key in keys:
+        if "/" not in row_repo:
+            for path_candidate in (
+                row.get("repo_root"),
+                row_raw.get("repo_root"),
+                row_raw.get("project"),
+                row_raw.get("cwd"),
+            ):
+                if isinstance(path_candidate, str) and path_candidate.strip():
+                    resolved = _resolve_checkout_key(
+                        path_candidate, checkout_by_path, checkout_paths, checkout_cache
+                    )
+                    if resolved:
+                        break
+        for key in {k for k in (row_repo, resolved) if k}:
             asks_by_repo[key].append(row)
 
     leads_by_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2028,15 +2028,15 @@ def _build_tasks(
             row.get("repo_key") or ""
         )
         resolved = ""
-        for path_candidate in (row.get("cwd"), row.get("project")):
-            if isinstance(path_candidate, str) and path_candidate.strip():
-                resolved = _resolve_checkout_key(
-                    path_candidate, checkout_by_path, checkout_paths, checkout_cache
-                )
-                if resolved:
-                    break
-        keys = {k for k in (row_repo, resolved) if k}
-        for key in keys:
+        if "/" not in row_repo:
+            for path_candidate in (row.get("cwd"), row.get("project")):
+                if isinstance(path_candidate, str) and path_candidate.strip():
+                    resolved = _resolve_checkout_key(
+                        path_candidate, checkout_by_path, checkout_paths, checkout_cache
+                    )
+                    if resolved:
+                        break
+        for key in {k for k in (row_repo, resolved) if k}:
             leads_by_repo[key].append(row)
 
     def linked_for(
@@ -2048,7 +2048,8 @@ def _build_tasks(
         window_end_dt = parse_ts(window_end) or parse_ts(window_start)
         window_lo = window_start_dt - timedelta(hours=24) if window_start_dt is not None else None
         window_hi = window_end_dt + timedelta(hours=24) if window_end_dt is not None else None
-        if window_lo is not None or window_hi is not None:
+        has_window = window_lo is not None or window_hi is not None
+        if has_window:
             window_rows: list[dict[str, Any]] = []
             for row in base_rows:
                 moment = parse_ts(row.get("ts"))
@@ -2059,21 +2060,11 @@ def _build_tasks(
                 if window_hi is not None and moment > window_hi:
                     continue
                 window_rows.append(row)
-            if window_rows:
-                if head_ref:
-                    branch_rows = [
-                        row for row in window_rows if str(row.get("branch") or "") == head_ref
-                    ]
-                    matched_rows = branch_rows if branch_rows else window_rows
-                else:
-                    matched_rows = window_rows
-            else:
-                matched_rows = base_rows
-        elif head_ref:
-            branch_rows = [row for row in base_rows if str(row.get("branch") or "") == head_ref]
-            matched_rows = branch_rows if branch_rows else base_rows
         else:
-            matched_rows = base_rows
+            window_rows = list(base_rows)
+        matched_rows = window_rows
+        if head_ref and any(str(row.get("branch") or "") for row in window_rows):
+            matched_rows = [row for row in window_rows if str(row.get("branch") or "") == head_ref]
         matched_rows.sort(key=lambda r: (format_ts(r.get("ts")), str(r.get("event_id") or "")))
         matched_count = len(matched_rows)
         hd_ids: list[str] = []
@@ -2087,9 +2078,9 @@ def _build_tasks(
             lead_session = str(row.get("lead_session") or "")
             if lead_session and lead_session not in lead_ids and len(lead_ids) < 5:
                 lead_ids.append(lead_session)
-        if not lead_ids:
+        if not matched_rows and not head_ref:
             candidate_leads = leads_by_repo.get(normalized, []) if normalized else lead_sessions
-            if window_lo is not None or window_hi is not None:
+            if has_window:
                 window_leads: list[dict[str, Any]] = []
                 for row in candidate_leads:
                     started = parse_ts(row.get("started_at"))
@@ -2101,8 +2092,7 @@ def _build_tasks(
                     if window_lo is not None and ended is not None and ended < window_lo:
                         continue
                     window_leads.append(row)
-                if window_leads:
-                    candidate_leads = window_leads
+                candidate_leads = window_leads
             for row in candidate_leads:
                 session_id = str(row.get("session_id") or "")
                 if session_id and session_id not in lead_ids and len(lead_ids) < 5:
@@ -2239,7 +2229,7 @@ def _build_tasks(
         if pr_row is not None:
             hd_ids, lead_ids, hd_matched = linked_for(
                 repo_part,
-                "",
+                str(pr_row.get("head_ref") or ""),
                 cand_created_at,
                 cand_merged_at or cand_closed_at or cand_created_at,
             )
