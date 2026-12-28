@@ -285,7 +285,7 @@ describe("context-prune", () => {
 			structuredContent: { ok: true },
 		});
 
-		expect(api.emit("tool_result", toolResult(), makeCtx({ tokens: 60_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" }))).toBeUndefined();
+		expect(api.emit("tool_result", toolResult(), makeCtx({ tokens: 59_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" }))).toBeUndefined();
 
 		const first = api.emit("tool_result", toolResult(), makeCtx({ tokens: 223_000, contextWindow: 500_000, modelId: "gpt-6.2-sol" })) as Record<string, unknown>;
 		expect(lastText(first)).toBe("x\n[ctx: 223k/260k (86% of compact limit)]");
@@ -617,16 +617,28 @@ describe("context-prune", () => {
 		expect(api.sent.length).toBe(0);
 	});
 
-	test("R1 rejects a checkpoint saving ~71k tokens and queues one saving >=80k", async () => {
+	test("R1 enforces the exact 50k MIN_SAVED_TOKENS boundary", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-r1-")));
-		const low = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 85_000, projection: projection("p".repeat(340_000)) }));
+		const low = await callTool(
+			api,
+			"context_checkpoint",
+			{ handoff: "h".repeat(1_000) },
+			makeCtx({ tokens: 76_499, projection: projection("p".repeat(200_000)) }),
+		);
 		expect(low.isError).toBe(true);
 		expect(low.details?.reason).toBe("low_roi_checkpoint");
-		expect(low.details?.estSavedTokens).toBe(70_990);
-		const high = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 100_000, projection: projection("p".repeat(400_000)) }));
+		expect(low.details?.estRetainedTokens).toBe(26_500);
+		expect(low.details?.estSavedTokens).toBe(49_999);
+		const high = await callTool(
+			api,
+			"context_checkpoint",
+			{ handoff: "h".repeat(1_000) },
+			makeCtx({ tokens: 76_500, projection: projection("p".repeat(200_000)) }),
+		);
 		expect(high.isError).toBeUndefined();
 		expect(high.details?.ok).toBe(true);
-		expect(high.details?.estSavedTokens).toBe(85_990);
+		expect(high.details?.estRetainedTokens).toBe(26_500);
+		expect(high.details?.estSavedTokens).toBe(50_000);
 	});
 
 	test("R2 tool guidance gates on high context and queued result bars a repeat call", async () => {
@@ -724,7 +736,7 @@ describe("context-prune", () => {
 		expect(result.details?.estSavedTokens).toBe(81_990);
 	});
 
-	test("calibration: low-ceiling meter requires 80k tokens except for context_checkpoint", () => {
+	test("calibration: low-ceiling meter requires 60k tokens except for context_checkpoint", () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-low-ceiling-meter-")));
 		api.setSettings({ compaction: { modelOverrides: { "openai-codex/gpt-6.2-sol": { reserveTokens: 240_000 } } } });
 		const event = (toolName: string) => ({ toolName, content: [{ type: "text", text: "x" }] });
@@ -732,7 +744,7 @@ describe("context-prune", () => {
 			api.emit(
 				"tool_result",
 				event("bash"),
-				makeCtx({ tokens: 50_000, contextWindow: 300_000, modelId: "gpt-6.2-sol" }),
+				makeCtx({ tokens: 59_000, contextWindow: 300_000, modelId: "gpt-6.2-sol" }),
 			),
 		).toBeUndefined();
 		const high = api.emit(
@@ -759,6 +771,92 @@ describe("context-prune", () => {
 			expect(text).toContain("5–10");
 			expect(text).toContain("do not wait for compact limit pressure");
 		}
+	});
+
+	test("R1 ctxBefore 90k with ~1k handoff queues and tool_result at 62k emits meter", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r1-accept-")));
+		const queued = await callTool(
+			api,
+			"context_checkpoint",
+			{ handoff: "h".repeat(1_000) },
+			makeCtx({ tokens: 90_000, projection: projection("p".repeat(200_000)) }),
+		);
+		expect(queued.isError).toBeFalsy();
+		expect(queued.details?.ok).toBe(true);
+		expect(queued.details?.estRetainedTokens).toBe(26_500);
+		expect(queued.details?.estSavedTokens).toBe(63_500);
+		const patch = api.emit(
+			"tool_result",
+			{ toolName: "bash", content: [{ type: "text", text: "x" }] },
+			makeCtx({ tokens: 62_000, contextWindow: 500_000 }),
+		) as Record<string, unknown>;
+		expect(lastText(patch)).toBe("x\n[ctx: 62k/484k (13% of compact limit)]");
+	});
+
+	test("R2 active parallel workers do not block wave-boundary checkpoints when recorded in handoff", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r2-accept-")));
+		const tool = api.tools.get("context_checkpoint") ?? {};
+		const description = String(tool.description);
+		const guidelines = (tool.promptGuidelines as string[]).join("\n");
+		for (const text of [description, guidelines]) {
+			expect(text).toContain("Active parallel workers or agents do NOT block a wave-boundary checkpoint");
+			expect(text).toContain("each open lane's agent, worktree, PR, brief/payload path, and next step are captured in handoff");
+		}
+	});
+
+	test("R3 rejects ctxBefore 65k with ~25k retained as low ROI", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r3-accept-")));
+		const result = await callTool(
+			api,
+			"context_checkpoint",
+			{ handoff: HANDOFF },
+			makeCtx({ tokens: 65_000, projection: projection("p".repeat(168_000)) }),
+		);
+		expect(result.isError).toBe(true);
+		expect(result.details?.reason).toBe("low_roi_checkpoint");
+		expect(result.details?.estRetainedTokens).toBe(25_010);
+		expect(result.details?.estSavedTokens).toBe(39_990);
+	});
+
+	test("prompt-cache prefix: multi-turn fresh raw history replay stays prefix-stable", () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-prefix-")));
+		expect(api.handlers.get("context") ?? []).toEqual([]);
+		expect(api.handlers.get("context_with_system") ?? []).toEqual([]);
+		expect(api.handlers.get("before_agent_start") ?? []).toEqual([]);
+		const system: Event = { role: "system", content: "sys-zero" };
+		const turnMessages = (n: number): Event[] => [
+			{ role: "user", content: `user-${n}` },
+			{ role: "assistant", content: [{ type: "text", text: `assistant-${n}` }] },
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: `result-${n}` }] },
+		];
+		const raw1: Event[] = [system, ...turnMessages(1)];
+		const raw2: Event[] = [
+			system,
+			...turnMessages(1).slice(0, 2),
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "result-1\n[ctx: 62k/484k (13% of compact limit)]" }] },
+			...turnMessages(2),
+		];
+		const raw3: Event[] = [
+			system,
+			...turnMessages(1).slice(0, 2),
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "result-1\n[ctx: 62k/484k (13% of compact limit)]" }] },
+			...turnMessages(2).slice(0, 2),
+			{ role: "toolResult", toolName: "bash", content: [{ type: "text", text: "result-2\n[ctx: 110k/484k (23% of compact limit)]" }] },
+			...turnMessages(3),
+		];
+		const replay = (raw: Event[], tokens: number): Event[] => {
+			const latest = raw[raw.length - 1];
+			const patch = api.emit("tool_result", latest, makeCtx({ tokens, contextWindow: 500_000 })) as Record<string, unknown>;
+			expect(patch).toBeDefined();
+			return [...raw.slice(0, -1), { ...latest, content: patch.content }];
+		};
+		const turn1 = replay(raw1, 62_000);
+		const turn2 = replay(raw2, 110_000);
+		const turn3 = replay(raw3, 160_000);
+		expect(turn2.slice(0, turn1.length)).toEqual(turn1);
+		expect(turn3.slice(0, turn2.length)).toEqual(turn2);
+		expect(turn1[turn1.length - 1]?.content).toEqual(raw2[3]?.content);
+		expect((raw1[raw1.length - 1]?.content as Array<{ text?: string }>)[0]?.text).toBe("result-1");
 	});
 
 	test("R5 session_compact discards a pending checkpoint and stays quiet without one", async () => {

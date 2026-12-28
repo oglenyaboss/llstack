@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -46,6 +46,138 @@ _SETTLE_DEPTH: ContextVar[int] = ContextVar("hd_settle_depth", default=0)
 class Settlement:
     output: str
     settled: bool
+
+
+def _tree_snapshot(cwd: str) -> str:
+    try:
+        return gitops.snapshot_tree(cwd)
+    except HdError:
+        return ""
+
+
+def _claims_file_counts(name: str) -> tuple[int, int, int, int, int]:
+    try:
+        raw = state.path(name, "claims").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, 0, 0, 0, 0
+    lines = raw.splitlines()
+    if not lines:
+        return 0, 0, 0, 0, 0
+    fields = lines[0].split()
+    if len(fields) != 4 or not all(field.isdigit() for field in fields):
+        return 0, 0, 0, 0, 0
+    cited, bad, absent, found = int(fields[0]), int(fields[1]), int(fields[2]), int(fields[3])
+    missing_files = sum(1 for detail in lines[1 : bad + 1] if detail.endswith(": no such file"))
+    return cited, bad, absent, found, missing_files
+
+
+def _recorded_gates(name: str) -> dict[str, Any]:
+    timings = state.read_gate_timings(name)
+    check_exit = state.read(name, "check-exit")
+    cumulative_check_timed_out = state.check_timed_out(name)
+    check_timed_out = state.final_check_timed_out(name)
+    check_ran = (
+        state.exists(name, "check-exit")
+        or cumulative_check_timed_out
+        or timings["check_s"] is not None
+    )
+    check_fail = bool(check_exit.strip() and check_exit.strip() != "0")
+    check_code = int(check_exit.strip()) if check_exit.strip().isdigit() else None
+    red_exit = state.read(name, "red-exit")
+    red_exit_present = state.exists(name, "red-exit")
+    red_ran = red_exit_present or timings["red_s"] is not None
+    red_errored = red_ran and not red_exit_present
+    red_fail = red_exit.strip() == "0"
+    red_code = int(red_exit.strip()) if red_exit.strip().isdigit() else None
+    changed = state.read_lines(name, "changed")
+    outside = state.read_lines(name, "outside")
+    scope_ran = (
+        timings["scope_s"] is not None
+        or state.exists(name, "changed")
+        or state.exists(name, "outside")
+    )
+    scope_ok = not state.scope_failed(name) and (not outside if scope_ran else True)
+    claims_ran = timings["claims_s"] is not None
+    cited = bad = absent = found = missing_files = 0
+    if claims_ran:
+        cited, bad, absent, found, missing_files = _claims_file_counts(name)
+    claims_autofix = not (bad >= 20 and found == 0 and missing_files * 2 >= bad)
+    claims_fail = bool((bad and claims_autofix) or found)
+    claims_ok = not claims_fail and not (claims_ran and not claims_autofix and bad > 0)
+    return {
+        "check": {
+            "ran": check_ran,
+            "ok": not check_fail,
+            "skipped": not check_ran,
+            "exit_code": check_code,
+            "timed_out": check_timed_out,
+        },
+        "red": {
+            "ran": red_ran,
+            "ok": not red_fail and not red_errored,
+            "skipped": not red_ran,
+            "exit_code": red_code,
+        },
+        "scope": {
+            "ran": scope_ran,
+            "ok": scope_ok,
+            "skipped": not scope_ran,
+            "changed": [_display_path(value) for value in changed],
+            "outside": [_display_path(value) for value in outside],
+            "base_diverged": state.read_base_diverged(name),
+        },
+        "claims": {
+            "ran": claims_ran,
+            "ok": claims_ok,
+            "skipped": not claims_ran,
+            "cited": cited,
+            "bad": bad,
+            "absent": absent,
+            "found": found,
+            "autofix_skipped": not claims_autofix,
+        },
+    }
+
+
+def _persist_result(
+    name: str,
+    *,
+    ask_id: str,
+    status: str,
+    final_outcome: str,
+    gates: Mapping[str, Any],
+    replace_staged: bool = False,
+) -> None:
+    if not ask_id:
+        return
+    if state.result_path(ask_id).is_file():
+        still_open_current = (
+            state.read_ask_id(name) == ask_id
+            and state.exists(name, "ask-start")
+            and not state.exists(name, "ask-end")
+        )
+        if not (replace_staged and still_open_current):
+            if state.read_ask_id(name) == ask_id and state.read_last_result(name) != ask_id:
+                state.write_last_result(name, ask_id)
+            return
+    out = state.read_out(name)
+    cwd = state.read_cwd(name)
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "ask_id": ask_id,
+        "name": name,
+        "role": state.read_role(name),
+        "model": state.read_model(name),
+        "status": status,
+        "final_outcome": final_outcome,
+        "head": state.read_head(name),
+        "base_tree": state.read_base(name),
+        "tree_snapshot": _tree_snapshot(cwd),
+        "brief_path": journal._brief(out),
+        "payload_path": out,
+        "gates": dict(gates),
+    }
+    state.write_result(name, ask_id, payload)
 
 
 def _git_stdout(cwd: str, *args: str) -> tuple[int, str]:
@@ -337,6 +469,15 @@ def _prompt_turn(
         turn_id = transport.prompt(environment.run_dir(), name, message)
     except HdError as error:
         if close_on_error:
+            ask_id = state.read_ask_id(name)
+            if ask_id and state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+                _persist_result(
+                    name,
+                    ask_id=ask_id,
+                    status="STATUS: failed",
+                    final_outcome="fail",
+                    gates=_recorded_gates(name),
+                )
             state.close_ask(name)
         raise HdError(str(error)) from None
     state.write_turn_id(name, turn_id)
@@ -489,6 +630,7 @@ def dispatch_pending_prompt(
             dead = transport.probe(environment.run_dir(), name) == "dead"
             status_override = "STATUS: worker_exited" if dead else "STATUS: failed"
             state.archive_ask_attempt(name, transport)
+            outcome = "worker_exited" if dead else "fail"
             journal.journal_ask(
                 name,
                 None,
@@ -498,7 +640,14 @@ def dispatch_pending_prompt(
                 ctx="",
                 status_override=status_override,
                 timeout_s=_journal_timeout(deadline),
-                final_outcome="worker_exited" if dead else "fail",
+                final_outcome=outcome,
+            )
+            _persist_result(
+                name,
+                ask_id=state.read_ask_id(name),
+                status=status_override,
+                final_outcome=outcome,
+                gates=_recorded_gates(name),
             )
         state.close_ask(name)
         raise
@@ -654,13 +803,17 @@ def _read_brief_file(value: str) -> str:
         raise HdError(f"cannot read brief {target}: {error.strerror or error}") from None
 
 
-def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]:
+def _parse_ask_arguments(
+    arguments: Sequence[str],
+) -> tuple[str, str, int, bool, bool, bool]:
     if len(arguments) < 2 or not arguments[0] or not arguments[1]:
         _usage()
     name = arguments[0]
     brief = arguments[1]
     timeout = DEFAULT_TIMEOUT_MS
     no_wait = False
+    json_output = False
+    pinned_reviewer = False
     index = 2
     while index < len(arguments):
         flag = arguments[index]
@@ -675,13 +828,61 @@ def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]
         elif flag == "--no-wait":
             no_wait = True
             index += 1
+        elif flag == "--json":
+            json_output = True
+            index += 1
+        elif flag == "--pinned-reviewer":
+            pinned_reviewer = True
+            index += 1
         else:
             _usage()
-    return name, brief, timeout, no_wait
+    if json_output and not no_wait:
+        _usage()
+    if pinned_reviewer and not json_output:
+        _usage()
+    return name, brief, timeout, no_wait, json_output, pinned_reviewer
+
+
+def _validate_pinned_reviewer(name: str) -> None:
+    slot = state.read_slot(name)
+    role = state.read_role(name)
+    actual_model = state.read_model(name)
+    if slot != "review-a":
+        raise HdError(f"pinned reviewer requires slot review-a: {name} slot {slot or 'unknown'}")
+    if role != "reviewer":
+        raise HdError(f"pinned reviewer requires role reviewer: {name} role {role or 'unknown'}")
+    path = config.config_path()
+    cfg = config.load_config(path)
+    if not config.slot_known(cfg, slot):
+        raise HdError(f"pinned reviewer slot {slot} is not configured in {path}")
+    resolved = config.resolve_slot(cfg, slot)
+    if resolved.role != "reviewer":
+        raise HdError(
+            f"pinned reviewer requires slot {slot} role reviewer, resolves to {resolved.role}"
+        )
+    if not resolved.configured_model:
+        raise HdError(f"pinned reviewer requires an explicit model in slot {slot} config {path}")
+    if state.normalize_model(resolved.configured_model) != state.normalize_model(actual_model):
+        raise HdError(
+            f"pinned reviewer model mismatch for {name}: slot {slot} model"
+            f" {resolved.configured_model} != actual model {actual_model}"
+        )
+    if resolved.fallback:
+        raise HdError(
+            f"pinned reviewer forbids fallback for slot {slot}: resolved fallback must be empty"
+        )
+    try:
+        entries: Any = json.loads(state.read_fallback(name) or "[]")
+    except json.JSONDecodeError:
+        raise HdError(f"pinned reviewer invalid saved fallback for {name}") from None
+    if not isinstance(entries, list) or entries:
+        raise HdError(f"pinned reviewer forbids actual fallback for {name}")
 
 
 def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
-    name, brief, timeout, no_wait = _parse_ask_arguments(arguments)
+    name, brief, timeout, no_wait, json_output, pinned_reviewer = _parse_ask_arguments(arguments)
+    if pinned_reviewer:
+        _validate_pinned_reviewer(name)
     directory = environment.run_dir()
     prefix: list[str] = []
     brief_from_file = brief.startswith("@")
@@ -938,6 +1139,13 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
     deadline = time.monotonic() + timeout / 1000.0
     _prompt_turn(name, message, transport)
     if no_wait:
+        if json_output:
+            payload = {
+                "ask_id": expected_ask_id or state.read_ask_id(name),
+                "role": state.read_role(name) or role,
+                "model": state.read_model(name),
+            }
+            return json.dumps(payload, separators=(",", ":"))
         return "\n".join([*prefix, f"asked {name}"])
     turn = _wait_turn(name, deadline, transport)
     if turn is None:
@@ -1303,6 +1511,7 @@ def _settle_ask_inner(
     if resumed is not None:
         return resumed
     directory = environment.run_dir()
+    ask_id = expected_ask_id or state.read_ask_id(name)
     kind = _kind(name)
     if turn is None:
         turn = _wait_turn(name, deadline, transport)
@@ -1342,6 +1551,13 @@ def _settle_ask_inner(
                 timeout_s=_journal_timeout(deadline),
                 final_outcome="cancelled",
             )
+        _persist_result(
+            name,
+            ask_id=ask_id,
+            status="STATUS: cancelled",
+            final_outcome="cancelled",
+            gates=_recorded_gates(name),
+        )
         _report_outcome(name, "clear", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "worker_exited":
@@ -1372,6 +1588,13 @@ def _settle_ask_inner(
                 timeout_s=_journal_timeout(deadline),
                 final_outcome="worker_exited",
             )
+        _persist_result(
+            name,
+            ask_id=ask_id,
+            status="STATUS: worker_exited",
+            final_outcome="worker_exited",
+            gates=_recorded_gates(name),
+        )
         _report_outcome(name, "exit", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     if turn.status == "local_error":
@@ -1382,6 +1605,13 @@ def _settle_ask_inner(
             turn.error or "local error",
             f"agent={kind} model={state.read_model(name)}",
         ]
+        _persist_result(
+            name,
+            ask_id=ask_id,
+            status="STATUS: local_error",
+            final_outcome="fail",
+            gates=_recorded_gates(name),
+        )
         _report_outcome(name, "err", transport, deadline=deadline)
         return Settlement("\n".join(lines), True)
     text = turn.text or _reply_text(name, transport)
@@ -1448,6 +1678,8 @@ def _settle_ask_inner(
             state.write_provider_errors(name, merged_errors)
             state.archive_ask_attempt(name, transport)
             state.write_reply_text(name, "STATUS: provider_error")
+            provider_status = "STATUS: provider_error"
+            provider_outcome = "provider_error"
             if state.read_role(name) == "ui-critic":
                 critic_kind_p: str | None = None
                 critic_reason_p = ""
@@ -1460,9 +1692,11 @@ def _settle_ask_inner(
                 fingerprint_cur_p: str | None = None
                 fingerprint_start = state.read_critic_state(name)
                 critic_scope_started = int(time.time())
+                critic_scope_failed_p = False
                 if not critic_base:
                     critic_kind_p = "inconclusive"
                     critic_reason_p = "missing base snapshot"
+                    critic_scope_failed_p = True
                     state.remove(name, "changed")
                     state.remove(name, "outside")
                 elif (
@@ -1477,6 +1711,7 @@ def _settle_ask_inner(
                         )
                     else:
                         critic_reason_p = "missing or moved HEAD"
+                    critic_scope_failed_p = True
                     state.remove(name, "changed")
                     state.remove(name, "outside")
                 else:
@@ -1485,6 +1720,7 @@ def _settle_ask_inner(
                     except HdError as diff_error_p:
                         critic_kind_p = "inconclusive"
                         critic_reason_p = str(diff_error_p)
+                        critic_scope_failed_p = True
                         state.remove(name, "changed")
                         state.remove(name, "outside")
                     else:
@@ -1501,14 +1737,17 @@ def _settle_ask_inner(
                         except HdError as fingerprint_error_p:
                             critic_kind_p = "inconclusive"
                             critic_reason_p = str(fingerprint_error_p)
+                            critic_scope_failed_p = True
                         else:
                             if fingerprint_start is None:
                                 critic_kind_p = "inconclusive"
                                 critic_reason_p = "missing critic state snapshot"
+                                critic_scope_failed_p = True
                     state.set_gate_timing(name, "scope_s", int(time.time()) - critic_scope_started)
                 if critic_kind_p is None and critic_changed:
                     critic_kind_p = "invalid"
                     critic_reason_p = f"{len(critic_changed)} file(s) changed during ui-critic ask"
+                    critic_scope_failed_p = True
                 if (
                     critic_kind_p is None
                     and fingerprint_start is not None
@@ -1517,6 +1756,7 @@ def _settle_ask_inner(
                 ):
                     critic_kind_p = "invalid"
                     critic_reason_p = "ui-critic modified git index or submodule state"
+                    critic_scope_failed_p = True
                 if critic_kind_p is not None:
                     if not critic_scope:
                         critic_scope = f"--- scope: unverifiable ({critic_reason_p})"
@@ -1524,8 +1764,14 @@ def _settle_ask_inner(
                     lines.append(critic_scope)
                     lines.append(f"--- critic: {critic_kind_p} ({critic_reason_p})")
                     state.write_critic_disposition(name, critic_kind_p, critic_reason_p)
+                    provider_status = f"STATUS: {critic_kind_p}"
+                    provider_outcome = "fail"
                 else:
                     state.write_critic_disposition(name, "provider_error", error)
+                if critic_scope_failed_p:
+                    state.write_scope_failed(name)
+                else:
+                    state.remove(name, "scope-failed")
                 journal.journal_ask(
                     name,
                     None,
@@ -1553,6 +1799,13 @@ def _settle_ask_inner(
                     timeout_s=_journal_timeout(deadline),
                     final_outcome="provider_error",
                 )
+            _persist_result(
+                name,
+                ask_id=ask_id,
+                status=provider_status,
+                final_outcome=provider_outcome,
+                gates=_recorded_gates(name),
+            )
             _report_outcome(
                 name,
                 "fail" if lines and lines[0] == "STATUS: failed" else "err",
@@ -1606,8 +1859,11 @@ def _settle_ask_inner(
     }
     check_env.update(wt.worktree_env(cwd))
     gate_start = int(time.time())
+    check_ran = False
+    check_timed_out = False
     if check and role != "ui-critic":
         _report_phase(name, "check", transport, deadline=deadline)
+        check_ran = True
         check_started = int(time.time())
         check_budget_s = _gate_timeout(deadline)
         verify._LAST_CHECK_TIMED_OUT.value = None
@@ -1626,6 +1882,7 @@ def _settle_ask_inner(
         if check_timed_out:
             state.write_check_timed_out(name)
             state.write_check_timeout_pending(name)
+        state.write_final_check_timed_out(name, check_timed_out)
         state.set_gate_timing(name, "check_s", int(time.time()) - check_started)
         if not check_timed_out:
             state.remove(name, "check-timeout-pending")
@@ -1637,12 +1894,14 @@ def _settle_ask_inner(
         check_block = "\n".join(block_lines)
     else:
         state.remove(name, "check-exit")
+        state.write_final_check_timed_out(name, False)
 
     scope_started = int(time.time())
     scope_ran = False
     changed = state.read_lines(name, "changed")
     outside: list[str] = []
     scope_block = ""
+    scope_failed = False
     base_diverged = False
     base = state.read_base(name)
     start_head = state.read_head(name)
@@ -1672,6 +1931,7 @@ def _settle_ask_inner(
                 diff_error = str(error)
                 changed = []
                 outside = []
+                scope_failed = True
                 state.remove(name, "changed")
                 state.remove(name, "outside")
             else:
@@ -1682,6 +1942,7 @@ def _settle_ask_inner(
                 if outside:
                     scope_block += "\n" + _display_paths(outside)
         else:
+            scope_failed = True
             state.remove(name, "changed")
             state.remove(name, "outside")
             changed = []
@@ -1694,35 +1955,43 @@ def _settle_ask_inner(
                 fingerprint_cur = verify.git_state_fingerprint_strict(cwd)
             except HdError as fingerprint_exc:
                 fingerprint_error = str(fingerprint_exc)
+                scope_failed = True
             else:
                 if fingerprint_start is None:
                     fingerprint_error = "missing critic state snapshot"
+                    scope_failed = True
         critic_failure: tuple[str, str] | None = None
         if reply.reply_done(text) and not payload_ok:
             critic_failure = ("invalid", "OUTPUT_FILE is missing or empty")
         elif not base:
             critic_failure = ("inconclusive", "missing base snapshot")
+            scope_failed = True
         elif not start_head or not critic_cur_head or start_head != critic_cur_head:
             if start_head and critic_cur_head:
                 head_reason = f"HEAD moved ({start_head[:7]}..{critic_cur_head[:7]})"
             else:
                 head_reason = "missing or moved HEAD"
             critic_failure = ("inconclusive", head_reason)
+            scope_failed = True
         elif diff_error is not None:
             critic_failure = ("inconclusive", diff_error)
+            scope_failed = True
         elif fingerprint_error is not None:
             critic_failure = ("inconclusive", fingerprint_error)
+            scope_failed = True
         elif changed:
             critic_failure = (
                 "invalid",
                 f"{len(changed)} file(s) changed during ui-critic ask",
             )
+            scope_failed = True
         elif (
             fingerprint_start is not None
             and fingerprint_cur is not None
             and fingerprint_cur != fingerprint_start
         ):
             critic_failure = ("invalid", "ui-critic modified git index or submodule state")
+            scope_failed = True
         if critic_failure is not None:
             critic_kind, critic_reason = critic_failure
             state.write_critic_disposition(name, critic_kind, critic_reason)
@@ -1736,6 +2005,7 @@ def _settle_ask_inner(
             changed = verify.diff_changed_strict(cwd, base)
         except HdError as error:
             designer_unverifiable_reason = str(error)
+            scope_failed = True
             changed = []
             outside = []
             state.remove(name, "changed")
@@ -1816,8 +2086,17 @@ def _settle_ask_inner(
         state.remove(name, "outside")
         if role == "designer":
             designer_unverifiable_reason = "missing base snapshot"
+            scope_failed = True
             scope_block = f"--- scope: unverifiable ({designer_unverifiable_reason})"
 
+    if scope_failed:
+        state.write_scope_failed(name)
+    else:
+        state.remove(name, "scope-failed")
+    if base_diverged:
+        state.write_base_diverged(name)
+    else:
+        state.remove(name, "base-diverged")
     if scope_ran:
         state.set_gate_timing(name, "scope_s", int(time.time()) - scope_started)
     others = gates.run_concurrent(name, run_dir=directory, cwd=cwd, alive=_alive_name(transport))
@@ -1851,6 +2130,7 @@ def _settle_ask_inner(
     if role in ("ui-critic", "designer"):
         _clear_red_artifacts(name)
     red_started = int(time.time())
+    red_errored = False
     try:
         if role not in ("ui-critic", "designer"):
             if (
@@ -1885,6 +2165,7 @@ def _settle_ask_inner(
         _check_deadline(deadline)
         raise
     except HdError as red_error:
+        red_errored = True
         state.set_gate_timing(name, "red_s", int(time.time()) - red_started)
         _check_deadline(deadline)
         (directory / f"{name}.red-exit").unlink(missing_ok=True)
@@ -2091,6 +2372,52 @@ def _settle_ask_inner(
         final_outcome = "ok"
     else:
         final_outcome = "fail"
+    check_code = int(check_exit.strip()) if check_exit.strip().isdigit() else None
+    red_code = int(red_exit.strip()) if red_exit.strip().isdigit() else red_rc
+    red_ran = red_rc is not None or red_errored
+    claims_ran = claims is not None
+    claims_ok = not claims_fail and not (claims_ran and not claims_autofix and bad > 0)
+    gates_payload: dict[str, Any] = {
+        "check": {
+            "ran": check_ran,
+            "ok": not check_fail,
+            "skipped": not check_ran,
+            "exit_code": check_code,
+            "timed_out": check_timed_out,
+        },
+        "red": {
+            "ran": red_ran,
+            "ok": not red_fail and not red_errored,
+            "skipped": not red_ran,
+            "exit_code": red_code,
+        },
+        "scope": {
+            "ran": scope_ran,
+            "ok": not scope_failed and (not outside_paths if scope_ran else True),
+            "skipped": not scope_ran,
+            "changed": [_display_path(value) for value in changed],
+            "outside": [_display_path(value) for value in outside_paths],
+            "base_diverged": base_diverged,
+        },
+        "claims": {
+            "ran": claims_ran,
+            "ok": claims_ok,
+            "skipped": not claims_ran,
+            "cited": claims.cited if claims is not None else 0,
+            "bad": bad,
+            "absent": claims.absent if claims is not None else 0,
+            "found": found,
+            "autofix_skipped": not claims_autofix,
+        },
+    }
+    status_text = f"STATUS: {critic_kind}" if critic_kind is not None else reply.status_line(text)
+    _persist_result(
+        name,
+        ask_id=ask_id,
+        status=status_text,
+        final_outcome=final_outcome,
+        gates=gates_payload,
+    )
     state.archive_ask_attempt(name, transport)
     journal.journal_ask(
         name,

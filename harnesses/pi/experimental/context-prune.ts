@@ -63,13 +63,13 @@ export interface ContextPruneDeps {
 
 const DEFAULT_LOG_DIR = join(homedir(), ".pi", "agent", "context-prune-logs");
 const DEFAULT_RESERVE_TOKENS = 16_384;
-const MIN_SAVED_TOKENS = 80_000;
+const MIN_SAVED_TOKENS = 50_000;
 const MAX_RETAINED_TO_SAVED_RATIO = 0.85;
 const MIN_BASE_OVERHEAD_TOKENS = 10_000;
 const MAX_BASE_OVERHEAD_TOKENS = 24_000;
 const FALLBACK_BASE_OVERHEAD_TOKENS = 12_000;
 const HANDOFF_BUFFER_TOKENS = 2_000;
-const METER_HIGH_TOKENS = 80_000;
+const METER_HIGH_TOKENS = 60_000;
 const METER_EVERY_N_RESULTS = 5;
 const ESTIMATED_IMAGE_CHARS = 4800;
 
@@ -472,12 +472,12 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			label: "Context Checkpoint",
 			executionMode: "sequential",
 			description:
-				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Use on a clean phase boundary (merged PR, completed research/discovery, topic switch) once the [ctx: ...] meter appears, older raw context is no longer needed, and more than ~5–10 turns of work remain — a single cold turn pays back in roughly 5–10 cached turns, so do not wait for compact limit pressure; do not call on small contexts, mid-phase, with only a few turns left, or right after a recent checkpoint. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Defer the call if a live parallel task still depends on unrecorded raw output from earlier turns.",
+				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Use on a clean phase boundary (merged PR, completed research/discovery, topic switch) once the [ctx: ...] meter appears, older raw context is no longer needed, and more than ~5–10 turns of work remain — a single cold turn pays back in roughly 5–10 cached turns, so do not wait for compact limit pressure; do not call on small contexts, mid-phase, with only a few turns left, or right after a recent checkpoint. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Active parallel workers or agents do NOT block a wave-boundary checkpoint as long as each open lane's agent, worktree, PR, brief/payload path, and next step are captured in handoff; defer the call only if a live parallel task still depends on unrecorded raw output from earlier turns.",
 			promptSnippet: "Checkpoint the earlier conversation into a structured handoff with a native compaction at turn end",
 			promptGuidelines: [
 				"Call context_checkpoint for ROI on a clean phase boundary (merged PR, completed research/discovery, topic switch) once the [ctx: ...] meter appears, older raw context is no longer needed, and more than ~5–10 turns of work remain — do not wait for compact limit pressure; do not call on small contexts, mid-phase or mid-discussion, when only a few turns remain, and never again right after a checkpoint was already queued or applied.",
 				"Before calling context_checkpoint, write handoff as a structured handoff that carries the current goal and binding constraints, completed work (PRs/SHAs/branches), every open or parallel lane on one line with agent/worktree/PR/brief and payload paths/next step, and the active skill paths needed to continue.",
-				"Defer context_checkpoint if a live parallel task still depends on unrecorded raw output from earlier turns; raw history stays on disk and can still be read from files.",
+				"Active parallel workers or agents do NOT block a wave-boundary checkpoint as long as each open lane's agent, worktree, PR, brief/payload path, and next step are captured in handoff. Defer context_checkpoint only if a live parallel task still depends on unrecorded raw output from earlier turns; raw history stays on disk and can still be read from files.",
 			],
 			parameters: {
 				type: "object",
