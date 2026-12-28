@@ -533,6 +533,7 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                 status="STATUS: stopped",
                 final_outcome="stopped",
                 gates=ask_module._recorded_gates(name),
+                replace_staged=True,
             )
             journal.journal_ask(
                 name,

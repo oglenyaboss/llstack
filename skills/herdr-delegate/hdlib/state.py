@@ -103,10 +103,14 @@ def result_path(ask_id: str) -> Path:
     return environment.run_dir() / "results" / f"{ask_id}.json"
 
 
+def write_last_result(name: str, ask_id: str) -> None:
+    _atomic_write(environment.run_dir() / f"{name}.last-result", f"{ask_id}\n")
+
+
 def write_result(name: str, ask_id: str, payload: Mapping[str, Any]) -> None:
     encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")) + "\n"
     _atomic_write(result_path(ask_id), encoded)
-    _atomic_write(environment.run_dir() / f"{name}.last-result", f"{ask_id}\n")
+    write_last_result(name, ask_id)
 
 
 def read_last_result(name: str) -> str:

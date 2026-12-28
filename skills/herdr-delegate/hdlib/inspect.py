@@ -160,6 +160,14 @@ def cmd_result_json(name: str, *, ask_id: str | None = None) -> str:
         raise HdError(f"no result for {name}")
     if not _ASK_ID.fullmatch(target_id):
         raise HdError(f"invalid ask_id {target_id}")
+    if (
+        target_id == state.read_ask_id(name)
+        and state.exists(name, "ask-start")
+        and not state.exists(name, "ask-end")
+    ):
+        if ask_id is not None:
+            raise HdError(f"no result for ask_id {target_id}")
+        raise HdError(f"no result for {name} (ask_id {target_id})")
     target = state.result_path(target_id)
     try:
         raw = target.read_text(encoding="utf-8")

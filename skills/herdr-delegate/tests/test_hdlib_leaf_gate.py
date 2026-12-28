@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import copy
 import json
+import time
+from pathlib import Path
 from typing import Any
 
 import hdlib.ask as ask
 import hdlib.inspect as inspector
+import hdlib.journal as journal_module
 import hdlib.spawn as spawn_module
 import hdlib.state as state
 import pytest
 from conftest import FakeTransport, HdEnv
 from hdlib import env as environment
 from hdlib.errors import HdError
+from hdlib.transport import TurnResult
 
 
 def _spawn(env: HdEnv, name: str, role: str, *extra: str) -> None:
@@ -36,6 +40,110 @@ def _done_hook(env: HdEnv) -> None:
         "on-rpc-prompt",
         "write_payload(target)\nturn(session, 'did it\\nSTATUS: done')\n",
     )
+
+
+def _activate_hd_env(hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(hd_env.home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(hd_env.cache))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(hd_env.root / "config-home"))
+    monkeypatch.setenv("HD_CONFIG", str(hd_env.config_path))
+    monkeypatch.delenv("HD_SESSION", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    monkeypatch.setenv("HERDR_PANE_ID", "test:p0")
+    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1")
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    for var in ("HD_HARNESS", "HD_MODEL", "HD_THINKING", "HD_PI_EXTENSIONS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(hd_env.repo)
+    run_dir = environment.run_dir()
+    assert run_dir == hd_env.run_dir
+    return run_dir
+
+
+def _in_memory_worker(
+    hd_env: HdEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    *,
+    role: str = "worker",
+    slot: str | None = None,
+    model: str = "prov/m1",
+) -> tuple[FakeTransport, Path]:
+    run_dir = _activate_hd_env(hd_env, monkeypatch)
+    fake = FakeTransport(run_dir)
+    fake.add_worker(name, state="idle")
+    state.write_role(name, role)
+    state.write_slot(name, slot or role)
+    state.write_kind(name, "pi")
+    state.write_model(name, model)
+    state.write_cwd(name, str(hd_env.repo))
+    state.write_raw(name, "fallback", "[]\n")
+    return fake, run_dir
+
+
+def _seed_payload(name: str, ask_id: str, *, role: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "ask_id": ask_id,
+        "name": name,
+        "role": role,
+        "model": "prov/m1",
+        "status": "STATUS: done",
+        "final_outcome": "ok",
+        "head": "",
+        "base_tree": "",
+        "tree_snapshot": "",
+        "brief_path": "",
+        "payload_path": "",
+        "gates": ask._recorded_gates(name),
+    }
+
+
+def _retry_turn(fake: FakeTransport, name: str, turn_id: int | None) -> TurnResult:
+    worker = fake.workers[name]
+    return TurnResult(
+        turn_id=turn_id or 0,
+        generation=worker.generation,
+        status="done",
+        text="done\nSTATUS: done",
+        error=None,
+        ctx="",
+        blocked_ui=None,
+        session_file=worker.session_file,
+    )
+
+
+def _interrupted_reviewer(
+    hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch
+) -> tuple[FakeTransport, Path, str, str, str, int | None, dict[str, bool]]:
+    fake, run_dir = _in_memory_worker(hd_env, monkeypatch, "rva", role="reviewer")
+    historical_id = "a" * 32
+    state.write_result("rva", historical_id, _seed_payload("rva", historical_id, role="reviewer"))
+
+    def hook(name: str, text: str, turn_id: int) -> None:
+        for line in text.splitlines():
+            if line.startswith("OUTPUT_FILE: "):
+                Path(line[len("OUTPUT_FILE: ") :]).write_text("No findings.\n", encoding="utf-8")
+        return None
+
+    fake.prompt_hook = hook
+    asked = ask.cmd_ask(["rva", "Review HEAD.", "--no-wait"], fake)
+    assert asked == "asked rva"
+    current_id = state.read_ask_id("rva")
+    review_id = state.read_review_id("rva")
+    turn_id = state.read_turn_id("rva")
+    flag = {"raise": True}
+    original_journal = journal_module.journal_ask
+
+    def flaky_journal(*args: Any, **kwargs: Any) -> Any:
+        if flag["raise"]:
+            raise RuntimeError("interrupted")
+        return original_journal(*args, **kwargs)
+
+    monkeypatch.setattr(journal_module, "journal_ask", flaky_journal)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        ask.finish("rva", 600000, transport=fake)
+    return fake, run_dir, historical_id, current_id, review_id, turn_id, flag
 
 
 def test_ask_json_no_wait_returns_only_submission_identity(hd_env: HdEnv) -> None:
@@ -287,29 +395,7 @@ def test_stop_open_ask_publishes_stopped_result_and_retains_history(hd_env: HdEn
 def test_initial_prompt_failure_publishes_failed_result_and_later_stop_keeps_it(
     hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("HOME", str(hd_env.home))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(hd_env.cache))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(hd_env.root / "config-home"))
-    monkeypatch.setenv("HD_CONFIG", str(hd_env.config_path))
-    monkeypatch.delenv("HD_SESSION", raising=False)
-    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
-    monkeypatch.setenv("HERDR_PANE_ID", "test:p0")
-    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1")
-    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
-    for var in ("HD_HARNESS", "HD_MODEL", "HD_THINKING", "HD_PI_EXTENSIONS"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.chdir(hd_env.repo)
-
-    run_dir = environment.run_dir()
-    assert run_dir == hd_env.run_dir
-    fake = FakeTransport(run_dir)
-    fake.add_worker("w1", state="idle")
-    state.write_role("w1", "worker")
-    state.write_slot("w1", "worker")
-    state.write_kind("w1", "pi")
-    state.write_model("w1", "prov/m1")
-    state.write_cwd("w1", str(hd_env.repo))
-    state.write_raw("w1", "fallback", "[]\n")
+    fake, run_dir = _in_memory_worker(hd_env, monkeypatch, "w1")
 
     fake.prompt_error = HdError("boom prompt")
     with pytest.raises(HdError, match="boom prompt"):
@@ -328,6 +414,113 @@ def test_initial_prompt_failure_publishes_failed_result_and_later_stop_keeps_it(
     assert "stopped w1" in stopped
     assert (run_dir / "results" / f"{ask_id}.json").read_text(encoding="utf-8") == raw_before
     assert state.read_last_result("w1") == ask_id
+
+
+def test_settlement_visibility_interruption_before_review_ledger(
+    hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake, _run_dir, historical_id, current_id, review_id, turn_id, flag = _interrupted_reviewer(
+        hd_env, monkeypatch
+    )
+    staged: Any = json.loads(state.result_path(current_id).read_text(encoding="utf-8"))
+    assert staged["final_outcome"] == "ok"
+    assert not state.exists("rva", "ask-end")
+    assert review_id
+    assert not (hd_env.run_root / "review-done" / review_id).is_file()
+    with pytest.raises(HdError, match="no result for ask_id"):
+        inspector.cmd_result_json("rva", ask_id=current_id)
+    with pytest.raises(HdError, match="no result for rva"):
+        inspector.cmd_result_json("rva")
+    historical: Any = json.loads(inspector.cmd_result_json("rva", ask_id=historical_id))
+    assert historical["final_outcome"] == "ok"
+
+    flag["raise"] = False
+    settled = ask.finish("rva", 600000, transport=fake, turn=_retry_turn(fake, "rva", turn_id))
+    assert "STATUS: done" in settled
+    assert state.exists("rva", "ask-end")
+    assert (hd_env.run_root / "review-done" / review_id).is_file()
+    completed: Any = json.loads(inspector.cmd_result_json("rva", ask_id=current_id))
+    assert completed["final_outcome"] == "ok"
+    latest: Any = json.loads(inspector.cmd_result_json("rva"))
+    assert latest["ask_id"] == current_id
+
+
+def test_settlement_visibility_stop_replaces_staged_ok_with_stopped(
+    hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake, _run_dir, _historical_id, current_id, review_id, _turn_id, flag = _interrupted_reviewer(
+        hd_env, monkeypatch
+    )
+    staged: Any = json.loads(state.result_path(current_id).read_text(encoding="utf-8"))
+    assert staged["final_outcome"] == "ok"
+    with pytest.raises(HdError, match="no result for ask_id"):
+        inspector.cmd_result_json("rva", ask_id=current_id)
+
+    flag["raise"] = False
+    stopped = spawn_module.cmd_stop("rva", transport=fake)
+    assert "stopped rva" in stopped
+    assert state.exists("rva", "ask-end")
+    assert review_id
+    assert not (hd_env.run_root / "review-done" / review_id).is_file()
+    parsed: Any = json.loads(inspector.cmd_result_json("rva", ask_id=current_id))
+    assert parsed["final_outcome"] == "stopped"
+    assert parsed["status"] == "STATUS: stopped"
+    latest: Any = json.loads(inspector.cmd_result_json("rva"))
+    assert latest["ask_id"] == current_id
+    raw_before = state.result_path(current_id).read_text(encoding="utf-8")
+
+    again = spawn_module.cmd_stop("rva", transport=fake)
+    assert "stopped rva" in again
+    assert state.result_path(current_id).read_text(encoding="utf-8") == raw_before
+
+
+def test_settlement_visibility_pointer_repair_after_interrupted_write(
+    hd_env: HdEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake, _run_dir = _in_memory_worker(hd_env, monkeypatch, "w1")
+    prior_id = "a" * 32
+    current_id = "d" * 32
+    state.write_result("w1", prior_id, _seed_payload("w1", prior_id, role="worker"))
+    state.write_ask_id("w1", current_id)
+    state.write_ask_start("w1", int(time.time()))
+    state.remove("w1", "ask-end")
+    original_atomic = state._atomic_write
+    flag = {"fail_pointer": True}
+
+    def flaky_atomic(target: Path, value: str) -> None:
+        if flag["fail_pointer"] and target.name.endswith(".last-result"):
+            flag["fail_pointer"] = False
+            raise RuntimeError("interrupted pointer")
+        original_atomic(target, value)
+
+    monkeypatch.setattr(state, "_atomic_write", flaky_atomic)
+    gates = ask._recorded_gates("w1")
+    with pytest.raises(RuntimeError, match="interrupted pointer"):
+        ask._persist_result(
+            "w1", ask_id=current_id, status="STATUS: done", final_outcome="ok", gates=gates
+        )
+    assert state.result_path(current_id).is_file()
+    assert state.read_last_result("w1") == prior_id
+    raw_before = state.result_path(current_id).read_text(encoding="utf-8")
+
+    ask._persist_result(
+        "w1", ask_id=current_id, status="STATUS: done", final_outcome="ok", gates=gates
+    )
+    assert state.read_last_result("w1") == current_id
+    assert state.result_path(current_id).read_text(encoding="utf-8") == raw_before
+
+    ask._persist_result(
+        "w1", ask_id=current_id, status="STATUS: failed", final_outcome="fail", gates=gates
+    )
+    assert state.result_path(current_id).read_text(encoding="utf-8") == raw_before
+    assert state.read_last_result("w1") == current_id
+
+    state.write_ask_end("w1", int(time.time()))
+    latest: Any = json.loads(inspector.cmd_result_json("w1"))
+    assert latest["ask_id"] == current_id
+    assert latest["final_outcome"] == "ok"
+    historical: Any = json.loads(inspector.cmd_result_json("w1", ask_id=prior_id))
+    assert historical["ask_id"] == prior_id
 
 
 def test_result_json_rejects_contradictory_successful_gates(hd_env: HdEnv) -> None:

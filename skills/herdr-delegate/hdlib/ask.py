@@ -146,11 +146,20 @@ def _persist_result(
     status: str,
     final_outcome: str,
     gates: Mapping[str, Any],
+    replace_staged: bool = False,
 ) -> None:
     if not ask_id:
         return
     if state.result_path(ask_id).is_file():
-        return
+        still_open_current = (
+            state.read_ask_id(name) == ask_id
+            and state.exists(name, "ask-start")
+            and not state.exists(name, "ask-end")
+        )
+        if not (replace_staged and still_open_current):
+            if state.read_ask_id(name) == ask_id and state.read_last_result(name) != ask_id:
+                state.write_last_result(name, ask_id)
+            return
     out = state.read_out(name)
     cwd = state.read_cwd(name)
     payload: dict[str, Any] = {
