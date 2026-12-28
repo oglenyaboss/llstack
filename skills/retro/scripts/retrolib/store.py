@@ -675,7 +675,23 @@ def _expanded_repo_set(values: Iterable[Any]) -> set[str]:
     return expanded
 
 
+def _qualified_repo_keys(values: Iterable[Any]) -> set[str]:
+    qualified: set[str] = set()
+    for value in values:
+        items = value if isinstance(value, (list, tuple)) else (value,)
+        for item in items:
+            if isinstance(item, str):
+                normalized = schema.normalize_repo_key(item)
+                if "/" in normalized:
+                    qualified.add(normalized)
+    return qualified
+
+
 def repo_values_overlap(values: Iterable[Any], others: Iterable[Any]) -> bool:
+    qualified_values = _qualified_repo_keys(values)
+    qualified_others = _qualified_repo_keys(others)
+    if qualified_values and qualified_others:
+        return bool(qualified_values & qualified_others)
     return bool(_expanded_repo_set(values) & _expanded_repo_set(others))
 
 

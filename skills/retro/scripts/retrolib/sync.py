@@ -14,7 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import adapters, schema
+from . import adapters, git_gh, schema
 from .store import (
     PRIMARY_KEYS,
     RetroStore,
@@ -762,6 +762,36 @@ def _prepare_record(
     return redacted
 
 
+def _preserve_original_alias(record: dict[str, Any], original: str) -> None:
+    if not original or "/" in original or "\\" in original:
+        return
+    raw = record.get("raw")
+    if isinstance(raw, dict) and "repo_key" not in raw:
+        record["raw"] = {**raw, "repo_key": original}
+
+
+def _normalize_exported_repo_key(
+    record: dict[str, Any], path_values: Iterable[Any], cache: dict[str, str]
+) -> str:
+    original = str(record.get("repo_key") or "")
+    stored = schema.normalize_repo_key(original)
+    if "/" in stored:
+        record["repo_key"] = stored
+        return stored
+    for candidate in path_values:
+        if isinstance(candidate, str):
+            canonical = git_gh.canonical_repo_key_for_path(candidate, cache=cache)
+            if canonical:
+                record["repo_key"] = canonical
+                _preserve_original_alias(record, original)
+                return canonical
+    return ""
+
+
+def _excluded_by_original(record: Mapping[str, Any], exclude: list[str]) -> bool:
+    return bool(exclude) and not _repo_filter_ok(record, [], exclude)
+
+
 def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
     store_arg: Any = kwargs.pop("store", None)
     cfg_arg: Any = kwargs.pop("config", None)
@@ -838,6 +868,7 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
         ).fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
+    canonical_cache: dict[str, str] = {}
     hd_event_rows = fetch("hd_events", "ts, event_id")
     kept_hd_events: list[dict[str, Any]] = []
     for row in hd_event_rows:
@@ -845,7 +876,11 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
             moment = parse_ts(row.get("ts"))
             if moment is not None and moment < effective:
                 continue
-        prepared = _prepare_record(_record_from_row("hd_events", row, host), include, exclude)
+        record = _record_from_row("hd_events", row, host)
+        if _excluded_by_original(record, exclude):
+            continue
+        _normalize_exported_repo_key(record, (record.get("repo_root"),), canonical_cache)
+        prepared = _prepare_record(record, include, exclude)
         if prepared is not None:
             kept_hd_events.append(prepared)
     records.extend(kept_hd_events)
@@ -875,9 +910,16 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
         sid_value = str(session_row.get("session_id") or "")
         if not sid_value:
             continue
+        enriched_session = _record_from_row("lead_sessions", session_row, host)
+        session_repo_key = _normalize_exported_repo_key(
+            enriched_session,
+            (enriched_session.get("cwd"), enriched_session.get("project")),
+            canonical_cache,
+        )
         decision = (
-            _repo_filter_ok(session_row, include, exclude),
-            best_repo_key_from_row(session_row),
+            _repo_filter_ok(enriched_session, include, exclude)
+            and not _excluded_by_original(session_row, exclude),
+            session_repo_key or best_repo_key_from_row(enriched_session),
         )
         export_session_decision[sid_value] = decision
         export_session_decision_by_harness[
@@ -885,6 +927,8 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
         ] = decision
 
     def _export_child_record(table: str, row: dict[str, Any]) -> dict[str, Any] | None:
+        if _excluded_by_original(row, exclude):
+            return None
         key = (_norm_harness(row.get("harness")), str(row.get("session_id") or ""))
         decision = export_session_decision_by_harness.get(key)
         if decision is None and not key[0]:
@@ -943,7 +987,15 @@ def export_bundle(*args: Any, **kwargs: Any) -> ExportResult:
             )
             if has_dates and not date_ok and session_key not in kept_session_keys:
                 continue
-        prepared = _prepare_record(_record_from_row("lead_sessions", row, host), include, exclude)
+        session_record = _record_from_row("lead_sessions", row, host)
+        if _excluded_by_original(session_record, exclude):
+            continue
+        _normalize_exported_repo_key(
+            session_record,
+            (session_record.get("cwd"), session_record.get("project")),
+            canonical_cache,
+        )
+        prepared = _prepare_record(session_record, include, exclude)
         if prepared is not None:
             kept_sessions.append(prepared)
 

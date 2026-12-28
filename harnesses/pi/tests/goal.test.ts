@@ -46,6 +46,7 @@ function createHarness() {
 	const notifications: Array<{ message: string; kind: string }> = [];
 	const statuses: Array<[string, string | undefined]> = [];
 	const state = {
+		mode: "tui" as string,
 		idle: true,
 		pending: false,
 		aborts: 0,
@@ -82,6 +83,7 @@ function createHarness() {
 		},
 		makeCtx() {
 			return {
+				mode: state.mode,
 				sessionManager: {
 					getBranch: () => branch,
 					getEntries: () => branch,
@@ -1039,6 +1041,284 @@ describe("review repairs", () => {
 		expect(String(restore?.content)).toContain("Token budget: 1000.");
 		expect(String(restore?.content)).not.toContain("10.");
 		expect(String(restore?.content)).not.toContain("Tokens used");
+	});
+});
+
+describe("blocked reply resume", () => {
+	function seedBlocked(api: ReturnType<typeof createHarness>, overrides: Record<string, unknown> = {}) {
+		branchSeed(api, [goalSnapshot({ objective: "ship", status: "blocked", tokensUsed: 12, tokenBudget: 100, ...overrides })]);
+	}
+
+	function sessionCtx(api: ReturnType<typeof createHarness>, id: string) {
+		const ctx = api.makeCtx();
+		ctx.sessionManager.getSessionId = () => id;
+		return ctx;
+	}
+
+	async function interactiveInput(api: ReturnType<typeof createHarness>, text: string, ctx?: Event, streamingBehavior?: string) {
+		await api.emit("input", { text, source: "interactive", streamingBehavior }, ctx);
+	}
+
+	async function deliverUser(api: ReturnType<typeof createHarness>, content: unknown, ctx?: Event) {
+		await api.emit("message_end", { message: { role: "user", content } }, ctx);
+	}
+
+	async function deliveredReply(api: ReturnType<typeof createHarness>, text: string, ctx?: Event) {
+		await interactiveInput(api, text, ctx);
+		await deliverUser(api, text, ctx);
+	}
+
+	test("blocked reply R1: delivered interactive answer resumes only on explicit update_goal active, preserving state, then completes", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await api.emit("agent_start", {});
+		await interactiveInput(api, "да, мержи", undefined, "steer");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		await deliverUser(api, [{ type: "text", text: "да, мержи" }]);
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		expect(api.sent.length).toBe(0);
+		expect(api.state.aborts).toBe(0);
+
+		const resumed = await api.runTool("update_goal", { status: "active" });
+		expect(resumed.details).toMatchObject({ objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 });
+		expect(api.latestGoal()).toMatchObject({ objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 });
+		expect(api.sent.length).toBe(0);
+		expect(api.state.aborts).toBe(0);
+
+		api.branch.push(assistantEntry("same reply", 1));
+		const settle = await api.emit("agent_before_settle", settleEvent());
+		expect((settle as { continue?: boolean })?.continue).toBe(true);
+		api.commitBoundaries(settle);
+
+		const completed = await api.runTool("update_goal", { status: "complete" });
+		expect(completed.details).toMatchObject({ objective: "ship", status: "complete" });
+	});
+
+	test("blocked reply R2: no answer, pending-only, non-interactive sources, synthetic delivery and stale pre-block answer are rejected", async () => {
+		const noAnswer = createHarness();
+		seedBlocked(noAnswer);
+		await expect(noAnswer.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(noAnswer.latestGoal()).toMatchObject({ status: "blocked" });
+		await noAnswer.runCommand("resume");
+		expect(noAnswer.latestGoal()).toMatchObject({ status: "active" });
+
+		const pendingOnly = createHarness();
+		seedBlocked(pendingOnly);
+		await interactiveInput(pendingOnly, "да, мержи");
+		await expect(pendingOnly.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(pendingOnly.latestGoal()).toMatchObject({ status: "blocked" });
+
+		for (const source of ["extension", "rpc"]) {
+			const api = createHarness();
+			seedBlocked(api);
+			await api.emit("input", { text: "да, мержи", source });
+			await deliverUser(api, "да, мержи");
+			await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+			expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		}
+
+		const synthetic = createHarness();
+		seedBlocked(synthetic);
+		await interactiveInput(synthetic, "да, мержи");
+		await synthetic.emit("message_end", { message: { role: "custom", customType: "other-ext", content: "да, мержи", display: true } });
+		await expect(synthetic.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(synthetic.latestGoal()).toMatchObject({ status: "blocked" });
+
+		const toolDelivered = createHarness();
+		seedBlocked(toolDelivered);
+		await interactiveInput(toolDelivered, "да, мержи");
+		await toolDelivered.emit("message_end", { message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "да, мержи" }] } });
+		await expect(toolDelivered.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(toolDelivered.latestGoal()).toMatchObject({ status: "blocked" });
+
+		const stale = createHarness();
+		branchSeed(stale, [goalSnapshot({ objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 })]);
+		await deliveredReply(stale, "да, мержи");
+		branchSeed(stale, [goalSnapshot({ objective: "ship", status: "blocked", tokensUsed: 12, tokenBudget: 100 })]);
+		await expect(stale.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(stale.latestGoal()).toMatchObject({ status: "blocked" });
+	});
+
+	test("blocked reply R2: grant is consumed; a second block needs a fresh answer", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await deliveredReply(api, "да, мержи");
+		await expect(api.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { status: "active" } });
+		await api.runTool("update_goal", { status: "blocked" });
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		await deliveredReply(api, "да, мержи теперь");
+		await expect(api.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 } });
+	});
+
+	test("blocked reply R2: grant does not survive a later run or a different session", async () => {
+		const settled = createHarness();
+		seedBlocked(settled);
+		await settled.emit("agent_start", {});
+		await deliveredReply(settled, "да, мержи");
+		await settled.emit("agent_settled", {});
+		await settled.emit("agent_start", {});
+		await settled.emit("message_end", { message: { role: "custom", customType: CONTINUATION, content: "[Goal request]", display: false } });
+		await expect(settled.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(settled.latestGoal()).toMatchObject({ status: "blocked" });
+
+		const laterStart = createHarness();
+		seedBlocked(laterStart);
+		await laterStart.emit("agent_start", {});
+		await deliveredReply(laterStart, "да, мержи");
+		await laterStart.emit("agent_start", {});
+		await expect(laterStart.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(laterStart.latestGoal()).toMatchObject({ status: "blocked" });
+
+		const otherSession = createHarness();
+		seedBlocked(otherSession);
+		await deliveredReply(otherSession, "да, мержи", sessionCtx(otherSession, "s2"));
+		await expect(otherSession.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(otherSession.latestGoal()).toMatchObject({ status: "blocked" });
+		await expect(otherSession.runTool("update_goal", { status: "active" }, sessionCtx(otherSession, "s2"))).resolves.toMatchObject({ details: { status: "active" } });
+	});
+
+	test("blocked reply latest source: extension input supersedes pending interactive; synthetic delivery does not resume", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await interactiveInput(api, "да, мержи");
+		await api.emit("input", { text: "да, мержи", source: "extension" });
+		await deliverUser(api, "да, мержи");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+	});
+
+	test("blocked reply latest source: delivered interactive grant is invalidated by a newer input or user delivery", async () => {
+		const byDelivery = createHarness();
+		seedBlocked(byDelivery);
+		await deliveredReply(byDelivery, "да, мержи");
+		await deliverUser(byDelivery, "стоп");
+		await expect(byDelivery.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(byDelivery.latestGoal()).toMatchObject({ status: "blocked" });
+
+		const byInput = createHarness();
+		seedBlocked(byInput);
+		await deliveredReply(byInput, "да, мержи");
+		await byInput.emit("input", { text: "да, мержи", source: "extension" });
+		await expect(byInput.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(byInput.latestGoal()).toMatchObject({ status: "blocked" });
+	});
+
+	test("blocked reply latest source: ordinary idle order input, agent_start, message_end, explicit active", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await interactiveInput(api, "да, мержи");
+		await api.emit("agent_start", {});
+		await deliverUser(api, "да, мержи");
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		await expect(api.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 } });
+		expect(api.sent.length).toBe(0);
+		expect(api.state.aborts).toBe(0);
+	});
+
+	test("blocked reply delivery order: extension steer delivered before interactive followUp with equal text cannot resume; the human delivery can", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await api.emit("agent_start", {});
+		await api.emit("input", { text: "yes", source: "extension", streamingBehavior: "steer" });
+		await interactiveInput(api, "yes", undefined, "followUp");
+		await deliverUser(api, "yes");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		await deliverUser(api, "yes");
+		await expect(api.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 } });
+	});
+
+	test("blocked reply delivery order: different texts consume the extension delivery without dropping the latest interactive", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await api.emit("agent_start", {});
+		await api.emit("input", { text: "status?", source: "extension", streamingBehavior: "steer" });
+		await interactiveInput(api, "yes", undefined, "followUp");
+		await deliverUser(api, "status?");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		await deliverUser(api, "yes");
+		await expect(api.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 } });
+	});
+
+	test("blocked reply delivery order: out-of-order delivery is ambiguous and rejected", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await api.emit("input", { text: "status?", source: "extension", streamingBehavior: "steer" });
+		await interactiveInput(api, "yes", undefined, "followUp");
+		await deliverUser(api, "yes");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		await deliverUser(api, "status?");
+		await deliverUser(api, "yes");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+	});
+
+	test("blocked reply delivery order: non-tui modes never authorize; tui does", async () => {
+		for (const mode of ["json", "print", "rpc"]) {
+			const api = createHarness();
+			api.state.mode = mode;
+			seedBlocked(api);
+			await interactiveInput(api, "да, мержи");
+			await api.emit("agent_start", {});
+			await deliverUser(api, "да, мержи");
+			await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+			expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		}
+		const tui = createHarness();
+		seedBlocked(tui);
+		await deliveredReply(tui, "да, мержи");
+		await expect(tui.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { status: "active" } });
+	});
+
+	test("blocked reply delivery order: queued steer survives agent_end to agent_start before settle and then resumes", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await api.emit("agent_start", {});
+		await interactiveInput(api, "да, мержи", undefined, "steer");
+		await api.emit("agent_end", {});
+		await api.emit("agent_start", {});
+		await deliverUser(api, "да, мержи");
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+		await expect(api.runTool("update_goal", { status: "active" })).resolves.toMatchObject({ details: { objective: "ship", status: "active", tokensUsed: 12, tokenBudget: 100 } });
+	});
+
+	test("blocked reply delivery order: older followUp cannot become eligible after the newer steer is delivered", async () => {
+		const api = createHarness();
+		seedBlocked(api);
+		await api.emit("agent_start", {});
+		await interactiveInput(api, "yes", undefined, "followUp");
+		await interactiveInput(api, "stop", undefined, "steer");
+		await deliverUser(api, "stop");
+		await deliverUser(api, "yes");
+		await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(api.latestGoal()).toMatchObject({ status: "blocked" });
+	});
+
+	test("blocked reply R3: paused, budget_limited, complete, active, absent and exhausted blocked goals reject active; manual resume unchanged", async () => {
+		for (const status of ["paused", "budget_limited", "complete", "active"] as const) {
+			const api = createHarness();
+			branchSeed(api, [goalSnapshot({ objective: "ship", status, tokensUsed: status === "budget_limited" ? 100 : 12, tokenBudget: 100 })]);
+			await deliveredReply(api, "да, мержи");
+			await expect(api.runTool("update_goal", { status: "active" })).rejects.toThrow();
+			expect(api.latestGoal()).toMatchObject({ status });
+		}
+
+		const absent = createHarness();
+		await deliveredReply(absent, "да, мержи");
+		await expect(absent.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(absent.goalEntries().length).toBe(0);
+
+		const exhausted = createHarness();
+		seedBlocked(exhausted, { tokensUsed: 100 });
+		await deliveredReply(exhausted, "да, мержи");
+		await expect(exhausted.runTool("update_goal", { status: "active" })).rejects.toThrow();
+		expect(exhausted.latestGoal()).toMatchObject({ status: "blocked", tokensUsed: 100, tokenBudget: 100 });
+		await exhausted.runCommand("resume");
+		expect(exhausted.latestGoal()).toMatchObject({ status: "blocked" });
+		expect(exhausted.notifications.at(-1)?.kind).toBe("error");
 	});
 });
 
