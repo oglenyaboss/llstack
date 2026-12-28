@@ -19,7 +19,7 @@ USAGE = (
         [
             "hd spawn <name> <slot> [--agent pi] [--cwd DIR | --wt NAME] [--model M]"
             " [--thinking T] [--session FILE] [--epic N] [--issue N]",
-            "hd ask <name> <brief | @file> [--timeout MS] [--no-wait]",
+            "hd ask <name> <brief | @file> [--timeout MS] [--no-wait] [--json] [--pinned-reviewer]",
             "hd wait [--any] <name...> [--timeout MS]",
             "hd validate <brief-file>",
             "hd result <name> [--json [--ask-id ID]]",

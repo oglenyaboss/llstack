@@ -74,9 +74,12 @@ def _claims_file_counts(name: str) -> tuple[int, int, int, int, int]:
 def _recorded_gates(name: str) -> dict[str, Any]:
     timings = state.read_gate_timings(name)
     check_exit = state.read(name, "check-exit")
-    check_timed_out = state.check_timed_out(name)
+    cumulative_check_timed_out = state.check_timed_out(name)
+    check_timed_out = state.final_check_timed_out(name)
     check_ran = (
-        state.exists(name, "check-exit") or check_timed_out or timings["check_s"] is not None
+        state.exists(name, "check-exit")
+        or cumulative_check_timed_out
+        or timings["check_s"] is not None
     )
     check_fail = bool(check_exit.strip() and check_exit.strip() != "0")
     check_code = int(check_exit.strip()) if check_exit.strip().isdigit() else None
@@ -145,6 +148,8 @@ def _persist_result(
     gates: Mapping[str, Any],
 ) -> None:
     if not ask_id:
+        return
+    if state.result_path(ask_id).is_file():
         return
     out = state.read_out(name)
     cwd = state.read_cwd(name)
@@ -455,6 +460,15 @@ def _prompt_turn(
         turn_id = transport.prompt(environment.run_dir(), name, message)
     except HdError as error:
         if close_on_error:
+            ask_id = state.read_ask_id(name)
+            if ask_id and state.exists(name, "ask-start") and not state.exists(name, "ask-end"):
+                _persist_result(
+                    name,
+                    ask_id=ask_id,
+                    status="STATUS: failed",
+                    final_outcome="fail",
+                    gates=_recorded_gates(name),
+                )
             state.close_ask(name)
         raise HdError(str(error)) from None
     state.write_turn_id(name, turn_id)
@@ -780,13 +794,17 @@ def _read_brief_file(value: str) -> str:
         raise HdError(f"cannot read brief {target}: {error.strerror or error}") from None
 
 
-def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]:
+def _parse_ask_arguments(
+    arguments: Sequence[str],
+) -> tuple[str, str, int, bool, bool, bool]:
     if len(arguments) < 2 or not arguments[0] or not arguments[1]:
         _usage()
     name = arguments[0]
     brief = arguments[1]
     timeout = DEFAULT_TIMEOUT_MS
     no_wait = False
+    json_output = False
+    pinned_reviewer = False
     index = 2
     while index < len(arguments):
         flag = arguments[index]
@@ -801,13 +819,61 @@ def _parse_ask_arguments(arguments: Sequence[str]) -> tuple[str, str, int, bool]
         elif flag == "--no-wait":
             no_wait = True
             index += 1
+        elif flag == "--json":
+            json_output = True
+            index += 1
+        elif flag == "--pinned-reviewer":
+            pinned_reviewer = True
+            index += 1
         else:
             _usage()
-    return name, brief, timeout, no_wait
+    if json_output and not no_wait:
+        _usage()
+    if pinned_reviewer and not json_output:
+        _usage()
+    return name, brief, timeout, no_wait, json_output, pinned_reviewer
+
+
+def _validate_pinned_reviewer(name: str) -> None:
+    slot = state.read_slot(name)
+    role = state.read_role(name)
+    actual_model = state.read_model(name)
+    if slot != "review-a":
+        raise HdError(f"pinned reviewer requires slot review-a: {name} slot {slot or 'unknown'}")
+    if role != "reviewer":
+        raise HdError(f"pinned reviewer requires role reviewer: {name} role {role or 'unknown'}")
+    path = config.config_path()
+    cfg = config.load_config(path)
+    if not config.slot_known(cfg, slot):
+        raise HdError(f"pinned reviewer slot {slot} is not configured in {path}")
+    resolved = config.resolve_slot(cfg, slot)
+    if resolved.role != "reviewer":
+        raise HdError(
+            f"pinned reviewer requires slot {slot} role reviewer, resolves to {resolved.role}"
+        )
+    if not resolved.configured_model:
+        raise HdError(f"pinned reviewer requires an explicit model in slot {slot} config {path}")
+    if state.normalize_model(resolved.configured_model) != state.normalize_model(actual_model):
+        raise HdError(
+            f"pinned reviewer model mismatch for {name}: slot {slot} model"
+            f" {resolved.configured_model} != actual model {actual_model}"
+        )
+    if resolved.fallback:
+        raise HdError(
+            f"pinned reviewer forbids fallback for slot {slot}: resolved fallback must be empty"
+        )
+    try:
+        entries: Any = json.loads(state.read_fallback(name) or "[]")
+    except json.JSONDecodeError:
+        raise HdError(f"pinned reviewer invalid saved fallback for {name}") from None
+    if not isinstance(entries, list) or entries:
+        raise HdError(f"pinned reviewer forbids actual fallback for {name}")
 
 
 def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
-    name, brief, timeout, no_wait = _parse_ask_arguments(arguments)
+    name, brief, timeout, no_wait, json_output, pinned_reviewer = _parse_ask_arguments(arguments)
+    if pinned_reviewer:
+        _validate_pinned_reviewer(name)
     directory = environment.run_dir()
     prefix: list[str] = []
     brief_from_file = brief.startswith("@")
@@ -1064,6 +1130,13 @@ def cmd_ask(arguments: Sequence[str], transport: WorkerTransport) -> str:
     deadline = time.monotonic() + timeout / 1000.0
     _prompt_turn(name, message, transport)
     if no_wait:
+        if json_output:
+            payload = {
+                "ask_id": expected_ask_id or state.read_ask_id(name),
+                "role": state.read_role(name) or role,
+                "model": state.read_model(name),
+            }
+            return json.dumps(payload, separators=(",", ":"))
         return "\n".join([*prefix, f"asked {name}"])
     turn = _wait_turn(name, deadline, transport)
     if turn is None:
@@ -1778,6 +1851,7 @@ def _settle_ask_inner(
     check_env.update(wt.worktree_env(cwd))
     gate_start = int(time.time())
     check_ran = False
+    check_timed_out = False
     if check and role != "ui-critic":
         _report_phase(name, "check", transport, deadline=deadline)
         check_ran = True
@@ -1799,6 +1873,7 @@ def _settle_ask_inner(
         if check_timed_out:
             state.write_check_timed_out(name)
             state.write_check_timeout_pending(name)
+        state.write_final_check_timed_out(name, check_timed_out)
         state.set_gate_timing(name, "check_s", int(time.time()) - check_started)
         if not check_timed_out:
             state.remove(name, "check-timeout-pending")
@@ -1810,6 +1885,7 @@ def _settle_ask_inner(
         check_block = "\n".join(block_lines)
     else:
         state.remove(name, "check-exit")
+        state.write_final_check_timed_out(name, False)
 
     scope_started = int(time.time())
     scope_ran = False
@@ -2298,7 +2374,7 @@ def _settle_ask_inner(
             "ok": not check_fail,
             "skipped": not check_ran,
             "exit_code": check_code,
-            "timed_out": state.check_timed_out(name),
+            "timed_out": check_timed_out,
         },
         "red": {
             "ran": red_ran,

@@ -602,6 +602,17 @@ def write_check_timed_out(name: str) -> None:
     path(name, "check-timed-out").touch()
 
 
+def final_check_timed_out(name: str) -> bool:
+    return exists(name, "check-timed-out-final")
+
+
+def write_final_check_timed_out(name: str, timed_out: bool) -> None:
+    if timed_out:
+        path(name, "check-timed-out-final").touch()
+    else:
+        remove(name, "check-timed-out-final")
+
+
 def write_check_timeout_pending(name: str) -> None:
     path(name, "check-timeout-pending").touch()
 
@@ -668,6 +679,7 @@ TELEMETRY_SUFFIXES = (
     "scope-failed",
     "base-diverged",
     "check-timed-out",
+    "check-timed-out-final",
     "check-timeout-pending",
     "red-skip-reason",
     "attempts",

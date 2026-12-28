@@ -525,6 +525,15 @@ def cmd_stop(name: str, *, transport: WorkerTransport) -> str:
                     )
             state.archive_ask_attempt(name, transport)
             state.drain_pending_wait_timeouts(name, run_dir)
+            from . import ask as ask_module
+
+            ask_module._persist_result(
+                name,
+                ask_id=state.read_ask_id(name),
+                status="STATUS: stopped",
+                final_outcome="stopped",
+                gates=ask_module._recorded_gates(name),
+            )
             journal.journal_ask(
                 name,
                 None,

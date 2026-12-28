@@ -5,6 +5,7 @@ import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from . import env as environment
 from . import gitops, journal, reply, state
@@ -129,10 +130,14 @@ def _validate_result(parsed: object, *, name: str, target_id: str) -> None:
                 name, target_id, gate_name, gate_data, "exit_code", _is_optional_int
             )
             _require_gate_field(name, target_id, gate_name, gate_data, "timed_out", _is_bool)
+            if gate_data["ok"] is True and gate_data["exit_code"] not in (0, None):
+                raise _corrupt_result(name, target_id, "gates.check.ok contradicts exit_code")
         elif gate_name == "red":
             _require_gate_field(
                 name, target_id, gate_name, gate_data, "exit_code", _is_optional_int
             )
+            if gate_data["ran"] is True and gate_data["ok"] is True and gate_data["exit_code"] == 0:
+                raise _corrupt_result(name, target_id, "gates.red.ok contradicts exit_code 0")
         elif gate_name == "scope":
             _require_gate_field(name, target_id, gate_name, gate_data, "changed", _is_string_list)
             _require_gate_field(name, target_id, gate_name, gate_data, "outside", _is_string_list)
@@ -140,7 +145,13 @@ def _validate_result(parsed: object, *, name: str, target_id: str) -> None:
         elif gate_name == "claims":
             for field in ("cited", "bad", "absent", "found"):
                 _require_gate_field(name, target_id, gate_name, gate_data, field, _is_int)
+                if cast(int, gate_data[field]) < 0:
+                    raise _corrupt_result(name, target_id, f"gates.claims.{field} is negative")
             _require_gate_field(name, target_id, gate_name, gate_data, "autofix_skipped", _is_bool)
+            if gate_data["ok"] is True and (
+                cast(int, gate_data["bad"]) > 0 or cast(int, gate_data["found"]) > 0
+            ):
+                raise _corrupt_result(name, target_id, "gates.claims.ok contradicts bad/found")
 
 
 def cmd_result_json(name: str, *, ask_id: str | None = None) -> str:
