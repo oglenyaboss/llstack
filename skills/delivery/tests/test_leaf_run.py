@@ -277,7 +277,10 @@ def main():
                 still.append(name)
         parts = []
         for name in settled:
-            parts.append(f"=== {name} ===\nSTATUS: done")
+            body = "STATUS: done"
+            if agents_cfg.get(name, {}).get("quote_blocked_ui"):
+                body += "\n--- summary:\nregression covered STATUS: blocked_ui"
+            parts.append(f"=== {name} ===\n{body}")
         for name in blocked:
             parts.append(f"=== {name} ===\nSTATUS: blocked_ui\n--- screen tail:\nblocked dialog")
         if settled and (still or blocked):
@@ -386,6 +389,9 @@ if entry.get("truncated"):
         pack += f"\n## 4. Diff\n\nFull ordered diff (3 lines) written to `{patch}`.\n"
     else:
         pack += "\n## 4. Diff\n\nFull ordered diff (3 lines) written to `pack.diff.patch`.\n"
+if entry.get("inline_marker"):
+    pack += "\n## 4. Diff\n\n```diff\n"
+    pack += "+Full ordered diff (3 lines) written to `nowhere.diff.patch`.\n```\n"
 if out is not None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(pack, encoding="utf-8")
@@ -1827,3 +1833,94 @@ def test_final_test_paths_match_red_candidates(tmp_path: Path) -> None:
         "tests/test_x.py",
         "src/foo_test.py",
     ]
+
+
+def test_rereview_blocked_ui_quote_prefers_pinned_result(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        leaf_entry("quoted", "w-quoted", base_sha=sha_b, scope=["a.txt"], issue=721),
+        leaf_entry("blocked", "w-blocked", base_sha=sha_b, scope=["a.txt"], issue=722),
+    ]
+    manifest = write_manifest(tmp_path, leaves)
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-quoted": {
+                "gates": worker_gates(changed=["a.txt"]),
+                "quote_blocked_ui": True,
+            },
+            "w-blocked": {"blocked_ui": True, "gates": worker_gates(changed=["a.txt"])},
+        },
+        {"w-quoted": {"tier": "low"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-rereview2")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["quoted"]["state"] == "ready_for_lead", by_id["quoted"]
+    assert by_id["blocked"]["state"] == "needs_lead"
+    assert any("blocked_ui" in d for d in by_id["blocked"]["diagnostics"])
+    calls = read_calls(fake_dir)
+    asked = [c["args"][1] for c in calls if c["args"][:1] == ["ask"]]
+    assert asked.count("w-blocked") == 1
+    assert asked.count("w-quoted") == 1
+
+
+def test_rereview_cached_ready_pack_missing_on_resume(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        leaf_entry("lowleaf", "w-low", base_sha=sha_b, scope=["a.txt"], issue=731),
+        leaf_entry("medleaf", "w-med", base_sha=sha_b, scope=["a.txt"], issue=732),
+    ]
+    manifest = write_manifest(tmp_path, leaves)
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-low": {"gates": worker_gates(changed=["a.txt"])},
+            "w-med": {"gates": worker_gates(changed=["a.txt"]), "edit_file": "a.txt"},
+            "w-med-rev": {},
+        },
+        {"w-low": {"tier": "low"}, "w-med": {"tier": "medium"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-rereview3")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["lowleaf"]["state"] == "ready_for_lead"
+    assert by_id["medleaf"]["state"] == "ready_for_lead"
+    pack_path = tmp_path / "state" / "w-rereview3.artifacts" / "lowleaf-review-pack.md"
+    assert pack_path.is_file()
+    pack_path.unlink()
+    calls_before = read_calls(fake_dir)
+    asks_before = [c["args"][1] for c in calls_before if c["args"][:1] == ["ask"]]
+    resumed = _resume_wave(tmp_path, repo, "w-rereview3")
+    resumed_by_id = leaves_by_id(resumed)
+    assert resumed_by_id["lowleaf"]["state"] == "needs_lead", resumed_by_id["lowleaf"]
+    assert any("review pack" in d for d in resumed_by_id["lowleaf"]["diagnostics"])
+    assert resumed_by_id["medleaf"]["state"] == "ready_for_lead"
+    calls_after = read_calls(fake_dir)
+    asks_after = [c["args"][1] for c in calls_after if c["args"][:1] == ["ask"]]
+    assert asks_after == asks_before
+
+
+def test_rereview_inline_marker_not_spill(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [leaf_entry("x", "w-x", base_sha=sha_b, scope=["a.txt"], issue=741)]
+    manifest = write_manifest(tmp_path, leaves)
+    prepare_fakes(
+        tmp_path,
+        {"w-x": {"gates": worker_gates(changed=["a.txt"])}},
+        {"w-x": {"tier": "low", "inline_marker": True}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-rereview5")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    leaf = leaves_by_id(output)["x"]
+    assert leaf["state"] == "ready_for_lead", leaf
+    assert leaf["pack_truncated"] is False

@@ -333,6 +333,18 @@ def parse_tier(pack_text: str) -> str | None:
     return lowered if lowered in TIERS else value
 
 
+def section4_spilled(pack_text: str) -> bool:
+    start = pack_text.find("\n## 4.")
+    if start < 0:
+        if not pack_text.startswith("## 4."):
+            return False
+        start = -1
+    section = pack_text[start:]
+    fence = section.find("```diff")
+    head = section if fence < 0 else section[:fence]
+    return SPILL_MARKER_RE.search(head) is not None
+
+
 def patch_path_for(pack_path: Path) -> Path:
     if pack_path.suffix:
         return pack_path.with_suffix(".diff.patch")
@@ -656,12 +668,18 @@ class WaveRunner:
         return True
 
     def parse_blocked_ui(self, stdout: str, names: Sequence[str]) -> set[str]:
+        def is_header(text: str) -> bool:
+            for line in text.splitlines():
+                if line.strip():
+                    return re.fullmatch(r"STATUS:\s*blocked_ui", line.strip()) is not None
+            return False
+
         blocked: set[str] = set()
         sections = re.findall(r"=== (.+?) ===\n(.*?)(?=\n=== |\Z)", stdout, re.DOTALL)
         for section_name, body in sections:
-            if "STATUS: blocked_ui" in body:
+            if is_header(body):
                 blocked.add(section_name.strip())
-        if not sections and "STATUS: blocked_ui" in stdout:
+        if not sections and is_header(stdout):
             blocked.update(names)
         return blocked
 
@@ -977,7 +995,7 @@ class WaveRunner:
         patch_path = patch_path_for(pack_path)
         record["review_pack"] = str(pack_path)
         record["patch_path"] = str(patch_path) if patch_path.is_file() else None
-        record["pack_truncated"] = bool(patch_path.is_file() or SPILL_MARKER_RE.search(pack_text))
+        record["pack_truncated"] = bool(patch_path.is_file() or section4_spilled(pack_text))
         record["tier"] = tier
         self.persist()
         if tier is None:
@@ -1114,7 +1132,7 @@ class WaveRunner:
         if not pack_bytes.strip():
             return f"review pack evidence empty at {pack_path}"
         pack_text = pack_bytes.decode("utf-8", errors="replace")
-        if record.get("pack_truncated") or SPILL_MARKER_RE.search(pack_text):
+        if record.get("pack_truncated") or section4_spilled(pack_text):
             patch_path = patch_path_for(pack_path)
             try:
                 patch_bytes = patch_path.read_bytes()
@@ -1424,6 +1442,11 @@ class WaveRunner:
                 if str(record.get("state")) in TERMINAL_STATES:
                     continue
                 name = self.agent_name(record, kind)
+                outcome = self.try_fetch_entry(record, kind, allow_without_id=True)
+                if outcome[0] in ("settled", "corrupt"):
+                    self.process_outcome(record, kind, outcome)
+                    wake_progress = True
+                    continue
                 if name in blocked:
                     self.finish(
                         record,
@@ -1435,12 +1458,11 @@ class WaveRunner:
                     )
                     wake_progress = True
                     continue
-                outcome = self.try_fetch_entry(record, kind, allow_without_id=True)
                 if outcome[0] == "stale" and name in still:
                     continue
-                if outcome[0] in ("settled", "corrupt", "stale"):
-                    if self.process_outcome(record, kind, outcome) or outcome[0] == "stale":
-                        wake_progress = True
+                if outcome[0] == "stale":
+                    self.process_outcome(record, kind, outcome)
+                    wake_progress = True
                     continue
                 if name not in still and completed.stdout.strip():
                     if kind == "worker":
@@ -1500,6 +1522,11 @@ class WaveRunner:
                     )
                 else:
                     self.persist()
+        for record in self.leaves:
+            if record.get("state") == "ready_for_lead":
+                problem = self.pack_evidence_problem(record)
+                if problem is not None:
+                    self.finish(record, "needs_lead", [problem])
         active = [
             record for record in self.leaves if str(record.get("state")) not in TERMINAL_STATES
         ]
