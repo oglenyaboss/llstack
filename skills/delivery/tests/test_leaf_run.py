@@ -198,14 +198,15 @@ def main():
         else:
             brief_text = target
         ask_id = next_ask_id()
+        wt_path = Path(agent.get("wt_path") or os.getcwd())
         agent["ask_id"] = ask_id
         agent["asks"] = int(agent.get("asks", 0)) + 1
         agent["brief_text"] = brief_text
         agent["waits"] = 0
         agent["settled"] = False
+        agent["base_tree_at_ask"] = snapshot_tree(wt_path)
         save_agent(name, agent)
         log("ask")
-        wt_path = Path(agent.get("wt_path") or os.getcwd())
         edit_file = acfg.get("edit_file")
         if edit_file:
             target_path = wt_path / edit_file
@@ -214,12 +215,29 @@ def main():
         if mutate_file:
             target_path = wt_path / mutate_file
             target_path.write_text(target_path.read_text(encoding="utf-8") + "mutate\n")
+        if acfg.get("reset_head_parent"):
+            subprocess.run(
+                ["git", "-C", str(wt_path), "reset", "--hard", "HEAD~1"],
+                capture_output=True, text=True, check=False,
+            )
+        if acfg.get("empty_commit"):
+            subprocess.run(
+                [
+                    "git", "-C", str(wt_path), "-c", "user.email=t@example.com",
+                    "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "bump",
+                ],
+                capture_output=True, text=True, check=False,
+            )
         if acfg.get("kill_parent_on_ask"):
             os.kill(os.getppid(), signal.SIGKILL)
         if acfg.get("hide_ask_id"):
             print(f"asked {name}")
         else:
-            print(f"asked {name} ask_id={ask_id}")
+            ask_role = acfg.get("ask_role") or (
+                "worker" if agent.get("slot") == "worker" else "reviewer"
+            )
+            ask_model = acfg.get("ask_model") or acfg.get("model") or "fake"
+            print(json.dumps({"ask_id": ask_id, "role": ask_role, "model": ask_model}))
         return 0
     if args and args[0] == "wait":
         names = []
@@ -236,11 +254,15 @@ def main():
         log("wait")
         settled = []
         still = []
+        blocked = []
         for name in names:
             agent = load_agent(name)
             acfg = agents_cfg.get(name, {})
             agent["waits"] = int(agent.get("waits", 0)) + 1
             save_agent(name, agent)
+            if acfg.get("blocked_ui"):
+                blocked.append(name)
+                continue
             need = int(acfg.get("settle_after_waits", 1))
             if agent["waits"] < need:
                 sleep_s = os.environ.get("FAKE_HD_WAIT_SLEEP")
@@ -256,8 +278,10 @@ def main():
         parts = []
         for name in settled:
             parts.append(f"=== {name} ===\nSTATUS: done")
-        if settled and still:
-            parts.append(f"--- still_working: {' '.join(still)}")
+        for name in blocked:
+            parts.append(f"=== {name} ===\nSTATUS: blocked_ui\n--- screen tail:\nblocked dialog")
+        if settled and (still or blocked):
+            parts.append(f"--- still_working: {' '.join(blocked + still)}")
         elif still and not settled:
             for name in still:
                 parts.append(f"=== {name} ===\nSTATUS: still_working")
@@ -294,16 +318,19 @@ def main():
         payload_path = BASE / f"{name}.payload.md"
         if not acfg.get("payload_missing"):
             payload_path.write_text(f"payload for {name}\n", encoding="utf-8")
+        base_tree = (
+            acfg["base_tree"] if "base_tree" in acfg else agent.get("base_tree_at_ask", "")
+        )
         result = {
             "schema_version": acfg.get("schema_version", 1),
             "ask_id": agent["ask_id"],
             "name": name,
             "role": role,
-            "model": "fake",
+            "model": acfg.get("model", "fake"),
             "status": acfg.get("status", "STATUS: done"),
             "final_outcome": acfg.get("final_outcome", "ok"),
             "head": head,
-            "base_tree": "",
+            "base_tree": base_tree,
             "tree_snapshot": acfg["tree_snapshot"]
             if "tree_snapshot" in acfg
             else (snapshot_tree(agent.get("wt_path") or os.getcwd()) or f"tree-{name}"),
@@ -356,9 +383,9 @@ if entry.get("truncated"):
     if out is not None:
         patch = out.with_suffix(".diff.patch") if out.suffix else Path(f"{out}.diff.patch")
         patch.write_text("full diff\n", encoding="utf-8")
-        pack += f"\n## 4. Diff\n\nFull diff spilled to `{patch}`.\n"
+        pack += f"\n## 4. Diff\n\nFull ordered diff (3 lines) written to `{patch}`.\n"
     else:
-        pack += "\n## 4. Diff\n\nFull diff spilled to `pack.diff.patch`.\n"
+        pack += "\n## 4. Diff\n\nFull ordered diff (3 lines) written to `pack.diff.patch`.\n"
 if out is not None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(pack, encoding="utf-8")
@@ -1248,3 +1275,555 @@ def test_f14_absolute_spec_path_passed_to_review_pack(tmp_path: Path) -> None:
     assert spec_value == str(plan.resolve())
     rev_agent = json.loads((fake_dir / "agents" / "w-x-rev.json").read_text(encoding="utf-8"))
     assert str(plan.resolve()) in str(rev_agent.get("brief_text", ""))
+
+
+def reviewer_gates(
+    *,
+    scope: dict[str, Any] | None = None,
+    claims: dict[str, Any] | None = None,
+    red: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    gates: dict[str, Any] = {
+        "check": {
+            "ran": False,
+            "ok": True,
+            "skipped": True,
+            "exit_code": None,
+            "timed_out": False,
+        },
+        "red": {"ran": False, "ok": True, "skipped": True, "exit_code": None},
+        "scope": {
+            "ran": True,
+            "ok": True,
+            "skipped": False,
+            "changed": [],
+            "outside": [],
+            "base_diverged": False,
+        },
+        "claims": {
+            "ran": True,
+            "ok": True,
+            "skipped": False,
+            "cited": 1,
+            "bad": 0,
+            "absent": 0,
+            "found": 0,
+            "autofix_skipped": False,
+        },
+    }
+    if scope:
+        gates["scope"].update(scope)
+    if claims:
+        gates["claims"].update(claims)
+    if red:
+        gates["red"].update(red)
+    return gates
+
+
+def test_final_reviewer_identity_scope_tree_and_claims_rejected(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    cases = [
+        ("downgraded", "w-down", {"model": "prov/cheap", "ask_model": "prov/strong"}),
+        ("wrongrole", "w-role", {"ask_role": "worker", "role": "worker"}),
+        ("noident", "w-noident", {"hide_ask_id": True}),
+        (
+            "badscope",
+            "w-badscope",
+            {
+                "gates": reviewer_gates(
+                    scope={"ok": False, "changed": ["a.txt"], "outside": ["a.txt"]}
+                )
+            },
+        ),
+        ("snapdiff", "w-snap", {"tree_snapshot": "0" * 40}),
+        ("basediff", "w-base", {"base_tree": "e" * 40}),
+        ("claimbad", "w-claimbad", {"gates": reviewer_gates(claims={"bad": 1})}),
+        ("claimfound", "w-claimfound", {"gates": reviewer_gates(claims={"found": 1})}),
+        ("good", "w-good", {"model": "prov/strong"}),
+    ]
+    leaves = [
+        leaf_entry(leaf_id, name, base_sha=sha_b, scope=["a.txt"], issue=610 + index)
+        for index, (leaf_id, name, _cfg) in enumerate(cases)
+    ]
+    manifest = write_manifest(tmp_path, leaves)
+    agents: dict[str, Any] = {}
+    rp_cfg: dict[str, Any] = {}
+    for _leaf_id, name, rev_cfg in cases:
+        agents[name] = {"gates": worker_gates(changed=["a.txt"])}
+        agents[f"{name}-rev"] = rev_cfg
+        rp_cfg[name] = {"tier": "medium"}
+    fake_dir = prepare_fakes(tmp_path, agents, rp_cfg)
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final1")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    expected_diag = {
+        "downgraded": "identity",
+        "wrongrole": "identity",
+        "noident": "identity",
+        "badscope": "scope",
+        "snapdiff": "tree",
+        "basediff": "tree",
+        "claimbad": "claims",
+        "claimfound": "claims",
+    }
+    for leaf_id, needle in expected_diag.items():
+        leaf = by_id[leaf_id]
+        assert leaf["state"] == "needs_lead", leaf
+        assert any(needle in d for d in leaf["diagnostics"]), leaf
+    good = by_id["good"]
+    assert good["state"] == "ready_for_lead", good
+    assert good["reviewer"]["model"] == "prov/strong"
+    assert good["reviewer_model"] == "prov/strong"
+    calls = read_calls(fake_dir)
+    reviewer_asks = [
+        c["args"] for c in calls if c["args"][:1] == ["ask"] and c["args"][1].endswith("-rev")
+    ]
+    assert reviewer_asks and all("--pinned-reviewer" in a and "--json" in a for a in reviewer_asks)
+    worker_asks = [
+        c["args"] for c in calls if c["args"][:1] == ["ask"] and not c["args"][1].endswith("-rev")
+    ]
+    assert worker_asks and all("--json" in a and "--pinned-reviewer" not in a for a in worker_asks)
+
+
+def test_final_red_exit_zero_worker_failed(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        leaf_entry("red0", "w-red0", base_sha=sha_b, scope=["a.txt"], issue=621),
+        leaf_entry("clean", "w-clean", base_sha=sha_b, scope=["a.txt"], issue=622),
+    ]
+    leaves[0]["require_red"] = True
+    manifest = write_manifest(tmp_path, leaves)
+    red_gates = worker_gates(changed=["a.txt"])
+    red_gates["red"] = {"ran": True, "ok": True, "skipped": False, "exit_code": 0}
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-red0": {"gates": red_gates},
+            "w-clean": {"gates": worker_gates(changed=["a.txt"])},
+        },
+        {"w-red0": {"tier": "high"}, "w-clean": {"tier": "low"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final2")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["red0"]["state"] == "worker_failed"
+    assert any("red" in d for d in by_id["red0"]["diagnostics"])
+    assert by_id["clean"]["state"] == "ready_for_lead"
+    calls = read_calls(fake_dir)
+    spawned = [c["args"][1] for c in calls if c["args"][:1] == ["spawn"]]
+    assert "w-red0-rev" not in spawned
+
+
+def test_final_divergence_head_and_risk_escalation(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    diverged_gates = worker_gates(changed=["a.txt"])
+    diverged_gates["scope"]["base_diverged"] = True
+    leaves = [
+        leaf_entry("diverged", "w-div", base_sha=sha_b, scope=["a.txt"], issue=631),
+        leaf_entry("headmoved", "w-head", base_sha=sha_b, scope=["a.txt"], issue=632),
+        leaf_entry("risky", "w-risky", base_sha=sha_b, scope=["a.txt"], issue=633),
+        leaf_entry("sibling", "w-sibling", base_sha=sha_b, scope=["a.txt"], issue=634),
+    ]
+    leaves[2]["expected_risk"] = "medium"
+    manifest = write_manifest(tmp_path, leaves)
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-div": {"gates": diverged_gates},
+            "w-head": {
+                "gates": worker_gates(changed=["a.txt"]),
+                "edit_file": "a.txt",
+                "reset_head_parent": True,
+            },
+            "w-risky": {"gates": worker_gates(changed=["a.txt"])},
+            "w-sibling": {"gates": worker_gates(changed=["a.txt"])},
+        },
+        {
+            "w-div": {"tier": "high"},
+            "w-head": {"tier": "high"},
+            "w-risky": {"tier": "high"},
+            "w-sibling": {"tier": "low"},
+        },
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final3")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["diverged"]["state"] == "worker_failed"
+    assert any("base_diverged" in d for d in by_id["diverged"]["diagnostics"])
+    assert by_id["headmoved"]["state"] == "worker_failed"
+    assert any("HEAD" in d for d in by_id["headmoved"]["diagnostics"])
+    assert by_id["risky"]["state"] == "needs_lead"
+    assert any("expected risk" in d for d in by_id["risky"]["diagnostics"])
+    assert by_id["sibling"]["state"] == "ready_for_lead"
+    calls = read_calls(fake_dir)
+    spawned = [c["args"][1] for c in calls if c["args"][:1] == ["spawn"]]
+    for name in ("w-div-rev", "w-head-rev", "w-risky-rev"):
+        assert name not in spawned
+
+
+def test_final_expected_risk_brief_line_and_conflict_ceiling(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        leaf_entry("briefexp", "w-briefexp", base_sha=sha_b, scope=["a.txt"], issue=641),
+        leaf_entry("conflict", "w-conflict", base_sha=sha_b, scope=["a.txt"], issue=642),
+    ]
+    leaves[1]["expected_risk"] = "high"
+    manifest = write_manifest(tmp_path, leaves)
+    (tmp_path / "briefs" / "briefexp.md").write_text(
+        "Goal: briefexp\nExpected risk: medium via review-a\nDo it.\n", encoding="utf-8"
+    )
+    (tmp_path / "briefs" / "conflict.md").write_text(
+        "Goal: conflict\nExpected risk: low via leaf checks\nDo it.\n", encoding="utf-8"
+    )
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-briefexp": {"gates": worker_gates(changed=["a.txt"])},
+            "w-conflict": {"gates": worker_gates(changed=["a.txt"])},
+        },
+        {"w-briefexp": {"tier": "high"}, "w-conflict": {"tier": "medium"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final3b")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["briefexp"]["state"] == "needs_lead"
+    assert by_id["briefexp"]["expected_risk"] == "medium"
+    assert any("expected risk" in d for d in by_id["briefexp"]["diagnostics"])
+    assert by_id["conflict"]["state"] == "needs_lead"
+    assert by_id["conflict"]["expected_risk"] == "low"
+    assert any("expected risk conflict" in d for d in by_id["conflict"]["diagnostics"])
+    calls = read_calls(fake_dir)
+    spawned = [c["args"][1] for c in calls if c["args"][:1] == ["spawn"]]
+    assert "w-briefexp-rev" not in spawned
+    assert "w-conflict-rev" not in spawned
+
+
+def test_final_blocked_ui_mixed_wait_handoff(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        leaf_entry("blocked", "w-blocked", base_sha=sha_b, scope=["a.txt"], issue=651),
+        leaf_entry("fast", "w-fast", base_sha=sha_b, scope=["a.txt"], issue=652),
+        leaf_entry("slow", "w-slow", base_sha=sha_b, scope=["a.txt"], issue=653),
+    ]
+    manifest = write_manifest(tmp_path, leaves)
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-blocked": {"blocked_ui": True, "gates": worker_gates(changed=["a.txt"])},
+            "w-fast": {"gates": worker_gates(changed=["a.txt"])},
+            "w-slow": {"gates": worker_gates(changed=["a.txt"]), "settle_after_waits": 3},
+        },
+        {"w-fast": {"tier": "low"}, "w-slow": {"tier": "low"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final4")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["blocked"]["state"] == "needs_lead"
+    assert any("blocked_ui" in d for d in by_id["blocked"]["diagnostics"])
+    assert by_id["fast"]["state"] == "ready_for_lead"
+    assert by_id["slow"]["state"] == "ready_for_lead"
+    calls = read_calls(fake_dir)
+    assert not any(c["args"][:1] == ["stop"] for c in calls)
+    asked = [c["args"][1] for c in calls if c["args"][:1] == ["ask"]]
+    assert asked.count("w-blocked") == 1
+
+
+def test_final_pinned_id_three_sibling_wakes(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        leaf_entry("pinned", "w-x", base_sha=sha_b, scope=["a.txt"], issue=661),
+        leaf_entry("legacy", "w-y", base_sha=sha_b, scope=["a.txt"], issue=662),
+        leaf_entry("s1", "w-s1", base_sha=sha_b, scope=["a.txt"], issue=663),
+        leaf_entry("s2", "w-s2", base_sha=sha_b, scope=["a.txt"], issue=664),
+        leaf_entry("s3", "w-s3", base_sha=sha_b, scope=["a.txt"], issue=665),
+    ]
+    manifest = write_manifest(tmp_path, leaves)
+    agents: dict[str, Any] = {
+        "w-x": {"gates": worker_gates(changed=["a.txt"]), "settle_after_waits": 4},
+        "w-y": {
+            "gates": worker_gates(changed=["a.txt"]),
+            "hide_ask_id": True,
+            "settle_after_waits": 4,
+            "prior_result": prior_result_dict(),
+        },
+        "w-s1": {"gates": worker_gates(changed=["a.txt"])},
+        "w-s2": {"gates": worker_gates(changed=["a.txt"]), "settle_after_waits": 2},
+        "w-s3": {"gates": worker_gates(changed=["a.txt"]), "settle_after_waits": 3},
+    }
+    rp_cfg = {name: {"tier": "low"} for name in agents}
+    fake_dir = prepare_fakes(tmp_path, agents, rp_cfg)
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final5")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["pinned"]["state"] == "ready_for_lead", by_id["pinned"]
+    assert by_id["pinned"]["worker"]["ask_id"] == f"{1:032x}"
+    assert by_id["legacy"]["state"] == "ready_for_lead", by_id["legacy"]
+    for leaf_id in ("s1", "s2", "s3"):
+        assert by_id[leaf_id]["state"] == "ready_for_lead"
+    calls = read_calls(fake_dir)
+    asked = [c["args"] for c in calls if c["args"][:1] == ["ask"]]
+    assert [a[1] for a in asked].count("w-x") == 1
+    assert [a[1] for a in asked].count("w-y") == 1
+    assert "--json" in next(a for a in asked if a[1] == "w-x")
+
+
+def _kill_on_reviewer_ask_wave(
+    tmp_path: Path,
+    repo: Path,
+    sha_b: str,
+    wave: str,
+    *,
+    rp_entry: dict[str, Any],
+) -> tuple[Path, Path]:
+    leaves = [leaf_entry("med", "w-med", base_sha=sha_b, scope=["a.txt"], issue=671)]
+    manifest = write_manifest(tmp_path, leaves)
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-med": {"gates": worker_gates(changed=["a.txt"]), "edit_file": "a.txt"},
+            "w-med-rev": {"kill_parent_on_ask": True},
+        },
+        {"w-med": rp_entry},
+    )
+    completed, _output = run_leaf_run(tmp_path, repo, common_args(tmp_path, manifest, sha_b, wave))
+    assert completed.returncode == -signal.SIGKILL, completed.stderr
+    cfg_path = fake_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    del cfg["agents"]["w-med-rev"]["kill_parent_on_ask"]
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    pack_path = tmp_path / "state" / f"{wave}.artifacts" / "med-review-pack.md"
+    assert pack_path.is_file()
+    return fake_dir, pack_path
+
+
+def _resume_wave(tmp_path: Path, repo: Path, wave: str) -> dict[str, Any]:
+    completed, output = run_leaf_run(
+        tmp_path,
+        repo,
+        [
+            "--resume",
+            wave,
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--review-brief-template",
+            str(write_template(tmp_path)),
+        ],
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    return output
+
+
+def test_final_missing_pack_on_resume_needs_lead(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    fake_dir, pack_path = _kill_on_reviewer_ask_wave(
+        tmp_path, repo, sha_b, "w-final6", rp_entry={"tier": "medium"}
+    )
+    pack_path.unlink()
+    output = _resume_wave(tmp_path, repo, "w-final6")
+    leaf = leaves_by_id(output)["med"]
+    assert leaf["state"] == "needs_lead"
+    assert any("review pack" in d for d in leaf["diagnostics"])
+    calls = read_calls(fake_dir)
+    asked = [c["args"][1] for c in calls if c["args"][:1] == ["ask"]]
+    assert asked.count("w-med-rev") == 1
+
+
+def test_final_missing_spill_on_resume_needs_lead(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    fake_dir, pack_path = _kill_on_reviewer_ask_wave(
+        tmp_path, repo, sha_b, "w-final6b", rp_entry={"tier": "medium", "truncated": True}
+    )
+    patch_path = pack_path.with_suffix(".diff.patch")
+    assert patch_path.is_file()
+    patch_path.unlink()
+    output = _resume_wave(tmp_path, repo, "w-final6b")
+    leaf = leaves_by_id(output)["med"]
+    assert leaf["state"] == "needs_lead"
+    assert any("review pack" in d and ("spill" in d or "patch" in d) for d in leaf["diagnostics"])
+    calls = read_calls(fake_dir)
+    asked = [c["args"][1] for c in calls if c["args"][:1] == ["ask"]]
+    assert asked.count("w-med-rev") == 1
+
+
+def test_lost_pin_resume(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    fake_dir, _pack_path = _kill_on_reviewer_ask_wave(
+        tmp_path, repo, sha_b, "w-lostpin", rp_entry={"tier": "medium"}
+    )
+    cfg_path = fake_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["agents"]["w-med-rev"]["model"] = "prov/cheap"
+    cfg["agents"]["w-med-rev"]["ask_model"] = "prov/strong"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    output = _resume_wave(tmp_path, repo, "w-lostpin")
+    leaf = leaves_by_id(output)["med"]
+    assert leaf["state"] == "needs_lead", leaf
+    assert any("identity" in d for d in leaf["diagnostics"]), leaf
+    calls = read_calls(fake_dir)
+    asked = [c["args"][1] for c in calls if c["args"][:1] == ["ask"]]
+    assert asked.count("w-med-rev") == 1
+
+
+def test_final_reviewer_head_still_base_at_finish(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [leaf_entry("med", "w-med", base_sha=sha_b, scope=["a.txt"], issue=711)]
+    manifest = write_manifest(tmp_path, leaves)
+    prepare_fakes(
+        tmp_path,
+        {
+            "w-med": {"gates": worker_gates(changed=["a.txt"]), "edit_file": "a.txt"},
+            "w-med-rev": {"empty_commit": True},
+        },
+        {"w-med": {"tier": "medium"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-finalhead")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    leaf = leaves_by_id(output)["med"]
+    assert leaf["state"] == "needs_lead", leaf
+    assert any("HEAD" in d for d in leaf["diagnostics"]), leaf
+
+
+def test_final_omitted_hd_rejected_and_bare_hd_persisted_absolute(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [leaf_entry("x", "w-x", base_sha=sha_b, scope=["a.txt"], issue=681)]
+    manifest = write_manifest(tmp_path, leaves)
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {"w-x": {"gates": worker_gates(changed=["a.txt"])}},
+        {"w-x": {"tier": "low"}},
+    )
+    hd_path = tmp_path / "fake-hd-bin"
+    rp_path = tmp_path / "fake-review-pack.py"
+    env = {
+        **os.environ,
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "FAKE_HD_DIR": str(fake_dir),
+        "FAKE_RP_CONFIG": os.environ["FAKE_RP_CONFIG"],
+    }
+    base_args = [
+        sys.executable,
+        str(SCRIPT),
+        "--repo",
+        str(repo),
+        "--review-pack",
+        str(rp_path),
+        *common_args(tmp_path, manifest, sha_b, "w-final7"),
+    ]
+    omitted = subprocess.run(base_args, cwd=str(repo), capture_output=True, text=True, env=env)
+    assert omitted.returncode != 0
+    assert "--hd" in omitted.stderr
+    assert read_calls(fake_dir) == []
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "hd").symlink_to(hd_path)
+    bare_env = {**env, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    bare_args = [*base_args[:4], "--hd", "hd", *base_args[4:]]
+    bare = subprocess.run(bare_args, cwd=str(repo), capture_output=True, text=True, env=bare_env)
+    assert bare.returncode == 0, bare.stderr
+    output = json.loads(bare.stdout)
+    assert leaves_by_id(output)["x"]["state"] == "ready_for_lead"
+    state = json.loads((tmp_path / "state" / "w-final7.json").read_text(encoding="utf-8"))
+    assert state["hd"] == str(hd_path.resolve())
+    assert Path(state["hd"]).is_absolute()
+
+
+def test_final_worker_brief_not_overwritten_by_reviewer_brief(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    leaves = [
+        {
+            "id": "a",
+            "name": "w-a",
+            "issue": 691,
+            "brief_text": "Goal: a worker\nDo a.\n",
+            "base_sha": sha_b,
+            "scope": ["a.txt"],
+            "context": [],
+            "spec": "#691",
+        },
+        {
+            "id": "a-review",
+            "name": "w-a-review",
+            "issue": 692,
+            "brief_text": "Goal: a-review\nDo a-review work.\n",
+            "base_sha": sha_b,
+            "scope": ["a.txt"],
+            "context": [],
+            "spec": "#692",
+        },
+    ]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"leaves": leaves}), encoding="utf-8")
+    fake_dir = prepare_fakes(
+        tmp_path,
+        {
+            "w-a": {"gates": worker_gates(changed=["a.txt"])},
+            "w-a-rev": {},
+            "w-a-review": {"gates": worker_gates(changed=["a.txt"])},
+        },
+        {"w-a": {"tier": "medium"}, "w-a-review": {"tier": "low"}},
+    )
+    args = [*common_args(tmp_path, manifest, sha_b, "w-final8"), "--concurrency", "1"]
+    completed, output = run_leaf_run(tmp_path, repo, args)
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    by_id = leaves_by_id(output)
+    assert by_id["a"]["state"] == "ready_for_lead"
+    assert by_id["a-review"]["state"] == "ready_for_lead"
+    worker_agent = json.loads((fake_dir / "agents" / "w-a-review.json").read_text(encoding="utf-8"))
+    assert "Do a-review work." in str(worker_agent.get("brief_text", ""))
+    assert "independent code review" not in str(worker_agent.get("brief_text", ""))
+
+
+def test_final_test_paths_match_red_candidates(tmp_path: Path) -> None:
+    repo, _sha_a, sha_b = build_repo(tmp_path)
+    changed = [
+        "src/f.spec.ts",
+        "e2e/foo.ts",
+        "FooTest.java",
+        "src/f.ts",
+        "tests/test_x.py",
+        "src/foo_test.py",
+    ]
+    leaves = [leaf_entry("x", "w-x", base_sha=sha_b, scope=["a.txt"], issue=701)]
+    manifest = write_manifest(tmp_path, leaves)
+    prepare_fakes(
+        tmp_path,
+        {"w-x": {"gates": worker_gates(changed=changed)}},
+        {"w-x": {"tier": "low"}},
+    )
+    completed, output = run_leaf_run(
+        tmp_path, repo, common_args(tmp_path, manifest, sha_b, "w-final9")
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert output is not None
+    leaf = leaves_by_id(output)["x"]
+    assert leaf["state"] == "ready_for_lead"
+    assert leaf["test_paths"] == [
+        "src/f.spec.ts",
+        "e2e/foo.ts",
+        "FooTest.java",
+        "tests/test_x.py",
+        "src/foo_test.py",
+    ]
