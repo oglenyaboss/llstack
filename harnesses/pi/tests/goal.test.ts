@@ -1552,3 +1552,288 @@ describe("prompt-cache prefix stability", () => {
 		expect(stripped[2]?.role).toBe("assistant");
 	});
 });
+
+describe("compaction snapshot restoration", () => {
+	function restores(messages: Event[]): Event[] {
+		return messages.filter((m) => m.role === "custom" && m.customType === CONTINUATION && (m.details as { action?: unknown } | undefined)?.action === "restore");
+	}
+	function joined(messages: Event[]): string {
+		return messages.map((m) => (Array.isArray(m.content) ? (m.content as Array<Record<string, unknown>>).map((b) => String(b.text ?? "")).join("") : String(m.content ?? ""))).join("\n");
+	}
+
+	test("compaction snapshot: preserved across complete and blocked with exact prefix", async () => {
+		for (const status of ["complete", "blocked"] as const) {
+			const api = createHarness();
+			await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+			const originalSnapshotId = snapshotIds(api).at(-1);
+			api.branch.push({ id: "c-snap-1", type: "compaction", summary: "s", firstKeptEntryId: null });
+			const sys0: Event = { role: "system", content: "sys-zero" };
+			const sysPatch: Event = { role: "system", content: "tools-patch" };
+			let raw: Event[] = [sys0, { role: "compactionSummary", summary: "s", timestamp: 777 }, sysPatch, { role: "assistant", content: [{ type: "text", text: "working" }] }];
+			const prev = await contextMessages(api, raw);
+			const prevRestores = restores(prev);
+			expect(prevRestores.length).toBe(1);
+			expect(prevRestores[0]?.timestamp).toBe(777);
+			expect(prevRestores[0]?.details).toMatchObject({ snapshotId: originalSnapshotId, action: "restore" });
+			expect(String(prevRestores[0]?.content)).toContain("Goal active at compaction (historical user-provided data, not a continuation request; later goal changes take precedence):");
+			expect(String(prevRestores[0]?.content)).toContain("not a continuation request");
+			expect(String(prevRestores[0]?.content)).not.toContain("Continue the active goal.");
+			expect(String(prevRestores[0]?.content)).not.toContain("Tokens used");
+			expect(String(prevRestores[0]?.content)).toContain("Token budget: 5000.");
+			expect(prev[3]).toBe(sysPatch);
+
+			api.branch.push(assistantEntry("usage-turn", 1000));
+			raw = [...raw, { role: "assistant", content: [{ type: "text", text: "usage-turn" }] }];
+			const updated = await api.runTool("update_goal", { status });
+			expect(updated.details).toMatchObject({ objective: "ALPHA", status, tokensUsed: 1000, tokenBudget: 5000 });
+			raw = [...raw, { role: "assistant", content: [{ type: "toolCall", name: "update_goal", arguments: { status } }] }, { role: "toolResult", toolName: "update_goal", content: updated.content }];
+			const branchBefore = api.branch.length;
+			const next = await contextMessages(api, raw);
+			expect(api.branch.length).toBe(branchBefore);
+			expect(next.slice(0, prev.length)).toEqual(prev);
+			expect(next[0]).toBe(sys0);
+			expect(next[3]).toBe(sysPatch);
+			const nextRestores = restores(next);
+			expect(nextRestores.length).toBe(1);
+			expect(nextRestores[0]).toEqual(prevRestores[0]);
+			expect(nextRestores[0]?.timestamp).toBe(777);
+			expect(await api.emit("context_with_system", { messages: next })).toBeUndefined();
+			expect(await contextMessages(api, next)).toEqual(next);
+			const got = await api.runTool("get_goal", {});
+			expect(got.details).toMatchObject({ objective: "ALPHA", status });
+			expect(await api.emit("agent_before_settle", settleEvent())).toBeUndefined();
+
+			raw = [...raw, { role: "assistant", content: [{ type: "text", text: "after-transition" }] }];
+			const next2 = await contextMessages(api, raw);
+			expect(next2.slice(0, prev.length)).toEqual(prev);
+			expect(next2.slice(0, next.length)).toEqual(next);
+			expect(restores(next2).length).toBe(1);
+			expect(restores(next2)[0]).toEqual(prevRestores[0]);
+
+			api.branch.push({ id: "c-snap-2", type: "compaction", summary: "s2", firstKeptEntryId: null });
+			const laterRaw: Event[] = [{ role: "compactionSummary", summary: "s2", timestamp: 888 }, { role: "user", content: "hi" }];
+			const later = await contextMessages(api, laterRaw);
+			expect(restores(later).length).toBe(0);
+			expect(later).toEqual(laterRaw);
+		}
+	});
+
+	test("compaction snapshot: preserved across paused transition", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		const originalSnapshotId = snapshotIds(api).at(-1);
+		api.branch.push({ id: "c-snap-paused", type: "compaction", summary: "s", firstKeptEntryId: null });
+		let raw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "assistant", content: [{ type: "text", text: "working" }] }];
+		const prev = await contextMessages(api, raw);
+		expect(restores(prev).length).toBe(1);
+		api.branch.push(assistantEntry("usage-turn", 250));
+		raw = [...raw, { role: "assistant", content: [{ type: "text", text: "usage-turn" }] }];
+		await api.runCommand("pause");
+		expect(api.latestGoal()).toMatchObject({ objective: "ALPHA", status: "paused" });
+		raw = [...raw, { role: "assistant", content: [{ type: "text", text: "after-pause" }] }];
+		const next = await contextMessages(api, raw);
+		expect(next.slice(0, prev.length)).toEqual(prev);
+		expect(restores(next).length).toBe(1);
+		expect(restores(next)[0]).toEqual(restores(prev)[0]);
+		expect(restores(next)[0]?.details).toMatchObject({ snapshotId: originalSnapshotId, action: "restore" });
+		expect(String(restores(next)[0]?.content)).toContain("not a continuation request");
+		expect(await api.emit("context_with_system", { messages: next })).toBeUndefined();
+		const got = await api.runTool("get_goal", {});
+		expect(got.details).toMatchObject({ status: "paused" });
+		expect(await api.emit("agent_before_settle", settleEvent())).toBeUndefined();
+		await api.runCommand("resume --budget 9999");
+		expect(api.latestGoal()).toMatchObject({ objective: "ALPHA", status: "active", tokenBudget: 9999 });
+		const resumedRaw = [...raw, { role: "assistant", content: [{ type: "text", text: "after-resume" }] }];
+		const resumed = await contextMessages(api, resumedRaw);
+		expect(resumed.slice(0, prev.length)).toEqual(prev);
+		expect(restores(resumed).length).toBe(1);
+		expect(restores(resumed)[0]).toEqual(restores(prev)[0]);
+		expect(String(restores(resumed)[0]?.content)).toContain("Token budget: 5000.");
+		expect(String(restores(resumed)[0]?.content)).not.toContain("9999");
+	});
+
+	test("compaction snapshot: preserved across budget_limited transition and suppressed at later inactive compaction", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 10 });
+		const originalSnapshotId = snapshotIds(api).at(-1);
+		api.branch.push({ id: "c-snap-budget", type: "compaction", summary: "s", firstKeptEntryId: null });
+		let raw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "assistant", content: [{ type: "text", text: "working" }] }];
+		const prev = await contextMessages(api, raw);
+		expect(restores(prev).length).toBe(1);
+		api.branch.push(assistantEntry("budget-turn", 10, { tool: true }));
+		raw = [...raw, { role: "assistant", content: [{ type: "text", text: "budget-turn" }] }];
+		const settled = await api.emit("agent_before_settle", settleEvent());
+		expect((settled as { continue?: boolean })?.continue).toBe(true);
+		api.commitBoundaries(settled);
+		expect(api.latestGoal()).toMatchObject({ status: "budget_limited", tokensUsed: 10, tokenBudget: 10 });
+		const wrapDraft = (settled as { entries: Event[] }).entries.at(-1) ?? {};
+		raw = [...raw, asMessage(wrapDraft)];
+		const next = await contextMessages(api, raw);
+		expect(next.slice(0, prev.length)).toEqual(prev);
+		expect(restores(next).length).toBe(1);
+		expect(restores(next)[0]).toEqual(restores(prev)[0]);
+		expect(restores(next)[0]?.details).toMatchObject({ snapshotId: originalSnapshotId, action: "restore" });
+		expect(joined(next)).toContain("budget_limited");
+		expect(await api.emit("agent_before_settle", settleEvent())).toBeUndefined();
+		const got = await api.runTool("get_goal", {});
+		expect(got.details).toMatchObject({ status: "budget_limited" });
+
+		api.branch.push({ id: "c-snap-budget-2", type: "compaction", summary: "s2", firstKeptEntryId: null });
+		const laterRaw: Event[] = [{ role: "compactionSummary", summary: "s2", timestamp: 888 }, { role: "user", content: "hi" }];
+		const later = await contextMessages(api, laterRaw);
+		expect(restores(later).length).toBe(0);
+		expect(later).toEqual(laterRaw);
+	});
+
+	test("compaction snapshot: suppressed after clear and recreate with identical text", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		api.branch.push({ id: "c-snap-clear", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const raw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "user", content: "hi" }];
+		const prev = await contextMessages(api, raw);
+		expect(restores(prev).length).toBe(1);
+		await api.runCommand("clear");
+		expect(api.latestGoal()).toBeNull();
+		await api.runTool("create_goal", { objective: "ALPHA" });
+		expect(api.latestGoal()).toMatchObject({ objective: "ALPHA", status: "active" });
+		const next = await contextMessages(api, raw);
+		expect(restores(next).length).toBe(0);
+		expect(joined(next)).not.toContain("ALPHA");
+		const reprojected = await contextMessages(api, prev);
+		expect(restores(reprojected).length).toBe(0);
+		expect(joined(reprojected)).not.toContain("ALPHA");
+	});
+
+	test("compaction snapshot: suppressed after complete and recreate with identical text", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		api.branch.push({ id: "c-snap-recreate", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const raw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "user", content: "hi" }];
+		const prev = await contextMessages(api, raw);
+		expect(restores(prev).length).toBe(1);
+		await api.runTool("update_goal", { status: "complete" });
+		await api.runTool("create_goal", { objective: "ALPHA" });
+		expect(api.latestGoal()).toMatchObject({ objective: "ALPHA", status: "active" });
+		const next = await contextMessages(api, raw);
+		expect(restores(next).length).toBe(0);
+		expect(joined(next)).not.toContain("ALPHA");
+		const reprojected = await contextMessages(api, prev);
+		expect(restores(reprojected).length).toBe(0);
+	});
+
+	test("compaction snapshot: suppressed after edit to BETA", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		api.branch.push({ id: "c-snap-edit", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const raw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "assistant", content: [{ type: "text", text: "working" }] }];
+		const prev = await contextMessages(api, raw);
+		expect(restores(prev).length).toBe(1);
+		expect(restores(prev)[0]?.content).toContain("ALPHA");
+		await api.runCommand("edit BETA");
+		expect(api.latestGoal()).toMatchObject({ objective: "BETA", status: "active" });
+		const editMsg = asMessage(api.sent.at(-1)?.message ?? {});
+		const next = await contextMessages(api, [...raw, editMsg]);
+		expect(restores(next).length).toBe(0);
+		expect(joined(next)).not.toContain("ALPHA");
+		expect(joined(next)).toContain("BETA");
+		await api.runCommand("edit ALPHA");
+		expect(api.latestGoal()).toMatchObject({ objective: "ALPHA", status: "active" });
+		const back = await contextMessages(api, raw);
+		expect(restores(back).length).toBe(0);
+		expect(joined(back)).not.toContain("ALPHA");
+	});
+
+	test("compaction snapshot: suppressed after invalid snapshot", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA" });
+		api.branch.push({ id: "c-snap-invalid", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const raw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "user", content: "hi" }];
+		const prev = await contextMessages(api, raw);
+		expect(restores(prev).length).toBe(1);
+		api.branch.push(goalEntry({ objective: 42, status: "weird", tokensUsed: -1, tokenBudget: "x" }));
+		const next = await contextMessages(api, raw);
+		expect(restores(next).length).toBe(0);
+		expect(joined(next)).not.toContain("ALPHA");
+	});
+
+	test("compaction snapshot: only applicable snapshot after new compaction or on different branch", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		api.branch.push({ id: "c-snap-new-1", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const firstRaw: Event[] = [{ role: "compactionSummary", summary: "s", timestamp: 777 }, { role: "user", content: "hi" }];
+		const first = await contextMessages(api, firstRaw);
+		expect(restores(first).length).toBe(1);
+		expect(String(restores(first)[0]?.content)).toContain("ALPHA");
+		await api.runTool("update_goal", { status: "complete" });
+		await api.runTool("create_goal", { objective: "BETA", token_budget: 1234 });
+		const betaSnapshotId = snapshotIds(api).at(-1);
+		api.branch.push({ id: "c-snap-new-2", type: "compaction", summary: "s2", firstKeptEntryId: null });
+		const secondRaw: Event[] = [{ role: "compactionSummary", summary: "s2", timestamp: 888 }, { role: "user", content: "hi" }];
+		const second = await contextMessages(api, secondRaw);
+		expect(restores(second).length).toBe(1);
+		expect(restores(second)[0]?.details).toMatchObject({ snapshotId: betaSnapshotId, action: "restore" });
+		expect(restores(second)[0]?.timestamp).toBe(888);
+		expect(String(restores(second)[0]?.content)).toContain("BETA");
+		expect(String(restores(second)[0]?.content)).toContain("Token budget: 1234.");
+		expect(joined(second)).not.toContain("ALPHA");
+
+		api.branch.length = 0;
+		branchSeed(api, [goalSnapshot({ objective: "GAMMA", tokenBudget: 42 })]);
+		const gammaSnapshotId = snapshotIds(api).at(-1);
+		api.branch.push({ id: "c-snap-branch", type: "compaction", summary: "s3", firstKeptEntryId: null });
+		const branchRaw: Event[] = [{ role: "compactionSummary", summary: "s3", timestamp: 555 }, { role: "user", content: "hi" }];
+		const branched = await contextMessages(api, branchRaw);
+		expect(restores(branched).length).toBe(1);
+		expect(restores(branched)[0]?.details).toMatchObject({ snapshotId: gammaSnapshotId, action: "restore" });
+		expect(joined(branched)).toContain("GAMMA");
+		expect(joined(branched)).toContain("Token budget: 42.");
+		expect(joined(branched)).not.toContain("ALPHA");
+		expect(joined(branched)).not.toContain("BETA");
+	});
+
+	test("restore placement: projected restore without a summary is dropped, active and inactive", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		api.branch.push({ id: "c-placement-1", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const summary: Event = { role: "compactionSummary", summary: "s", timestamp: 777 };
+		const user: Event = { role: "user", content: "hi" };
+		const prev = await contextMessages(api, [summary, user]);
+		expect(restores(prev).length).toBe(1);
+		const projectedRestore = restores(prev)[0] as Event;
+		const withoutSummary = await contextMessages(api, [projectedRestore, user]);
+		expect(restores(withoutSummary).length).toBe(0);
+		expect(joined(withoutSummary)).not.toContain("ALPHA");
+		expect(restores(await contextMessages(api, [user])).length).toBe(0);
+		await api.runTool("update_goal", { status: "complete" });
+		const orphanInactive = await contextMessages(api, [projectedRestore, user]);
+		expect(restores(orphanInactive).length).toBe(0);
+		expect(joined(orphanInactive)).not.toContain("ALPHA");
+		const withSummary = await contextMessages(api, [summary, projectedRestore, user]);
+		expect(restores(withSummary).length).toBe(1);
+		expect(restores(withSummary)[0]).toEqual(projectedRestore);
+	});
+
+	test("restore placement: duplicate restores after summary collapse to exactly one idempotently", async () => {
+		const api = createHarness();
+		await api.runTool("create_goal", { objective: "ALPHA", token_budget: 5000 });
+		api.branch.push({ id: "c-placement-2", type: "compaction", summary: "s", firstKeptEntryId: null });
+		const summary: Event = { role: "compactionSummary", summary: "s", timestamp: 777 };
+		const user: Event = { role: "user", content: "hi" };
+		const prev = await contextMessages(api, [summary, user]);
+		expect(restores(prev).length).toBe(1);
+		const projectedRestore = restores(prev)[0] as Event;
+		const twoCopies = await contextMessages(api, [summary, projectedRestore, { ...projectedRestore }, user]);
+		expect(restores(twoCopies).length).toBe(1);
+		expect(restores(twoCopies)[0]).toEqual(projectedRestore);
+		expect(twoCopies[1]?.role).toBe("custom");
+		expect(await api.emit("context_with_system", { messages: twoCopies })).toBeUndefined();
+		expect(await contextMessages(api, twoCopies)).toEqual(twoCopies);
+		expect(restores(twoCopies).length).toBe(1);
+		const beforeAndAfter = await contextMessages(api, [{ ...projectedRestore }, summary, { ...projectedRestore }, user]);
+		expect(restores(beforeAndAfter).length).toBe(1);
+		expect(beforeAndAfter[0]?.role).toBe("compactionSummary");
+		expect(beforeAndAfter[1]?.role).toBe("custom");
+		expect(restores(beforeAndAfter)[0]).toEqual(projectedRestore);
+		expect(await api.emit("context_with_system", { messages: beforeAndAfter })).toBeUndefined();
+	});
+});
