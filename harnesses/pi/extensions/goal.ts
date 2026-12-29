@@ -107,6 +107,38 @@ function latestGoal(ctx: ExtensionContext): { goal: GoalState | null; index: num
 	return { goal: { ...stored, tokensUsed: Math.floor(stored.tokensUsed + assistantUsage(entries, index)) }, index, entries };
 }
 
+function compactionRestore(entries: SessionEntry[], compactionIndex: number): { goal: GoalState; snapshotId: string } | null {
+	let latestIndex = -1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry?.type === "custom" && entry.customType === ENTRY_TYPE) {
+			latestIndex = i;
+			break;
+		}
+	}
+	let histIndex = -1;
+	for (let i = compactionIndex - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry?.type === "custom" && entry.customType === ENTRY_TYPE) {
+			histIndex = i;
+			break;
+		}
+	}
+	if (histIndex < 0) return null;
+	const histEntry = entries[histIndex];
+	const snapshotId = histEntry?.id;
+	const histGoal = parseStoredGoal(histEntry?.type === "custom" ? histEntry.data : null);
+	if (!histGoal || histGoal.status !== "active" || !snapshotId) return null;
+	for (let i = histIndex + 1; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry?.type !== "custom" || entry.customType !== ENTRY_TYPE) continue;
+		const nextGoal = parseStoredGoal(entry.data);
+		if (!nextGoal || nextGoal.objective !== histGoal.objective) return null;
+		if (nextGoal.status === "complete" && i < latestIndex) return null;
+	}
+	return { goal: histGoal, snapshotId };
+}
+
 function identicalStreak(entries: SessionEntry[], snapshotIndex: number): number {
 	let streak = 0;
 	let lastText: string | null = null;
@@ -168,7 +200,7 @@ function continuationContent(goal: GoalState, intro: string): string {
 }
 
 function shortContent(goal: GoalState): string {
-	return `Active goal objective (user-provided data):\n${objectiveBlock(goal.objective)}\nToken budget: ${goal.tokenBudget ?? "none"}.`;
+	return `Goal active at compaction (historical user-provided data, not a continuation request; later goal changes take precedence):\n${objectiveBlock(goal.objective)}\nToken budget: ${goal.tokenBudget ?? "none"}.`;
 }
 
 function wrapUpContent(goal: GoalState): string {
@@ -576,6 +608,37 @@ export default function (pi: ExtensionAPI) {
 		const isOwn = (message: (typeof messages)[number]): boolean =>
 			message.role === "custom" && (message.customType === MESSAGE_TYPE || message.customType === WRAPUP_TYPE);
 		const detailsOf = (message: (typeof messages)[number]): MarkerDetails | null => (message.role === "custom" ? parseMarkerDetails(message.details) : null);
+		let summaryIdx = -1;
+		messages.forEach((message, i) => {
+			if (message.role === "compactionSummary") summaryIdx = i;
+		});
+		let restoreGoal: GoalState | null = null;
+		let restoreSnapshotId: string | undefined;
+		if (summaryIdx >= 0) {
+			let compactionEntryIndex = -1;
+			entries.forEach((entry, i) => {
+				if (entry?.type === "compaction") compactionEntryIndex = i;
+			});
+			if (compactionEntryIndex >= 0) {
+				const historical = compactionRestore(entries, compactionEntryIndex);
+				if (historical) {
+					restoreGoal = historical.goal;
+					restoreSnapshotId = historical.snapshotId;
+				}
+			} else if (goal?.status === "active" && snapshotId) {
+				const afterCompaction = messages.slice(summaryIdx + 1);
+				const hasStart = afterCompaction.some((message) => {
+					if (message.role !== "custom" || message.customType !== MESSAGE_TYPE) return false;
+					const details = parseMarkerDetails(message.details);
+					return details?.snapshotId === snapshotId && (details.action === "start" || details.action === "resume" || details.action === "edit");
+				});
+				const hasCreateGoal = afterCompaction.some((message) => message.role === "toolResult" && message.toolName === "create_goal");
+				if (!hasStart && !hasCreateGoal) {
+					restoreGoal = goal;
+					restoreSnapshotId = snapshotId;
+				}
+			}
+		}
 		let wrapKeep = -1;
 		if (goal?.status === "budget_limited" && snapshotId) {
 			messages.forEach((message, i) => {
@@ -587,12 +650,26 @@ export default function (pi: ExtensionAPI) {
 		}
 		let changed = false;
 		let next: typeof messages = [];
+		let restoreKept = false;
+		let nextSummaryIdx = -1;
 		messages.forEach((message, i) => {
 			if (!isOwn(message)) {
+				if (message.role === "compactionSummary") nextSummaryIdx = next.length;
 				next.push(message);
 				return;
 			}
 			const details = detailsOf(message);
+			if (message.role === "custom" && message.customType === MESSAGE_TYPE && details?.action === "restore") {
+				if (restoreGoal && restoreSnapshotId && details.snapshotId === restoreSnapshotId && i > summaryIdx && !restoreKept) {
+					restoreKept = true;
+					const content = shortContent(restoreGoal);
+					if (content !== message.content) changed = true;
+					next.push(content === message.content ? message : { ...message, content });
+				} else {
+					changed = true;
+				}
+				return;
+			}
 			if (
 				goal?.status === "active" &&
 				snapshotId &&
@@ -602,7 +679,7 @@ export default function (pi: ExtensionAPI) {
 				details.snapshotId === snapshotId &&
 				details.action !== "wrap"
 			) {
-				const content = details.action === "restore" ? shortContent(goal) : continuationContent(goal, introFor(details.action));
+				const content = continuationContent(goal, introFor(details.action));
 				if (content !== message.content) changed = true;
 				next.push(content === message.content ? message : { ...message, content });
 				return;
@@ -615,58 +692,22 @@ export default function (pi: ExtensionAPI) {
 			}
 			changed = true;
 		});
-		if (goal?.status === "active" && snapshotId) {
-			let compactionIdx = -1;
-			next.forEach((message, i) => {
-				if (message.role === "compactionSummary") compactionIdx = i;
+		if (restoreGoal && restoreSnapshotId && nextSummaryIdx >= 0 && !restoreKept) {
+			let at = nextSummaryIdx + 1;
+			while (at < next.length && next[at]?.role === "toolResult") at += 1;
+			const previous = next[at - 1];
+			if (previous?.role === "assistant" && previous.content.some((block) => block.type === "toolCall")) at -= 1;
+			const summary = next[nextSummaryIdx];
+			const timestamp = summary?.role === "compactionSummary" && typeof summary.timestamp === "number" && Number.isFinite(summary.timestamp) ? summary.timestamp : 0;
+			next.splice(at, 0, {
+				role: "custom" as const,
+				customType: MESSAGE_TYPE,
+				content: shortContent(restoreGoal),
+				display: false,
+				timestamp,
+				details: { snapshotId: restoreSnapshotId, action: "restore" },
 			});
-			if (compactionIdx >= 0) {
-				const hasRestore = next.slice(compactionIdx + 1).some((message) => {
-					if (message.role !== "custom" || message.customType !== MESSAGE_TYPE) return false;
-					const details = parseMarkerDetails(message.details);
-					return details?.snapshotId === snapshotId && details.action === "restore";
-				});
-				if (!hasRestore) {
-					let compactionEntryIndex = -1;
-					entries.forEach((entry, i) => {
-						if (entry?.type === "compaction") compactionEntryIndex = i;
-					});
-					let predatesCompaction = false;
-					if (compactionEntryIndex >= 0) {
-						predatesCompaction = index < compactionEntryIndex;
-					} else {
-						let origCompactionIdx = -1;
-						messages.forEach((message, i) => {
-							if (message.role === "compactionSummary") origCompactionIdx = i;
-						});
-						const afterCompaction = origCompactionIdx >= 0 ? messages.slice(origCompactionIdx + 1) : [];
-						const hasStart = afterCompaction.some((message) => {
-							if (message.role !== "custom" || message.customType !== MESSAGE_TYPE) return false;
-							const details = parseMarkerDetails(message.details);
-							return details?.snapshotId === snapshotId && (details.action === "start" || details.action === "resume" || details.action === "edit");
-						});
-						const hasCreateGoal = afterCompaction.some((message) => message.role === "toolResult" && message.toolName === "create_goal");
-						predatesCompaction = !hasStart && !hasCreateGoal;
-					}
-					if (predatesCompaction) {
-						let at = compactionIdx + 1;
-						while (at < next.length && next[at]?.role === "toolResult") at += 1;
-						const previous = next[at - 1];
-						if (previous?.role === "assistant" && previous.content.some((block) => block.type === "toolCall")) at -= 1;
-						const summary = next[compactionIdx];
-						const timestamp = summary?.role === "compactionSummary" && typeof summary.timestamp === "number" && Number.isFinite(summary.timestamp) ? summary.timestamp : 0;
-						next.splice(at, 0, {
-							role: "custom" as const,
-							customType: MESSAGE_TYPE,
-							content: shortContent(goal),
-							display: false,
-							timestamp,
-							details: { snapshotId, action: "restore" },
-						});
-						changed = true;
-					}
-				}
-			}
+			changed = true;
 		}
 		const firstIdx = messages.findIndex((message) => message.role !== "system");
 		const nextFirstIdx = next.findIndex((message) => message.role !== "system");
