@@ -355,8 +355,126 @@ describe("context-prune", () => {
 		expect(result.entries[0]).toEqual(prior);
 		expect(result.entries[1]?.firstKeptEntryId).toBe("msg-42");
 		expect(result.entries[1]?.summary).toBe(HANDOFF);
+		expect(details.estRetainedTokens).toBe(12_024);
+		expect(details.estSavedTokens).toBe(107_976);
+	});
+
+	test("review regression R1: context_edit on current assistant keeps anchored handoff without original text", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-review-r1-message-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const edit = { type: "context_edit", targetId: "msg-42", replacement: { content: [{ type: "text", text: "REPLACEMENT" }, { type: "toolCall", id: "call-1", name: "context_checkpoint", arguments: { handoff: HANDOFF } }] } };
+		const event = { ...checkpointTurn({ text: "ORIGINAL", entries: [edit] }), toolResultEntryIds: ["result-1"] };
+		const result = api.emitTurnEnd(event, ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[1]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]).toEqual(edit);
+		expect(result.entries[1]?.firstKeptEntryId).toBe("msg-42");
+		expect(result.entries[1]?.summary).toBe(HANDOFF);
 		expect(details.estRetainedTokens).toBe(12_022);
 		expect(details.estSavedTokens).toBe(107_978);
+		expect(JSON.stringify(result.entries[1])).not.toContain("ORIGINAL");
+	});
+
+	test("review regression R1: context_edit on tool result keeps anchored handoff without original text", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-review-r1-result-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const edit = { type: "context_edit", targetId: "result-1", replacement: { content: "EDITED RESULT" } };
+		const event = { ...checkpointTurn({ text: "ORIGINAL", entries: [edit] }), toolResultEntryIds: ["result-1"] };
+		const result = api.emitTurnEnd(event, ctx) as { entries: Record<string, unknown>[] };
+		expect(result.entries[0]).toEqual(edit);
+		expect(result.entries[1]?.firstKeptEntryId).toBe("msg-42");
+		expect(result.entries[1]?.summary).toBe(HANDOFF);
+		expect(JSON.stringify(result.entries[1])).not.toContain("ORIGINAL");
+	});
+
+	test("review regression R1: unrelated context_edit still allows retain-none checkpoint", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-review-r1-unrelated-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const edit = { type: "context_edit", targetId: "earlier-entry", replacement: { content: "REPLACEMENT" } };
+		const event = { ...checkpointTurn({ text: "Progress", entries: [edit] }), toolResultEntryIds: ["result-1"] };
+		const result = api.emitTurnEnd(event, ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[1]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]).toEqual(edit);
+		expect(result.entries[1]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[1]?.summary).toBe(`${HANDOFF}\n\nProgress`);
+		expect(details.estRetainedTokens).toBe(12_007);
+		expect(details.estSavedTokens).toBe(107_993);
+	});
+
+	test("review regression R2: projected prior custom_message can reject checkpoint at turn_end", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-review-r2-preview-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const prior = { type: "custom_message", customType: "other", content: "keep me", display: false };
+		const event = {
+			...checkpointTurn({ text: "Progress", entries: [prior] }),
+			toolResultEntryIds: ["result-1"],
+			context: {
+				contextEntries: [
+					{ sourceEntry: { id: "pre-anchor", type: "message" }, messages: [{ role: "user", content: "p".repeat(480_000) }] },
+					{
+						sourceEntry: { id: "msg-42", type: "message" },
+						messages: [{ role: "assistant", content: [{ type: "text", text: "Progress" }, { type: "toolCall", id: "call-1", name: "context_checkpoint", arguments: { handoff: HANDOFF } }] }],
+					},
+					{ sourceEntry: { id: "result-1", type: "message" }, messages: [{ role: "toolResult", toolCallId: "call-1", toolName: "context_checkpoint", content: [{ type: "text", text: "queued" }] }] },
+					{ sourceEntry: { id: "custom-1", type: "custom_message" }, messages: [{ role: "custom", customType: "other", content: "q".repeat(240_000), display: false }] },
+				],
+			},
+		};
+		const draft = api.emitTurnEnd(event, ctx);
+		expect(draft).toBeUndefined();
+		const skipped = logs(logDir).find((record) => record.event === "checkpoint_skipped");
+		expect(skipped?.reason).toBe("low_roi_at_turn_end");
+		expect(skipped?.keptTurnTokens).toBe(60_017);
+		expect(skipped?.actualRetainedTokens).toBe(72_022);
+		expect(skipped?.actualSavedTokens).toBe(47_978);
+	});
+
+	test("review regression R2: projected tail counts edited payload once and ignores pre-anchor messages", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-review-r2-tail-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const replacementContent = [
+			{ type: "text", text: "REPLACEMENT" },
+			{ type: "toolCall", id: "call-1", name: "context_checkpoint", arguments: { handoff: HANDOFF } },
+		];
+		const edit = { type: "context_edit", targetId: "msg-42", replacement: { content: replacementContent } };
+		const event = {
+			...checkpointTurn({ text: "ORIGINAL", entries: [edit] }),
+			toolResultEntryIds: ["result-1"],
+			context: {
+				contextEntries: [
+					{ sourceEntry: { id: "pre-anchor", type: "message" }, messages: [{ role: "user", content: "p".repeat(480_000) }] },
+					{ sourceEntry: { id: "msg-42", type: "message" }, messages: [{ role: "assistant", content: replacementContent }] },
+					{ sourceEntry: { id: "result-1", type: "message" }, messages: [{ role: "toolResult", toolCallId: "call-1", toolName: "context_checkpoint", content: [{ type: "text", text: "queued" }] }] },
+				],
+			},
+		};
+		const result = api.emitTurnEnd(event, ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[1]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]).toEqual(edit);
+		expect(result.entries[1]?.firstKeptEntryId).toBe("msg-42");
+		expect(result.entries[1]?.summary).toBe(HANDOFF);
+		expect(details.estRetainedTokens).toBe(12_023);
+		expect(details.estSavedTokens).toBe(107_977);
+		expect(JSON.stringify(result.entries[1])).not.toContain("ORIGINAL");
+	});
+
+	test("review regression R3: handoff text block is not repeated beside new progress text", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-review-r3-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const event = checkpointTurn({ handoff: HANDOFF });
+		event.message.content.splice(0, 0, { type: "text", text: HANDOFF }, { type: "text", text: "ETA Friday" });
+		const result = api.emitTurnEnd(event, ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[0]?.summary).toBe(`${HANDOFF}\n\nETA Friday`);
+		expect(details.estRetainedTokens).toBe(12_008);
+		expect(details.estSavedTokens).toBe(107_992);
 	});
 
 	test("R2 mixed checkpoint with an oversized paired result is skipped at turn_end", async () => {

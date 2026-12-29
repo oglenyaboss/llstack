@@ -674,7 +674,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				return;
 			}
 
-			const priorEntries = [...((event as { entries?: Array<Record<string, unknown>> }).entries ?? [])];
+			const priorEntries = [...(event.entries ?? [])];
 			if (priorEntries.some((entry) => entry.type === "compaction")) {
 				writeLog("checkpoint_skipped", {
 					turnIndex: turnCounter,
@@ -684,7 +684,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 				return;
 			}
 
-			const messageEntryId = (event as { messageEntryId?: string }).messageEntryId;
+			const messageEntryId = event.messageEntryId;
 			if (typeof messageEntryId !== "string" || messageEntryId.length === 0) {
 				writeLog("checkpoint_skipped", {
 					turnIndex: turnCounter,
@@ -695,9 +695,14 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			}
 
 			const toolResults = Array.isArray(event.toolResults) ? event.toolResults : [];
+			const toolResultEntryIds = event.toolResultEntryIds ?? [];
 			const content = event.message?.role === "assistant" && Array.isArray(event.message.content) ? event.message.content : [];
 			const calls = content.filter((block) => block.type === "toolCall");
+			const editedCurrentTurn = priorEntries.some(
+				(entry) => entry.type === "context_edit" && (entry.targetId === messageEntryId || toolResultEntryIds.includes(entry.targetId)),
+			);
 			const standalone =
+				!editedCurrentTurn &&
 				!priorEntries.some((entry) => entry.type === "custom_message") &&
 				calls.length === 1 &&
 				calls[0].name === "context_checkpoint" &&
@@ -708,15 +713,30 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			if (standalone) {
 				const visibleText = content
 					.filter((block) => block.type === "text")
-					.map((block) => block.text)
-					.join("\n")
-					.trim();
+					.map((block) => block.text.trim())
+					.filter((text) => text && !queued.handoff.includes(text))
+					.join("\n");
 				if (visibleText && !queued.handoff.includes(visibleText)) summary = `${queued.handoff}\n\n${visibleText}`;
 				firstKeptEntryId = null;
 			}
-			const keptTurnTokens = standalone
-				? 0
-				: estimateMessageTokens(event.message) + toolResults.reduce((total, result) => total + estimateMessageTokens(result), 0);
+			let keptTurnTokens = 0;
+			if (!standalone) {
+				const contextEntries = event.context?.contextEntries ?? [];
+				const anchorIndex = contextEntries.findIndex((entry) => entry.sourceEntry.id === messageEntryId);
+				if (anchorIndex >= 0) {
+					keptTurnTokens = contextEntries.slice(anchorIndex).reduce(
+						(total, entry) => total + entry.messages.reduce((sum, message) => sum + estimateMessageTokens(message), 0),
+						0,
+					);
+				} else {
+					keptTurnTokens =
+						estimateMessageTokens(event.message) +
+						toolResults.reduce((total, result) => total + estimateMessageTokens(result), 0) +
+						priorEntries
+							.filter((entry) => entry.type === "custom_message")
+							.reduce((total, entry) => total + estimateMessageTokens({ role: "custom", content: entry.content }), 0);
+				}
+			}
 			let estRetainedTokens = queued.estRetainedTokens;
 			let estSavedTokens = queued.estSavedTokens;
 			if (standalone || keptTurnTokens > 0) {
