@@ -124,6 +124,41 @@ const BIG_HANDOFF = "x".repeat(180_000);
 const LARGE_PROJECTION = projection("p".repeat(480_000));
 const HANDOFF = "## Goal\nFinish PR2";
 
+function checkpointTurn(
+	options: {
+		handoff?: string;
+		text?: string;
+		thinking?: string;
+		entries?: Event[];
+		messageEntryId?: string;
+		secondTool?: { name: string; arguments: Event; resultText: string };
+	} = {},
+) {
+	const content: Event[] = [];
+	if (options.thinking) content.push({ type: "thinking", thinking: options.thinking });
+	if (options.text !== undefined) content.push({ type: "text", text: options.text });
+	content.push({ type: "toolCall", id: "call-1", name: "context_checkpoint", arguments: { handoff: options.handoff ?? HANDOFF } });
+	const toolResults: Event[] = [
+		{ role: "toolResult", toolCallId: "call-1", toolName: "context_checkpoint", content: [{ type: "text", text: "queued" }] },
+	];
+	if (options.secondTool) {
+		content.push({ type: "toolCall", id: "call-2", name: options.secondTool.name, arguments: options.secondTool.arguments });
+		toolResults.push({
+			role: "toolResult",
+			toolCallId: "call-2",
+			toolName: options.secondTool.name,
+			content: [{ type: "text", text: options.secondTool.resultText }],
+		});
+	}
+	return {
+		outcome: "completed",
+		messageEntryId: options.messageEntryId ?? "msg-42",
+		entries: options.entries ?? [],
+		message: { role: "assistant", content },
+		toolResults,
+	};
+}
+
 function logs(logDir: string): Array<Record<string, unknown>> {
 	const result: Array<Record<string, unknown>> = [];
 	for (const file of readdirSync(logDir)) {
@@ -185,11 +220,11 @@ describe("context-prune", () => {
 
 	test("R5 rejects a huge handoff when retained exceeds 85 percent of saved", async () => {
 		const api = install(mkdtempSync(join(tmpdir(), "cp-ratio-")));
-		const result = await callTool(api, "context_checkpoint", { handoff: BIG_HANDOFF }, makeCtx({ tokens: 100_000, projection: LARGE_PROJECTION }));
+		const result = await callTool(api, "context_checkpoint", { handoff: BIG_HANDOFF }, makeCtx({ tokens: 110_000, projection: LARGE_PROJECTION }));
 		expect(result.isError).toBe(true);
 		expect(result.details?.reason).toBe("low_roi_checkpoint");
-		expect(result.details?.estRetainedTokens).toBe(104_000);
-		expect(result.details?.estSavedTokens).toBe(0);
+		expect(result.details?.estRetainedTokens).toBe(59_000);
+		expect(result.details?.estSavedTokens).toBe(51_000);
 	});
 
 	test("R5 rejects a second checkpoint in the same turn", async () => {
@@ -222,13 +257,120 @@ describe("context-prune", () => {
 				details: {
 					source: "context-prune",
 					checkpointId: details.checkpointId,
-					estSavedTokens: 105_990,
-					estRetainedTokens: 14_010,
+					estSavedTokens: 105_995,
+					estRetainedTokens: 14_005,
 					ctxBefore: 120_000,
 				},
 			},
 		]);
 		expect(result.entries.some((entry) => entry.type === "context_edit")).toBe(false);
+	});
+
+	test("R1 standalone checkpoint emits retain-none summary preserving visible text without thinking", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r1-standalone-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		expect(queued.isError).toBeFalsy();
+		expect(queued.details?.estRetainedTokens).toBe(14_005);
+		expect(queued.details?.estSavedTokens).toBe(105_995);
+		const result = api.emitTurnEnd(checkpointTurn({ thinking: "hidden reasoning", text: "Progress" }), ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries).toEqual([
+			{
+				type: "compaction",
+				summary: `${HANDOFF}\n\nProgress`,
+				firstKeptEntryId: null,
+				details: {
+					source: "context-prune",
+					checkpointId: details.checkpointId,
+					estSavedTokens: 107_993,
+					estRetainedTokens: 12_007,
+					ctxBefore: 120_000,
+				},
+			},
+		]);
+		expect(JSON.stringify(result.entries)).not.toContain("hidden reasoning");
+	});
+
+	test("R1 standalone checkpoint without visible text keeps the handoff only", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r1-standalone-notext-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const result = api.emitTurnEnd(checkpointTurn({ thinking: "hidden reasoning" }), ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[0]?.summary).toBe(HANDOFF);
+		expect(details.estRetainedTokens).toBe(12_005);
+		expect(details.estSavedTokens).toBe(107_995);
+	});
+
+	test("R1 standalone checkpoint does not repeat visible text already in the handoff", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r1-standalone-included-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		const handoff = "Progress reported. ## Goal\nFinish PR2";
+		await callTool(api, "context_checkpoint", { handoff }, ctx);
+		const result = api.emitTurnEnd(checkpointTurn({ handoff, text: "Progress" }), ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[0]?.summary).toBe(handoff);
+		expect(details.estRetainedTokens).toBe(12_010);
+		expect(details.estSavedTokens).toBe(107_990);
+	});
+
+	test("R1 standalone checkpoint with oversized visible text is skipped at turn_end", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-r1-standalone-oversized-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const draft = api.emitTurnEnd(checkpointTurn({ text: "v".repeat(200_000) }), ctx);
+		expect(draft).toBeUndefined();
+		const skipped = logs(logDir).find((record) => record.event === "checkpoint_skipped");
+		expect(skipped?.reason).toBe("low_roi_at_turn_end");
+		expect(skipped?.actualRetainedTokens).toBe(62_005);
+		expect(skipped?.actualSavedTokens).toBe(57_995);
+	});
+
+	test("R2 checkpoint beside a second tool keeps the anchored boundary and real kept-turn ROI", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r2-mixed-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const result = api.emitTurnEnd(
+			checkpointTurn({ text: "Progress", secondTool: { name: "bash", arguments: { command: "ls" }, resultText: "ok" } }),
+			ctx,
+		) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]?.firstKeptEntryId).toBe("msg-42");
+		expect(result.entries[0]?.summary).toBe(HANDOFF);
+		expect(details.estRetainedTokens).toBe(12_028);
+		expect(details.estSavedTokens).toBe(107_972);
+	});
+
+	test("R2 prior custom_message draft keeps the anchored boundary for a sole checkpoint", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-r2-prior-custom-")));
+		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const prior = { type: "custom_message", customType: "other", content: "keep me", display: false };
+		const result = api.emitTurnEnd(checkpointTurn({ text: "Progress", entries: [prior] }), ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[1]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]).toEqual(prior);
+		expect(result.entries[1]?.firstKeptEntryId).toBe("msg-42");
+		expect(result.entries[1]?.summary).toBe(HANDOFF);
+		expect(details.estRetainedTokens).toBe(12_022);
+		expect(details.estSavedTokens).toBe(107_978);
+	});
+
+	test("R2 mixed checkpoint with an oversized paired result is skipped at turn_end", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-r2-mixed-oversized-"));
+		const api = install(logDir);
+		const ctx = makeCtx({ tokens: 140_000, projection: LARGE_PROJECTION });
+		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
+		const draft = api.emitTurnEnd(
+			checkpointTurn({ text: "Progress", secondTool: { name: "bash", arguments: { command: "ls" }, resultText: "z".repeat(200_000) } }),
+			ctx,
+		);
+		expect(draft).toBeUndefined();
+		const skipped = logs(logDir).find((record) => record.event === "checkpoint_skipped");
+		expect(skipped?.reason).toBe("low_roi_at_turn_end");
 	});
 
 	test("R7 discards queued checkpoint on aborted outcome", async () => {
@@ -470,25 +612,49 @@ describe("context-prune", () => {
 			branch: [{ type: "message", message: { role: "user", content: "read herdr-delegate/SKILL.md" } }],
 		});
 		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
-		const result = api.emitTurnEnd(
-			{ outcome: "completed", messageEntryId: "msg-99", entries: [] },
-			ctx,
-		) as { entries: Array<Record<string, unknown>> };
+		const result = api.emitTurnEnd(checkpointTurn({ text: "Progress", messageEntryId: "msg-99" }), ctx) as {
+			entries: Array<Record<string, unknown>>;
+		};
 		expect(result.entries.length).toBe(2);
 		expect(result.entries[0]?.type).toBe("compaction");
-		expect(result.entries[0]?.firstKeptEntryId).toBe("msg-99");
+		expect(result.entries[0]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[0]?.summary).toBe(`${HANDOFF}\n\nProgress`);
 		expect(result.entries[1]?.type).toBe("custom_message");
 		expect(result.entries[1]?.customType).toBe("herdr-on-compact");
 	});
 
-	test("F4 rejects an 18k handoff at 80k when the retained turn doubles the handoff", async () => {
-		const api = install(mkdtempSync(join(tmpdir(), "cp-double-")));
+	test("F4 queues an 18k handoff at 80,007 once and rejects its mixed turn form at turn_end", async () => {
+		const logDir = mkdtempSync(join(tmpdir(), "cp-double-mixed-"));
+		const api = install(logDir);
 		const ctx = makeCtx({ tokens: 80_007, projection: projection("p".repeat(300_000)) });
-		const result = await callTool(api, "context_checkpoint", { handoff: "x".repeat(72_000) }, ctx);
-		expect(result.isError).toBe(true);
-		expect(result.details?.reason).toBe("low_roi_checkpoint");
-		expect(result.details?.estRetainedTokens).toBe(48_000);
-		expect(result.details?.estSavedTokens).toBe(32_007);
+		const handoff = "x".repeat(72_000);
+		const result = await callTool(api, "context_checkpoint", { handoff }, ctx);
+		expect(result.isError).toBeFalsy();
+		expect(result.details?.ok).toBe(true);
+		expect(result.details?.estRetainedTokens).toBe(30_000);
+		expect(result.details?.estSavedTokens).toBe(50_007);
+		const draft = api.emitTurnEnd(
+			checkpointTurn({ handoff, secondTool: { name: "bash", arguments: { command: "ls" }, resultText: "ok" } }),
+			ctx,
+		);
+		expect(draft).toBeUndefined();
+		const skipped = logs(logDir).find((record) => record.event === "checkpoint_skipped");
+		expect(skipped?.reason).toBe("low_roi_at_turn_end");
+	});
+
+	test("F4 standalone 18k handoff at 80,007 emits retain-none with single-copy ROI", async () => {
+		const api = install(mkdtempSync(join(tmpdir(), "cp-double-standalone-")));
+		const ctx = makeCtx({ tokens: 80_007, projection: projection("p".repeat(300_000)) });
+		const handoff = "x".repeat(72_000);
+		const queued = await callTool(api, "context_checkpoint", { handoff }, ctx);
+		expect(queued.details?.estRetainedTokens).toBe(30_000);
+		expect(queued.details?.estSavedTokens).toBe(50_007);
+		const result = api.emitTurnEnd(checkpointTurn({ handoff }), ctx) as { entries: Record<string, unknown>[] };
+		const details = (result.entries[0]?.details ?? {}) as Record<string, unknown>;
+		expect(result.entries[0]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[0]?.summary).toBe(handoff);
+		expect(details.estRetainedTokens).toBe(28_000);
+		expect(details.estSavedTokens).toBe(52_007);
 	});
 
 	test("F5 counts compactionSummary, branchSummary and bashExecution tokens like Pi", async () => {
@@ -504,8 +670,8 @@ describe("context-prune", () => {
 			const ctx = makeCtx({ tokens: 120_000, projection: [{ messages: messages(role) }] });
 			const result = await callTool(api, "context_checkpoint", { handoff: "h".repeat(4_000) }, ctx);
 			expect(result.isError).toBeFalsy();
-			expect(result.details?.estRetainedTokens).toBe(22_000);
-			expect(result.details?.estSavedTokens).toBe(98_000);
+			expect(result.details?.estRetainedTokens).toBe(21_000);
+			expect(result.details?.estSavedTokens).toBe(99_000);
 		}
 	});
 
@@ -603,14 +769,16 @@ describe("context-prune", () => {
 		createContextPruneExtension({ logDir: mkdtempSync(join(tmpdir(), "cp-load-order-")) })(api as never);
 		const ctx = makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION });
 		await callTool(api, "context_checkpoint", { handoff: HANDOFF }, ctx);
-		api.emitTurnEnd({ outcome: "completed", messageEntryId: "m1", entries: [] }, ctx);
+		const result = api.emitTurnEnd(checkpointTurn({ text: "Progress", messageEntryId: "m1" }), ctx) as { entries: Array<Record<string, unknown>> };
+		expect(result.entries.length).toBe(1);
+		expect(result.entries[0]?.firstKeptEntryId).toBeNull();
+		expect(result.entries[0]?.summary).toBe(`${HANDOFF}\n\nProgress`);
 		const messages = [
-			{ role: "compactionSummary", summary: HANDOFF, timestamp: 1 },
-			{ role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: {} }] },
-			{ role: "toolResult", content: [{ type: "text", text: "output" }] },
+			{ role: "compactionSummary", summary: `${HANDOFF}\n\nProgress`, timestamp: 1 },
+			{ role: "user", content: "continue" },
 		];
 		const patched = api.emit("context_with_system", { messages }, ctx) as { messages: Event[] };
-		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "assistant", "toolResult"]);
+		expect(patched.messages.map((message) => message.role)).toEqual(["compactionSummary", "custom", "user"]);
 		expect(patched.messages[1]?.customType).toBe("herdr-on-compact");
 		expect(patched.messages[1]?.timestamp).toBe(1);
 		expect(String(patched.messages[1]?.content)).toContain("SKILL BODY");
@@ -623,21 +791,21 @@ describe("context-prune", () => {
 			api,
 			"context_checkpoint",
 			{ handoff: "h".repeat(1_000) },
-			makeCtx({ tokens: 76_499, projection: projection("p".repeat(200_000)) }),
+			makeCtx({ tokens: 76_249, projection: projection("p".repeat(200_000)) }),
 		);
 		expect(low.isError).toBe(true);
 		expect(low.details?.reason).toBe("low_roi_checkpoint");
-		expect(low.details?.estRetainedTokens).toBe(26_500);
+		expect(low.details?.estRetainedTokens).toBe(26_250);
 		expect(low.details?.estSavedTokens).toBe(49_999);
 		const high = await callTool(
 			api,
 			"context_checkpoint",
 			{ handoff: "h".repeat(1_000) },
-			makeCtx({ tokens: 76_500, projection: projection("p".repeat(200_000)) }),
+			makeCtx({ tokens: 76_250, projection: projection("p".repeat(200_000)) }),
 		);
 		expect(high.isError).toBeUndefined();
 		expect(high.details?.ok).toBe(true);
-		expect(high.details?.estRetainedTokens).toBe(26_500);
+		expect(high.details?.estRetainedTokens).toBe(26_250);
 		expect(high.details?.estSavedTokens).toBe(50_000);
 	});
 
@@ -651,6 +819,7 @@ describe("context-prune", () => {
 		expect(String(tool.description)).toContain("do not call on small contexts");
 		expect(guidelines).toContain("[ctx: ...]");
 		expect(guidelines).toContain("never again right after a checkpoint");
+		expect(String(tool.description)).toContain("Call context_checkpoint as the only tool in its turn.");
 		const queued = await callTool(api, "context_checkpoint", { handoff: HANDOFF }, makeCtx({ tokens: 120_000, projection: LARGE_PROJECTION }));
 		const text = (queued.content as Array<{ text?: string }>)[0]?.text ?? "";
 		expect(text).toContain("Do not call context_checkpoint again on the next turn.");
@@ -732,8 +901,8 @@ describe("context-prune", () => {
 		);
 		expect(result.isError).toBeFalsy();
 		expect(result.details?.ok).toBe(true);
-		expect(result.details?.estRetainedTokens).toBe(26_010);
-		expect(result.details?.estSavedTokens).toBe(81_990);
+		expect(result.details?.estRetainedTokens).toBe(26_005);
+		expect(result.details?.estSavedTokens).toBe(81_995);
 	});
 
 	test("calibration: low-ceiling meter requires 60k tokens except for context_checkpoint", () => {
@@ -783,8 +952,8 @@ describe("context-prune", () => {
 		);
 		expect(queued.isError).toBeFalsy();
 		expect(queued.details?.ok).toBe(true);
-		expect(queued.details?.estRetainedTokens).toBe(26_500);
-		expect(queued.details?.estSavedTokens).toBe(63_500);
+		expect(queued.details?.estRetainedTokens).toBe(26_250);
+		expect(queued.details?.estSavedTokens).toBe(63_750);
 		const patch = api.emit(
 			"tool_result",
 			{ toolName: "bash", content: [{ type: "text", text: "x" }] },
@@ -814,8 +983,8 @@ describe("context-prune", () => {
 		);
 		expect(result.isError).toBe(true);
 		expect(result.details?.reason).toBe("low_roi_checkpoint");
-		expect(result.details?.estRetainedTokens).toBe(25_010);
-		expect(result.details?.estSavedTokens).toBe(39_990);
+		expect(result.details?.estRetainedTokens).toBe(25_005);
+		expect(result.details?.estSavedTokens).toBe(39_995);
 	});
 
 	test("prompt-cache prefix: multi-turn fresh raw history replay stays prefix-stable", () => {

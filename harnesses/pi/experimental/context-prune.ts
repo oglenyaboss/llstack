@@ -18,7 +18,6 @@ interface ProjectedMessage {
 
 interface PendingCheckpoint {
 	handoff: string;
-	handoffTokens: number;
 	baseOverheadTokens: number;
 	estSavedTokens: number;
 	estRetainedTokens: number;
@@ -472,7 +471,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			label: "Context Checkpoint",
 			executionMode: "sequential",
 			description:
-				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Use on a clean phase boundary (merged PR, completed research/discovery, topic switch) once the [ctx: ...] meter appears, older raw context is no longer needed, and more than ~5–10 turns of work remain — a single cold turn pays back in roughly 5–10 cached turns, so do not wait for compact limit pressure; do not call on small contexts, mid-phase, with only a few turns left, or right after a recent checkpoint. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Active parallel workers or agents do NOT block a wave-boundary checkpoint as long as each open lane's agent, worktree, PR, brief/payload path, and next step are captured in handoff; defer the call only if a live parallel task still depends on unrecorded raw output from earlier turns.",
+				"Replace everything before the current turn with a structured handoff via a native compaction entry at turn end. Raw history stays on disk. Call context_checkpoint as the only tool in its turn. Use on a clean phase boundary (merged PR, completed research/discovery, topic switch) once the [ctx: ...] meter appears, older raw context is no longer needed, and more than ~5–10 turns of work remain — a single cold turn pays back in roughly 5–10 cached turns, so do not wait for compact limit pressure; do not call on small contexts, mid-phase, with only a few turns left, or right after a recent checkpoint. Before calling, pack the current goal and binding constraints, completed work (PRs, SHAs, branches), open or parallel lanes (one line per lane with agent, worktree, PR, brief and payload paths, and the next step), and active skill paths into handoff. Active parallel workers or agents do NOT block a wave-boundary checkpoint as long as each open lane's agent, worktree, PR, brief/payload path, and next step are captured in handoff; defer the call only if a live parallel task still depends on unrecorded raw output from earlier turns.",
 			promptSnippet: "Checkpoint the earlier conversation into a structured handoff with a native compaction at turn end",
 			promptGuidelines: [
 				"Call context_checkpoint for ROI on a clean phase boundary (merged PR, completed research/discovery, topic switch) once the [ctx: ...] meter appears, older raw context is no longer needed, and more than ~5–10 turns of work remain — do not wait for compact limit pressure; do not call on small contexts, mid-phase or mid-discussion, when only a few turns remain, and never again right after a checkpoint was already queued or applied.",
@@ -517,7 +516,7 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 						? Math.min(MAX_BASE_OVERHEAD_TOKENS, Math.max(MIN_BASE_OVERHEAD_TOKENS, ctxBefore - projected))
 						: FALLBACK_BASE_OVERHEAD_TOKENS;
 				const handoffTokens = estimateTokens(handoff);
-				const estRetainedTokens = baseOverheadTokens + 2 * handoffTokens + HANDOFF_BUFFER_TOKENS;
+				const estRetainedTokens = baseOverheadTokens + handoffTokens + HANDOFF_BUFFER_TOKENS;
 				const estSavedTokens = Math.max(0, ctxBefore - estRetainedTokens);
 				if (estSavedTokens < MIN_SAVED_TOKENS || estRetainedTokens > estSavedTokens * MAX_RETAINED_TO_SAVED_RATIO) {
 					writeLog("checkpoint_rejected", {
@@ -542,7 +541,6 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 
 				pendingCheckpoint = {
 					handoff,
-					handoffTokens,
 					baseOverheadTokens,
 					estSavedTokens,
 					estRetainedTokens,
@@ -697,13 +695,32 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 			}
 
 			const toolResults = Array.isArray(event.toolResults) ? event.toolResults : [];
-			const keptTurnTokens =
-				estimateMessageTokens(event.message) +
-				toolResults.reduce((total, result) => total + estimateMessageTokens(result), 0);
+			const content = event.message?.role === "assistant" && Array.isArray(event.message.content) ? event.message.content : [];
+			const calls = content.filter((block) => block.type === "toolCall");
+			const standalone =
+				!priorEntries.some((entry) => entry.type === "custom_message") &&
+				calls.length === 1 &&
+				calls[0].name === "context_checkpoint" &&
+				toolResults.length === 1 &&
+				toolResults[0]?.toolCallId === calls[0].id;
+			let summary = queued.handoff;
+			let firstKeptEntryId: string | null = messageEntryId;
+			if (standalone) {
+				const visibleText = content
+					.filter((block) => block.type === "text")
+					.map((block) => block.text)
+					.join("\n")
+					.trim();
+				if (visibleText && !queued.handoff.includes(visibleText)) summary = `${queued.handoff}\n\n${visibleText}`;
+				firstKeptEntryId = null;
+			}
+			const keptTurnTokens = standalone
+				? 0
+				: estimateMessageTokens(event.message) + toolResults.reduce((total, result) => total + estimateMessageTokens(result), 0);
 			let estRetainedTokens = queued.estRetainedTokens;
 			let estSavedTokens = queued.estSavedTokens;
-			if (keptTurnTokens > 0) {
-				const actualRetained = queued.baseOverheadTokens + queued.handoffTokens + keptTurnTokens;
+			if (standalone || keptTurnTokens > 0) {
+				const actualRetained = queued.baseOverheadTokens + estimateTokens(summary) + keptTurnTokens;
 				const actualSaved = Math.max(0, queued.ctxBefore - actualRetained);
 				if (actualSaved < MIN_SAVED_TOKENS || actualRetained > actualSaved * MAX_RETAINED_TO_SAVED_RATIO) {
 					writeLog("checkpoint_skipped", {
@@ -735,8 +752,8 @@ export function createContextPruneExtension(deps: ContextPruneDeps = {}) {
 					...priorEntries,
 					{
 						type: "compaction",
-						summary: queued.handoff,
-						firstKeptEntryId: messageEntryId,
+						summary,
+						firstKeptEntryId,
 						details: {
 							source: "context-prune",
 							checkpointId,
